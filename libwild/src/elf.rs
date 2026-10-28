@@ -2998,14 +2998,17 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                         })
                     {
                         first_exec = Some(*id);
-                    } else if (entry.flags & pf::WRITABLE.0) != 0
+                    }
+                    if (entry.flags & pf::WRITABLE.0) != 0
                         && first_rw.is_none_or(|e| {
                             segment_entries[e.as_usize()].flags & pf::EXECUTABLE.0 != 0
                         })
                     {
                         first_rw = Some(*id);
-                    } else if first_ro
-                        .is_none_or(|e| segment_entries[e.as_usize()].flags != pf::READABLE.0)
+                    }
+                    if (entry.flags & pf::WRITABLE.0) == 0
+                        && (entry.flags & pf::EXECUTABLE.0) == 0
+                        && first_ro.is_none()
                     {
                         first_ro = Some(*id);
                     }
