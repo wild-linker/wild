@@ -12,6 +12,7 @@ use crate::error::Context as _;
 use crate::error::Error;
 use crate::error::Result;
 use crate::grouping::Group;
+use crate::grouping::SequencedInput;
 use crate::grouping::SequencedInputObject;
 use crate::hash::PassThroughHashMap;
 use crate::hash::PreHashed;
@@ -282,6 +283,15 @@ fn resolve_symbols_and_select_archive_entries<'data, P: Platform>(
         });
     });
 
+    gather_loaded_objects(resolver, &outputs);
+    resolver.comdat.select(
+        &mut resolver.resolved_groups,
+        drain_queue(&outputs.section_groups),
+        symbol_db,
+    )?;
+
+    load_deferred_weak_definitions(&resources, resolver)?;
+
     {
         verbose_timing_phase!("Drop definitions_per_group_and_file");
         drop(definitions_per_group_and_file);
@@ -293,29 +303,6 @@ fn resolve_symbols_and_select_archive_entries<'data, P: Platform>(
         return Err(e);
     }
 
-    verbose_timing_phase!("Gather loaded objects");
-
-    for obj in outputs.loaded {
-        let file_id = match &obj {
-            ResolvedFile::Object(o) => o.common.file_id,
-            ResolvedFile::Dynamic(o) => o.common.file_id,
-            _ => unreachable!(),
-        };
-        resolver.resolved_groups[file_id.group()].files[file_id.file()] = obj;
-    }
-
-    #[cfg(feature = "lto")]
-    for obj in outputs.loaded_lto_objects {
-        let file_id = obj.file_id;
-        resolver.resolved_groups[file_id.group()].files[file_id.file()] =
-            ResolvedFile::LtoInput(obj);
-    }
-
-    resolver.comdat.select(
-        &mut resolver.resolved_groups,
-        outputs.section_groups.into_iter().collect(),
-        symbol_db,
-    )?;
     resolver.undefined_symbols.extend(outputs.undefined_symbols);
 
     Ok(())
@@ -658,6 +645,55 @@ impl<'scope, 'data, P: Platform> ResolutionResources<'data, 'scope, P> {
                 });
             },
         );
+    }
+
+    fn is_requested(&self, file_id: FileId) -> bool {
+        self.definitions_per_file[file_id.group()]
+            .get(file_id.file())
+            .is_none_or(AtomicTake::is_taken)
+    }
+
+    fn defers_load(
+        &self,
+        file_id: FileId,
+        hash: u64,
+        versioned: bool,
+        symbol_id: SymbolId,
+    ) -> bool {
+        let SequencedInput::Object(object) = self.symbol_db.file(file_id) else {
+            return false;
+        };
+
+        object.is_optional()
+            && !object.is_dynamic()
+            && !self.is_requested(file_id)
+            && object.input_symbol_strength(symbol_id) == SymbolStrength::Weak
+            && !self
+                .symbol_db
+                .alternative_definitions(hash, versioned, symbol_id)
+                .is_empty()
+    }
+
+    fn request_symbol_file(
+        &'scope self,
+        name: &PreHashedSymbolName,
+        symbol_id: SymbolId,
+        scope: &Scope<'scope>,
+    ) {
+        let file_id = self.symbol_db.file_id_for_symbol(symbol_id);
+        let (hash, versioned) = match name {
+            PreHashedSymbolName::Unversioned(n) => (n.hash(), false),
+            PreHashedSymbolName::Versioned(n) => (n.hash(), true),
+        };
+        if self.defers_load(file_id, hash, versioned, symbol_id) {
+            self.outputs.deferred_loads.push(DeferredLoad {
+                hash,
+                versioned,
+                definition: symbol_id,
+            });
+        } else {
+            self.try_request_file_id(file_id, scope);
+        }
     }
 
     fn handle_result(&self, result: Result) {
@@ -1245,6 +1281,7 @@ struct Outputs<'data, P: Platform> {
 
     section_groups: SegQueue<(FileId, Vec<crate::comdat::SectionGroup<'data>>)>,
     undefined_symbols: SegQueue<UndefinedSymbol<'data>>,
+    deferred_loads: SegQueue<DeferredLoad>,
 }
 
 impl<'data, P: Platform> Outputs<'data, P> {
@@ -1257,6 +1294,7 @@ impl<'data, P: Platform> Outputs<'data, P> {
             errors: ArrayQueue::new(1),
             section_groups: SegQueue::new(),
             undefined_symbols: SegQueue::new(),
+            deferred_loads: SegQueue::new(),
         }
     }
 }
@@ -1324,6 +1362,107 @@ fn process_object<'scope, 'data: 'scope, 'definitions, P: Platform>(
                 P::resolve_lto_symbols(obj, resources, definitions_out, scope)
                     .with_context(|| format!("Failed to resolve symbols in {obj}")),
             );
+        }
+    }
+}
+
+struct DeferredLoad {
+    hash: u64,
+    versioned: bool,
+    definition: SymbolId,
+}
+
+fn drain_queue<T>(queue: &SegQueue<T>) -> Vec<T> {
+    std::iter::from_fn(|| queue.pop()).collect()
+}
+
+fn gather_loaded_objects<'data, P: Platform>(
+    resolver: &mut Resolver<'data, P>,
+    outputs: &Outputs<'data, P>,
+) {
+    verbose_timing_phase!("Gather loaded objects");
+
+    while let Some(obj) = outputs.loaded.pop() {
+        let file_id = match &obj {
+            ResolvedFile::Object(o) => o.common.file_id,
+            ResolvedFile::Dynamic(o) => o.common.file_id,
+            _ => unreachable!(),
+        };
+        resolver.resolved_groups[file_id.group()].files[file_id.file()] = obj;
+    }
+
+    #[cfg(feature = "lto")]
+    while let Some(obj) = outputs.loaded_lto_objects.pop() {
+        let file_id = obj.file_id;
+        resolver.resolved_groups[file_id.group()].files[file_id.file()] =
+            ResolvedFile::LtoInput(obj);
+    }
+}
+
+fn beats_weak_archive_def<'data, P: Platform>(
+    symbol_db: &SymbolDb<'data, P>,
+    resolved: &[ResolvedGroup<'data, P>],
+    symbol_id: SymbolId,
+) -> bool {
+    let file_id = symbol_db.file_id_for_symbol(symbol_id);
+    if symbol_db.file(file_id).is_dynamic() {
+        return false;
+    }
+    match &resolved[file_id.group()].files[file_id.file()] {
+        ResolvedFile::Prelude(_)
+        | ResolvedFile::LinkerScript(_)
+        | ResolvedFile::SyntheticSymbols(_) => true,
+        _ => !matches!(
+            symbol_db.resolved_symbol_strength(symbol_id, resolved),
+            SymbolStrength::Undefined | SymbolStrength::Weak
+        ),
+    }
+}
+
+/// GNU ld and lld only extract an archive member if the symbol is still undefined. Running in
+/// rounds lets each pass see what the previous one loaded, independent of thread scheduling.
+fn load_deferred_weak_definitions<'data, 'scope, P: Platform>(
+    resources: &'scope ResolutionResources<'data, 'scope, P>,
+    resolver: &mut Resolver<'data, P>,
+) -> Result {
+    loop {
+        let mut requests = Vec::new();
+
+        while let Some(deferred) = resources.outputs.deferred_loads.pop() {
+            let symbol_db = resources.symbol_db;
+            let file_id = symbol_db.file_id_for_symbol(deferred.definition);
+            if resources.is_requested(file_id) {
+                continue;
+            }
+
+            let overridden = symbol_db
+                .alternative_definitions(deferred.hash, deferred.versioned, deferred.definition)
+                .iter()
+                .any(|&id| beats_weak_archive_def(symbol_db, &resolver.resolved_groups, id));
+
+            if !overridden {
+                requests.push(file_id);
+            }
+        }
+
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        rayon::in_place_scope(|scope| {
+            for file_id in requests {
+                resources.try_request_file_id(file_id, scope);
+            }
+        });
+
+        gather_loaded_objects(resolver, resources.outputs);
+        let section_groups = drain_queue(&resources.outputs.section_groups);
+        if !section_groups.is_empty() {
+            resolver.comdat.select(
+                &mut resolver.resolved_groups,
+                section_groups,
+                resources.symbol_db,
+            )?;
         }
     }
 }
@@ -1405,13 +1544,16 @@ fn load_symbols_in_redirect<'data, 'scope, P: Platform>(
     redirect: &crate::parsing::Redirect<'_>,
 ) {
     redirect.expression.visit_expressions(&mut |e| {
-        if let Expression::Symbol(target_name) = e
-            && let Some(target_symbol_id) = resources
-                .symbol_db
-                .get_unversioned(&UnversionedSymbolName::prehashed(target_name))
-        {
-            let file_id = resources.symbol_db.file_id_for_symbol(target_symbol_id);
-            resources.try_request_file_id(file_id, scope);
+        let Expression::Symbol(target_name) = e else {
+            return true;
+        };
+        let prehashed = UnversionedSymbolName::prehashed(target_name);
+        if let Some(target_symbol_id) = resources.symbol_db.get_unversioned(&prehashed) {
+            resources.request_symbol_file(
+                &PreHashedSymbolName::Unversioned(prehashed),
+                target_symbol_id,
+                scope,
+            );
 
             // Mark the target as having a non-IR reference. Without this, when the target is
             // defined in an LTO/IR input, the linker plugin would report the symbol as
@@ -1432,15 +1574,17 @@ fn load_symbol_named<'scope, 'data, P: Platform>(
     name: &[u8],
     scope: &Scope<'scope>,
 ) -> Option<SymbolId> {
-    let symbol_id = resources
-        .symbol_db
-        .get_unversioned(&UnversionedSymbolName::prehashed(name));
+    let prehashed = UnversionedSymbolName::prehashed(name);
+    let symbol_id = resources.symbol_db.get_unversioned(&prehashed);
 
     if let Some(symbol_id) = symbol_id {
         *definition_out = symbol_id;
 
-        let symbol_file_id = resources.symbol_db.file_id_for_symbol(symbol_id);
-        resources.try_request_file_id(symbol_file_id, scope);
+        resources.request_symbol_file(
+            &PreHashedSymbolName::Unversioned(prehashed),
+            symbol_id,
+            scope,
+        );
     }
 
     symbol_id
@@ -2171,7 +2315,7 @@ pub(crate) fn resolve_symbol<'data, 'scope, P: Platform>(
                 // https://github.com/wild-linker/wild/issues/930#issuecomment-3007027924 for
                 // more details. TODO: Fix this.
                 if !is_dynamic || !resources.symbol_db.file(symbol_file_id).is_dynamic() {
-                    resources.try_request_file_id(symbol_file_id, scope);
+                    resources.request_symbol_file(&prehashed_name, symbol_id, scope);
                 }
             } else if symbol_file_id != PRELUDE_FILE_ID {
                 // The symbol is weak and we can't be sure that the file that defined it will end up

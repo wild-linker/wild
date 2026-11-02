@@ -1033,6 +1033,22 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         }
     }
 
+    pub(crate) fn alternative_definitions(
+        &self,
+        hash: u64,
+        versioned: bool,
+        first_id: SymbolId,
+    ) -> &[SymbolId] {
+        let bucket = &self.buckets[hash as usize % self.buckets.len()];
+        let alternatives = if versioned {
+            bucket.alternative_versioned_definitions.get(&first_id)
+        } else {
+            bucket.alternative_definitions.get(&first_id)
+        };
+
+        alternatives.map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn all_unversioned_symbols(
         &self,
     ) -> impl Iterator<Item = (&PreHashed<UnversionedSymbolName<'data>>, &SymbolId)> {
