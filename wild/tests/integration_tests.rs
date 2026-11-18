@@ -794,6 +794,9 @@ impl WasmModuleInfo {
                         defined_global_i32.push(i32_const_from_expr(&global.init_expr));
                     }
                 }
+                Payload::TagSection(_) => {
+                    section_names.insert("Tag".to_owned());
+                }
                 Payload::ExportSection(section) => {
                     section_names.insert("Export".to_owned());
                     for export in section {

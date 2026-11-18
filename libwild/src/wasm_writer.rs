@@ -285,6 +285,10 @@ fn write_metadata_sections(
         section_buffers.get_mut(output_section_id::WASM_EXPORT),
     )?;
     copy_encoded_section(
+        encoded.tag.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_TAG),
+    )?;
+    copy_encoded_section(
         encoded.element.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_ELEMENT),
     )?;
@@ -636,6 +640,7 @@ pub(crate) fn build_import_section(imports: &[OutputImport<'_>]) -> Result<Impor
             OutputImportEntity::Global(ty) => {
                 wasm_encoder::EntityType::Global(convert_global_type(ty)?)
             }
+            OutputImportEntity::Tag(ty) => wasm_encoder::EntityType::Tag(ty),
             OutputImportEntity::Memory(ty) => {
                 wasm_encoder::EntityType::Memory(convert_memory_type(ty))
             }
@@ -723,6 +728,7 @@ pub(crate) enum OutputImportEntity {
     Global(wasmparser::GlobalType),
     Memory(wasmparser::MemoryType),
     Table(wasmparser::TableType),
+    Tag(wasm_encoder::TagType),
 }
 
 #[derive(Debug, Clone)]
@@ -811,6 +817,7 @@ pub(crate) struct EncodedMetadata {
     import: Option<Vec<u8>>,
     function: Option<Vec<u8>>,
     global: Option<Vec<u8>>,
+    tag: Option<Vec<u8>>,
     export: Option<Vec<u8>>,
     memory: Option<Vec<u8>>,
     table: Option<Vec<u8>>,
@@ -849,6 +856,7 @@ impl EncodedMetadata {
             crate::wasm::part_id::WASM_GLOBAL,
             self.global.as_ref(),
         );
+        add_encoded_section_size(sizes, crate::wasm::part_id::WASM_TAG, self.tag.as_ref());
         add_encoded_section_size(
             sizes,
             crate::wasm::part_id::WASM_EXPORT,
@@ -922,6 +930,17 @@ pub(crate) fn encode_metadata_sections(
         let global_section = build_global_section(&layout.globals)?;
         if !global_section.is_empty() {
             encoded.global = Some(encode_wasm_section(&global_section));
+        }
+    }
+
+    {
+        timing_phase!("Encode Wasm tag section");
+        let mut tag_section = wasm_encoder::TagSection::new();
+        for &tag in &layout.tags {
+            tag_section.tag(tag);
+        }
+        if !tag_section.is_empty() {
+            encoded.tag = Some(encode_wasm_section(&tag_section));
         }
     }
 
@@ -1070,7 +1089,9 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
                     set_name_first_wins(&mut global_names, next_global_import, import.name);
                     next_global_import += 1;
                 }
-                OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
+                OutputImportEntity::Memory(_)
+                | OutputImportEntity::Table(_)
+                | OutputImportEntity::Tag(_) => {}
             }
         }
 
