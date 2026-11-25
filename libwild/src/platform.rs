@@ -1743,6 +1743,10 @@ pub(crate) trait Symbol: std::fmt::Debug + Copy + Send + Sync + 'static {
         false
     }
 
+    fn is_file_symbol(&self) -> bool {
+        false
+    }
+
     fn is_func(&self) -> bool;
 
     fn is_ifunc(&self) -> bool {

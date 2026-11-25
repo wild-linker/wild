@@ -2475,15 +2475,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         output_kind: OutputKind,
         is_linker_script_symbol: bool,
     ) -> Resolution<Elf<C>> {
-        let mut resolution: Resolution<Elf<C>> = Resolution {
-            raw_value,
-            dynamic_symbol_index,
-            format_specific: ResolutionExt {
-                got_address: None,
-                plt_address: None,
-            },
-            flags,
-        };
+        let mut resolution = Resolution::<Elf<C>>::new(raw_value, flags);
+        resolution.dynamic_symbol_index = dynamic_symbol_index;
 
         if flags.needs_plt() {
             let plt_address = allocate_plt(memory_offsets, plt_entry_size(args.architecture()));
@@ -5139,6 +5132,10 @@ impl<T: ElfSymbol> platform::Symbol for T {
         object::read::elf::Sym::st_name(self, LittleEndian) != 0
     }
 
+    fn is_file_symbol(&self) -> bool {
+        self.st_type() == object::elf::STT_FILE
+    }
+
     fn is_default_strippable(&self, name: &[u8]) -> bool {
         (self.is_local() && name.starts_with(b".L"))
             || crate::symbol_db::is_mapping_symbol_name(name)
@@ -5581,6 +5578,7 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
 #[derive(Debug)]
 pub(crate) struct LayoutExt {
+    pub(crate) incremental_symbols: Option<crate::incremental_elf::InitialSymbolTable>,
     pub(crate) gnu_property_notes: Vec<GnuProperty>,
     pub(crate) riscv_attributes: RiscVAttributes,
     pub(crate) eflags: object::elf::FileFlags,
@@ -5648,6 +5646,7 @@ impl LayoutExt {
             has_eh_frame_input,
             num_got_plt_header_entries: A::NUM_GOT_PLT_HEADER_ENTRIES,
             shared_cies: SharedCies::default(),
+            incremental_symbols: None,
         })
     }
 
@@ -7998,7 +7997,7 @@ pub(crate) struct ClassifiedSymbolRelocation {
     r_type: object::elf::RelocationType,
     pub(crate) rel_kind: linker_utils::elf::RelocationKind,
     rel_size: RelocationSize,
-    next_modifier: RelocationModifier,
+    pub(crate) next_modifier: RelocationModifier,
     section_is_writable: bool,
 }
 

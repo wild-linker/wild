@@ -4,6 +4,7 @@
 //! disjoint regions in parallel. Auxiliary outputs are written as complete byte slices.
 
 use crate::bail;
+use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::host::fs::FilesystemKind;
@@ -297,6 +298,16 @@ pub trait FileSystem: Send + Sync + 'static {
     /// Creates the sized random-access output.
     fn create_output(&self, path: Arc<Path>, options: OutputOptions) -> Result<Self::Output>;
 
+    /// Reopens the existing output, preserving its contents. Must be implemented if using
+    /// incremental linking.
+    fn open_output_for_update(
+        &self,
+        _path: Arc<Path>,
+        _options: OutputOptions,
+    ) -> Result<Self::Output> {
+        bail!("Incremental linking with custom FileSystem requires open_output_for_update");
+    }
+
     /// Writes a complete auxiliary output.
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result;
 
@@ -305,6 +316,29 @@ pub trait FileSystem: Send + Sync + 'static {
     fn same_file_checker(&self, _path: &Path) -> impl Fn(&Self::Input) -> bool {
         |_| false
     }
+}
+
+fn replace_output_for_update<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: Arc<Path>,
+    mut options: OutputOptions,
+) -> Result<F::Output> {
+    let (input, _) = fs.open_input(&path, false)?;
+    check_update_size(&path, input.bytes().len() as u64, options.size)?;
+    options.file_replacement_mode = FileReplacementMode::UnlinkAndReplace;
+    let mut output = fs.create_output(path, options)?;
+    output.bytes_mut().copy_from_slice(input.bytes());
+    Ok(output)
+}
+
+fn check_update_size(path: &Path, actual: u64, expected: u64) -> Result {
+    ensure!(
+        actual == expected,
+        "Cannot update `{}`: expected {expected} bytes, found {actual}",
+        path.display()
+    );
+
+    Ok(())
 }
 
 /// The normal host operating-system filesystem.
@@ -606,6 +640,50 @@ impl FileSystem for OsFileSystem {
 
         output.buffer = buffer;
         Ok(output)
+    }
+
+    fn open_output_for_update(
+        &self,
+        path: Arc<Path>,
+        options: OutputOptions,
+    ) -> Result<Self::Output> {
+        let file = match File::options().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                return replace_output_for_update(self, path, options);
+            }
+
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to open output `{}` for updating", path.display())
+                });
+            }
+        };
+
+        let metadata = file.metadata()?;
+
+        ensure!(
+            metadata.is_file(),
+            "Cannot update a non-regular output file"
+        );
+
+        if crate::host::fs::may_have_multiple_links(&metadata) {
+            drop(file);
+            return replace_output_for_update(self, path, options);
+        }
+
+        check_update_size(&path, metadata.len(), options.size)?;
+        // The caller guarantees exclusive modification and releases this mapping before execution.
+        let buffer = unsafe { MmapOptions::new().map_mut(&file) }
+            .with_context(|| format!("Failed to map output `{}` for updating", path.display()))?;
+        advise_huge_pages_if_requested(&buffer, options.madvise_huge_pages == Some(true))?;
+
+        Ok(OsOutputFile {
+            file,
+            buffer: OsOutputBuffer::Mmap(buffer),
+            path,
+            cleanup_on_drop: false,
+        })
     }
 
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result {
