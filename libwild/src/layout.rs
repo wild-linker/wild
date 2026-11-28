@@ -752,17 +752,24 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                 .as_ref()
                 .ok_or_else(|| redirect.missing_resolution(name))?;
 
-            let section_id = if range.contains(canonical_target_id)
+            let symbol_value = if range.contains(canonical_target_id)
                 && let SymbolPlacement::Redirect(r) = &internal_symbols.symbol_definitions
                     [range.id_to_offset(canonical_target_id)]
                 .placement
             {
-                r.loc.section_id()
+                if r.loc.is_first_section() {
+                    SymbolValue::FirstSection(resolution.raw_value)
+                } else {
+                    SymbolValue::new(resolution.raw_value, r.loc.section_id())
+                }
             } else {
-                symbol_db.output_section_id(canonical_target_id)
+                SymbolValue::new(
+                    resolution.raw_value,
+                    symbol_db.output_section_id(canonical_target_id),
+                )
             };
 
-            Ok(SymbolValue::new(resolution.raw_value, section_id))
+            Ok(symbol_value)
         })?;
 
         let def_info = &mut internal_symbols.symbol_definitions[i];
@@ -777,7 +784,10 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                 .as_mut()
                 .ok_or_else(|| redirect.missing_resolution(def_info.name))?;
             resolution.raw_value = evaluated.value;
-            if evaluated.is_absolute() {
+            if evaluated.is_absolute()
+                || (matches!(redirect.loc, SymbolLoc::None)
+                    && !matches!(redirect.expression, Expression::Symbol(_)))
+            {
                 resolution.flags |= ValueFlags::ABSOLUTE;
             }
         }
