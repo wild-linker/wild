@@ -615,6 +615,51 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         Ok(())
     }
 
+    pub(crate) fn include_arch_synthetic_objects<
+        P: Platform,
+        A: crate::platform::Arch<Platform = P>,
+    >(
+        &self,
+        args: &'data P::Args,
+        loaded: &mut LoadedInputs<'data, P>,
+        herd: &'data Herd,
+    ) -> Result {
+        let objects = A::synthetic_archive_objects();
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let allocator = herd.get();
+        for (name, bytes) in objects {
+            let input_file = &*self.inputs_arena.alloc(InputFile {
+                filename: PathBuf::from(name),
+                original_filename: PathBuf::from(name),
+                modifiers: Modifiers {
+                    temporary: true,
+                    archive_semantics: true,
+                    ..Default::default()
+                },
+                data: InputStorage::Empty,
+            });
+            let input_ref = InputRef {
+                file: input_file.as_ref(),
+                data: bytes.as_slice(),
+                entry: None,
+            };
+            let kind = FileKind::identify_bytes(bytes, false)
+                .with_context(|| format!("Failed to identify {input_ref}"))?;
+            let input_bytes = InputBytes {
+                kind,
+                input: input_ref,
+                data: bytes.as_slice(),
+                modifiers: input_ref.file.modifiers,
+            };
+            loaded
+                .objects
+                .push(ParsedInputObject::new(&input_bytes, args, &allocator));
+        }
+        Ok(())
+    }
+
     fn extract_file<P: Platform>(
         &mut self,
         index: FileLoadIndex,

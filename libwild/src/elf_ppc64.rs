@@ -367,6 +367,145 @@ impl crate::platform::Arch for ElfPpc64 {
             offset_in_section,
         )
     }
+
+    fn synthetic_archive_objects() -> &'static [(&'static str, Vec<u8>)] {
+        ppc64_save_restore_objects()
+    }
+}
+
+/// Builds and caches the ELFv2 out-of-line GPR and FPR save/restore routines as lazy
+/// archive-semantics ELF objects so each routine group is linked only when referenced.
+fn ppc64_save_restore_objects() -> &'static [(&'static str, Vec<u8>)] {
+    static OBJECTS: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
+    OBJECTS.get_or_init(|| {
+        const STD_R0_16_R1: u32 = 0xf801_0010; // std r0, 16(r1)
+        const LD_R0_16_R1: u32 = 0xe801_0010; // ld r0, 16(r1)
+        const MTLR_R0: u32 = 0x7c08_03a6; // mtlr r0
+        const BLR: u32 = 0x4e80_0020; // blr
+
+        const fn disp(reg: u32) -> u32 {
+            (-8i32 * (32 - reg as i32)) as u32 & 0xffff
+        }
+        fn std_r1(reg: u32) -> u32 {
+            0xf801_0000 | (reg << 21) | disp(reg)
+        }
+        fn ld_r1(reg: u32) -> u32 {
+            0xe801_0000 | (reg << 21) | disp(reg)
+        }
+        fn std_r12(reg: u32) -> u32 {
+            0xf80c_0000 | (reg << 21) | disp(reg)
+        }
+        fn ld_r12(reg: u32) -> u32 {
+            0xe80c_0000 | (reg << 21) | disp(reg)
+        }
+        fn stfd_r1(reg: u32) -> u32 {
+            0xd801_0000 | (reg << 21) | disp(reg)
+        }
+        fn lfd_r1(reg: u32) -> u32 {
+            0xc801_0000 | (reg << 21) | disp(reg)
+        }
+
+        let build_linear = |prefix: &str, op: fn(u32) -> u32, tail: &[u32]| -> Vec<u8> {
+            let mut insns = Vec::with_capacity(18 + tail.len());
+            let mut syms = Vec::with_capacity(18);
+            for reg in 14..=31 {
+                syms.push((format!("{prefix}{reg}"), (insns.len() * 4) as u64));
+                insns.push(op(reg));
+            }
+            insns.extend_from_slice(tail);
+            build_save_restore_object(&insns, &syms)
+        };
+
+        let build_rest_14_29 = |prefix: &str, op: fn(u32) -> u32| -> Vec<u8> {
+            let mut insns = Vec::with_capacity(21);
+            let mut syms = Vec::with_capacity(16);
+            for reg in 14..=28 {
+                syms.push((format!("{prefix}{reg}"), (insns.len() * 4) as u64));
+                insns.push(op(reg));
+            }
+            syms.push((format!("{prefix}29"), (insns.len() * 4) as u64));
+            insns.extend_from_slice(&[LD_R0_16_R1, op(29), MTLR_R0, op(30), op(31), BLR]);
+            build_save_restore_object(&insns, &syms)
+        };
+
+        let build_rest_30_31 = |prefix: &str, op: fn(u32) -> u32| -> Vec<u8> {
+            let insns = [op(30), LD_R0_16_R1, op(31), MTLR_R0, BLR];
+            let syms = [(format!("{prefix}30"), 0), (format!("{prefix}31"), 4)];
+            build_save_restore_object(&insns, &syms)
+        };
+
+        vec![
+            (
+                "<ppc64-savegpr0>",
+                build_linear("_savegpr0_", std_r1, &[STD_R0_16_R1, BLR]),
+            ),
+            ("<ppc64-restgpr0>", build_rest_14_29("_restgpr0_", ld_r1)),
+            ("<ppc64-restgpr0-30>", build_rest_30_31("_restgpr0_", ld_r1)),
+            (
+                "<ppc64-savegpr1>",
+                build_linear("_savegpr1_", std_r12, &[BLR]),
+            ),
+            (
+                "<ppc64-restgpr1>",
+                build_linear("_restgpr1_", ld_r12, &[BLR]),
+            ),
+            (
+                "<ppc64-savefpr>",
+                build_linear("_savefpr_", stfd_r1, &[STD_R0_16_R1, BLR]),
+            ),
+            ("<ppc64-restfpr>", build_rest_14_29("_restfpr_", lfd_r1)),
+            ("<ppc64-restfpr-30>", build_rest_30_31("_restfpr_", lfd_r1)),
+        ]
+    })
+}
+
+fn build_save_restore_object(insns: &[u32], syms: &[(String, u64)]) -> Vec<u8> {
+    let mut obj = object::write::Object::new(
+        object::BinaryFormat::Elf,
+        object::Architecture::PowerPc64,
+        object::Endianness::Little,
+    );
+    obj.flags = object::FileFlags::Elf {
+        os_abi: object::elf::ELFOSABI_NONE,
+        abi_version: 0,
+        e_flags: object::elf::FileFlags(2),
+    };
+
+    let text = obj.section_id(object::write::StandardSection::Text);
+    let mut code = Vec::with_capacity(insns.len() * 4);
+    for &insn in insns {
+        code.extend_from_slice(&insn.to_le_bytes());
+    }
+    let total_size = code.len() as u64;
+    obj.set_section_data(text, code, 4);
+
+    // Mark stack as non-executable.
+    let gnu_stack = obj.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        object::SectionKind::Other,
+    );
+    obj.section_mut(gnu_stack).flags = object::SectionFlags::Elf {
+        sh_type: object::elf::SHT_PROGBITS,
+        sh_flags: object::elf::SectionFlags(0),
+    };
+    obj.set_section_data(gnu_stack, Vec::new(), 1);
+
+    for (name, offset) in syms {
+        obj.add_symbol(object::write::Symbol {
+            name: name.as_bytes().to_vec(),
+            value: *offset,
+            size: total_size - *offset,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Linkage,
+            weak: false,
+            section: object::write::SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+    }
+
+    obj.write()
+        .expect("Failed to construct ppc64 save/restore object")
 }
 
 fn is_addis(insn: u32) -> bool {

@@ -348,9 +348,13 @@ impl<F: FileSystem> Linker<F> {
 
         args.common().save_dir.finish(file_loader, args)?;
 
-        let loaded = loaded?;
+        let mut loaded = loaded?;
 
         let output_kind = OutputKind::new(args, file_loader);
+
+        if !output_kind.is_partial_link() {
+            file_loader.include_arch_synthetic_objects::<P, A>(args, &mut loaded, &self.herd)?;
+        }
 
         let output = file_writer::Output::new::<P>(args, output_kind, self.file_system.clone());
 
