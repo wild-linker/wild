@@ -1403,20 +1403,10 @@ const NUM_BUILTIN_SEGMENT_KINDS: usize = 5;
 
 enum SegmentBucket<'data> {
     BuiltIn(BuiltInSegmentKind),
-    Custom {
-        memory_index: u32,
-        name: &'data str,
-    },
-    Unmerged {
-        memory_index: u32,
-        name: Option<&'data str>,
-    },
-    InputPassive {
-        name: Option<&'data str>,
-    },
-    BssOtherMemory {
-        memory_index: u32,
-    },
+    Custom { name: &'data str },
+    BssNamed { name: &'data str },
+    Unmerged,
+    InputPassive { name: Option<&'data str> },
 }
 
 struct ClassifiedInputSegment<'data> {
@@ -1488,31 +1478,25 @@ fn classify_object_data_segments<'data>(
                 DataKind::Active { memory_index, .. } => {
                     let output_memory_index =
                         remap_wasm_index(&index_map.memory_indices, memory_index, "memory")?;
+                    ensure!(
+                        output_memory_index == 0,
+                        "Wasm multi-memory data segments are not supported yet"
+                    );
                     if info.is_some_and(WasmSegmentInfo::is_bss) && reloc_range.is_empty() {
-                        if output_memory_index == 0 {
+                        if merge_data_segments {
                             builtin_counts[BuiltInSegmentKind::Bss as usize] += 1;
                             SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss)
                         } else {
-                            SegmentBucket::BssOtherMemory {
-                                memory_index: output_memory_index,
+                            SegmentBucket::BssNamed {
+                                name: raw_name.unwrap_or(".bss"),
                             }
                         }
                     } else if merge_data_segments {
-                        classify_merged_active_segment(
-                            output_memory_index,
-                            raw_name,
-                            &mut builtin_counts,
-                        )
+                        classify_merged_active_segment(raw_name, &mut builtin_counts)
                     } else if let Some(name) = raw_name {
-                        SegmentBucket::Custom {
-                            memory_index: output_memory_index,
-                            name,
-                        }
+                        SegmentBucket::Custom { name }
                     } else {
-                        SegmentBucket::Unmerged {
-                            memory_index: output_memory_index,
-                            name: None,
-                        }
+                        SegmentBucket::Unmerged
                     }
                 }
             }
@@ -1544,42 +1528,25 @@ fn classify_object_data_segments<'data>(
 }
 
 fn classify_merged_active_segment<'data>(
-    memory_index: u32,
     raw_name: Option<&'data str>,
     builtin_counts: &mut [usize; NUM_BUILTIN_SEGMENT_KINDS],
 ) -> SegmentBucket<'data> {
     let Some(name) = raw_name else {
-        return SegmentBucket::Unmerged {
-            memory_index,
-            name: None,
-        };
+        return SegmentBucket::Unmerged;
     };
     if name == ".rodata" || name.starts_with(".rodata.") {
-        if memory_index == 0 {
-            builtin_counts[BuiltInSegmentKind::Rodata as usize] += 1;
-            return SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata);
-        }
-        return SegmentBucket::Custom {
-            memory_index,
-            name: ".rodata",
-        };
+        builtin_counts[BuiltInSegmentKind::Rodata as usize] += 1;
+        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata);
     }
     if name == ".data" || name.starts_with(".data.") {
-        if memory_index == 0 {
-            builtin_counts[BuiltInSegmentKind::Data as usize] += 1;
-            return SegmentBucket::BuiltIn(BuiltInSegmentKind::Data);
-        }
-        return SegmentBucket::Custom {
-            memory_index,
-            name: ".data",
-        };
+        builtin_counts[BuiltInSegmentKind::Data as usize] += 1;
+        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Data);
     }
-    SegmentBucket::Custom { memory_index, name }
+    SegmentBucket::Custom { name }
 }
 
 fn emit_merged_active_group<'data>(
     name: Option<&'data str>,
-    memory_index: u32,
     group: Vec<(u32, ClassifiedInputSegment<'data>)>,
     shared_memory: bool,
     memory_cursor: &mut u32,
@@ -1645,12 +1612,12 @@ fn emit_merged_active_group<'data>(
         let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
             offset_in_seg as usize,
             seg_start,
-            memory_index,
+            0,
             passive,
         )?;
         output_segments.push(OutputDataSegment {
             name,
-            output_memory_index: memory_index,
+            output_memory_index: 0,
             output_memory_offset: seg_start,
             size: offset_in_seg,
             encoded_output_size,
@@ -1666,8 +1633,7 @@ fn emit_merged_active_group<'data>(
 }
 
 fn layout_bss_group<'data>(
-    name: &'static str,
-    memory_index: u32,
+    name: &'data str,
     group: Vec<(u32, ClassifiedInputSegment<'data>)>,
     shared_memory: bool,
     omit_bss_from_data: bool,
@@ -1721,12 +1687,12 @@ fn layout_bss_group<'data>(
         let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
             offset_in_seg as usize,
             bss_start,
-            memory_index,
+            0,
             false,
         )?;
         output_segments.push(OutputDataSegment {
             name: Some(name),
-            output_memory_index: memory_index,
+            output_memory_index: 0,
             output_memory_offset: bss_start,
             size: offset_in_seg,
             encoded_output_size,
@@ -1799,13 +1765,13 @@ fn layout_data_segments<'data>(
     let mut tbss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Tbss as usize]);
     let mut bss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Bss as usize]);
     type ClassifiedSegmentEntry<'a> = (u32, ClassifiedInputSegment<'a>);
-    let mut custom_group_indices: HashMap<(u32, &'data str), usize> = HashMap::new();
-    let mut custom_groups: Vec<((u32, &'data str), Vec<ClassifiedSegmentEntry<'data>>)> =
-        Vec::new();
+    let mut custom_group_indices: HashMap<&'data str, usize> = HashMap::new();
+    let mut custom_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
+    let mut bss_named_indices: HashMap<&'data str, usize> = HashMap::new();
+    let mut bss_named_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
+    let mut bss_named_count = 0usize;
     let mut unmerged: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
     let mut input_passive: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
-    let mut bss_other_mem_indices: HashMap<u32, usize> = HashMap::new();
-    let mut bss_other_mem: Vec<(u32, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
 
     for (obj_idx, obj) in classified.into_iter().enumerate() {
         let obj_idx = u32::try_from(obj_idx).context("too many Wasm objects")?;
@@ -1816,40 +1782,39 @@ fn layout_data_segments<'data>(
                 SegmentBucket::BuiltIn(BuiltInSegmentKind::Tdata) => tdata.push((obj_idx, item)),
                 SegmentBucket::BuiltIn(BuiltInSegmentKind::Tbss) => tbss.push((obj_idx, item)),
                 SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss) => bss.push((obj_idx, item)),
-                SegmentBucket::Custom { memory_index, name } => {
-                    let key = (memory_index, name);
-                    if let Some(&idx) = custom_group_indices.get(&key) {
+                SegmentBucket::Custom { name } => {
+                    if let Some(&idx) = custom_group_indices.get(name) {
                         custom_groups[idx].1.push((obj_idx, item));
                     } else {
                         let idx = custom_groups.len();
-                        custom_group_indices.insert(key, idx);
-                        custom_groups.push((key, vec![(obj_idx, item)]));
+                        custom_group_indices.insert(name, idx);
+                        custom_groups.push((name, vec![(obj_idx, item)]));
                     }
                 }
-                SegmentBucket::Unmerged { .. } => unmerged.push((obj_idx, item)),
-                SegmentBucket::InputPassive { .. } => input_passive.push((obj_idx, item)),
-                SegmentBucket::BssOtherMemory { memory_index } => {
-                    if let Some(&idx) = bss_other_mem_indices.get(&memory_index) {
-                        bss_other_mem[idx].1.push((obj_idx, item));
+                SegmentBucket::BssNamed { name } => {
+                    bss_named_count += 1;
+                    if let Some(&idx) = bss_named_indices.get(name) {
+                        bss_named_groups[idx].1.push((obj_idx, item));
                     } else {
-                        let idx = bss_other_mem.len();
-                        bss_other_mem_indices.insert(memory_index, idx);
-                        bss_other_mem.push((memory_index, vec![(obj_idx, item)]));
+                        let idx = bss_named_groups.len();
+                        bss_named_indices.insert(name, idx);
+                        bss_named_groups.push((name, vec![(obj_idx, item)]));
                     }
                 }
+                SegmentBucket::Unmerged => unmerged.push((obj_idx, item)),
+                SegmentBucket::InputPassive { .. } => input_passive.push((obj_idx, item)),
             }
         }
     }
 
     let omit_bss_from_data = shared_memory || !import_memory;
-    let estimated_chunks = total_entries.saturating_sub(bss.len() + tbss.len());
+    let estimated_chunks = total_entries.saturating_sub(bss.len() + bss_named_count + tbss.len());
     let mut output_segments = Vec::new();
     let mut output_chunks = Vec::with_capacity(estimated_chunks);
     let mut shared_bss_fills = Vec::new();
 
     emit_merged_active_group(
         Some(".rodata"),
-        0,
         rodata,
         shared_memory,
         memory_cursor,
@@ -1860,7 +1825,6 @@ fn layout_data_segments<'data>(
     )?;
     emit_merged_active_group(
         Some(".data"),
-        0,
         data,
         shared_memory,
         memory_cursor,
@@ -1869,10 +1833,9 @@ fn layout_data_segments<'data>(
         &mut per_object_segment_places,
         &mut per_object_output_segment_indices,
     )?;
-    for ((memory_index, name), group) in custom_groups {
+    for (name, group) in custom_groups {
         emit_merged_active_group(
             Some(name),
-            memory_index,
             group,
             shared_memory,
             memory_cursor,
@@ -1884,9 +1847,6 @@ fn layout_data_segments<'data>(
     }
 
     for (obj_idx, item) in unmerged {
-        let SegmentBucket::Unmerged { memory_index, name } = item.bucket else {
-            unreachable!()
-        };
         *memory_cursor = u32::try_from(item.alignment.align_up(u64::from(*memory_cursor)))
             .context("Wasm data segment alignment overflow")?;
         let addr = *memory_cursor;
@@ -1913,12 +1873,12 @@ fn layout_data_segments<'data>(
             let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
                 len as usize,
                 addr,
-                memory_index,
+                0,
                 shared_memory,
             )?;
             output_segments.push(OutputDataSegment {
-                name,
-                output_memory_index: memory_index,
+                name: None,
+                output_memory_index: 0,
                 output_memory_offset: addr,
                 size: len,
                 encoded_output_size,
@@ -2035,7 +1995,6 @@ fn layout_data_segments<'data>(
             tls_base = *memory_cursor;
             emit_merged_active_group(
                 Some(".tdata"),
-                0,
                 tdata,
                 false,
                 memory_cursor,
@@ -2046,7 +2005,6 @@ fn layout_data_segments<'data>(
             )?;
             layout_bss_group(
                 ".tbss",
-                0,
                 tbss,
                 false,
                 omit_bss_from_data,
@@ -2060,7 +2018,6 @@ fn layout_data_segments<'data>(
 
     layout_bss_group(
         ".bss",
-        0,
         bss,
         shared_memory,
         omit_bss_from_data,
@@ -2069,10 +2026,9 @@ fn layout_data_segments<'data>(
         &mut shared_bss_fills,
         &mut per_object_segment_places,
     )?;
-    for (memory_index, group) in bss_other_mem {
+    for (name, group) in bss_named_groups {
         layout_bss_group(
-            ".bss",
-            memory_index,
+            name,
             group,
             shared_memory,
             omit_bss_from_data,

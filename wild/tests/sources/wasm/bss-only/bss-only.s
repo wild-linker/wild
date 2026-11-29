@@ -7,6 +7,21 @@
 //#NoSection: Data
 //#ExpectDataSegmentCount: 0
 
+//#Config:import-memory
+//#CompArgs: -mno-bulk-memory
+//#LinkArgs: --import-memory
+//#RunEnabled: false
+//#ExpectDataSegmentCount: 1
+//#ExpectDataSegmentName: 0=.bss
+
+//#Config:import-memory-no-merge
+//#CompArgs: -mno-bulk-memory
+//#LinkArgs: --import-memory --no-merge-data-segments
+//#RunEnabled: false
+//#ExpectDataSegmentCount: 2
+//#ExpectDataSegmentName: 0=.bss.a
+//#ExpectDataSegmentName: 1=.bss.b
+
     .globl _start
 _start:
     .functype _start () -> ()
