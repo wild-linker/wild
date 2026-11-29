@@ -1060,16 +1060,13 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
         // The addend is signed, while an input offset isn't, so fold it in with checked arithmetic
         // rather than wrapping. A wrapping result would be a huge offset that `find_string` would
         // then search backwards from.
-        let Some(offset) = i64::try_from(input_offset)
-            .ok()
-            .and_then(|offset| offset.checked_add(addend))
-            .and_then(|offset| u64::try_from(offset).ok())
-        else {
-            bail!(
-                "Merge-string offset {addend:#x} is outside its input section of size {section_size:#x}"
-            );
-        };
-        input_offset = offset;
+        input_offset = input_offset
+            .checked_add_signed(addend)
+            .with_context(|| {
+                format!(
+                    "Merge-string offset {addend:#x} is outside its input section of size {section_size:#x}"
+                )
+            })?;
     }
 
     if input_offset > section_size {
