@@ -6017,7 +6017,8 @@ fn layout_tags<'data>(
         .map(|t| vec![WASM_DEAD_INDEX; t.len()])
         .collect_vec();
 
-    // Then iterate all the imported tags and if not resolved locally, create the output import table.
+    // Then iterate all the imported tags and if not resolved locally, create the output import
+    // table.
     let mut imports = Vec::new();
     let mut shared = HashMap::new();
     let mut unresolved = Vec::new();
