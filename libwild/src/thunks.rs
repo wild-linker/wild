@@ -29,6 +29,7 @@ use crate::output_section_id::OutputSections;
 use crate::output_section_part_map::OutputSectionPartMap;
 use crate::part_id::PartId;
 use crate::platform::Arch;
+use crate::platform::ObjectFile as _;
 use crate::platform::Platform;
 use crate::platform::RelocationKindInfo as _;
 use crate::platform::SectionAttributes as _;
@@ -148,10 +149,27 @@ impl ThunkLayoutBuilder {
 
         let primary_ranges = collect_primary_ranges(group_states, non_primary_text_size);
 
-        let mut block_builders =
+        let num_blocks =
             assign_thunk_blocks_to_groups(group_states, &primary_ranges, self.branch_range);
 
+        let mut block_builders = (0..num_blocks.max(1))
+            .map(|_| ThunkBlockBuilder::default())
+            .collect_vec();
+
+        for group in group_states.iter() {
+            for file in &group.files {
+                if let FileLayoutState::Object(obj) = file
+                    && obj.post_gc_primary_bytes > 0
+                {
+                    block_builders[obj.thunk_block_id.as_usize()]
+                        .objects
+                        .push(obj);
+                }
+            }
+        }
+
         self.process_primary_part_refs(
+            group_states,
             &primary_ranges,
             symbol_db,
             per_symbol_flags,
@@ -201,8 +219,17 @@ impl ThunkLayoutBuilder {
             .extend(core::mem::take(&mut self.non_primary_referenced_symbols));
     }
 
+    pub(crate) fn add_non_primary_referenced_symbol(&self, symbol_id: SymbolId) {
+        self.non_primary_referenced_symbols.push(symbol_id);
+    }
+
+    pub(crate) fn primary_function_part_id(&self) -> PartId {
+        self.primary_function_part_id
+    }
+
     fn process_primary_part_refs<'data, P: Platform>(
         &self,
+        group_states: &[layout::GroupState<'data, P>],
         primary_ranges: &[Vec<Option<(u64, u64)>>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, P>,
         per_symbol_flags: &crate::value_flags::PerSymbolFlags,
@@ -215,12 +242,39 @@ impl ThunkLayoutBuilder {
 
             if definition_flags.contains(ValueFlags::IFUNC)
                 || definition_flags.contains(ValueFlags::DYNAMIC)
-                || symbol_db.part_id_for_symbol(definition_id) != self.primary_function_part_id
             {
                 return None;
             }
 
             let fid = symbol_db.file_id_for_symbol(definition_id);
+            if let Some(FileLayoutState::Object(obj)) =
+                group_states.get(fid.group()).and_then(|g| g.files.get(fid.file()))
+            {
+                let local_idx = obj.symbol_id_range.id_to_input(definition_id);
+                if let Ok(sym) = obj.object.symbol(local_idx)
+                    && let Ok(Some(sec_idx)) = obj.object.symbol_section(sym, local_idx)
+                    && let crate::resolution::SectionSlot::IcfFolded(leader) = obj.sections[sec_idx.0]
+                {
+                    if let FileLayoutState::Object(leader_obj) =
+                        &group_states[leader.file_id.group()].files[leader.file_id.file()]
+                    {
+                        let leader_part_id = leader_obj.section_part_id(
+                            leader.section_index.into(),
+                            &symbol_db.section_part_ids,
+                        );
+                        if leader_part_id != self.primary_function_part_id {
+                            return None;
+                        }
+                        return primary_ranges[leader.file_id.group()][leader.file_id.file()];
+                    }
+                    return None;
+                }
+            }
+
+            if symbol_db.part_id_for_symbol(definition_id) != self.primary_function_part_id {
+                return None;
+            }
+
             primary_ranges[fid.group()][fid.file()]
         };
 
@@ -349,11 +403,11 @@ pub(crate) fn handle_thunk_extensions_for_relocation<A: Arch>(
     }
 }
 
-fn assign_thunk_blocks_to_groups<'data, 'state, P: Platform>(
-    group_states: &'state mut [layout::GroupState<'data, P>],
+fn assign_thunk_blocks_to_groups<'data, P: Platform>(
+    group_states: &mut [layout::GroupState<'data, P>],
     primary_ranges: &[Vec<Option<(u64, u64)>>],
     max_branch_range: u64,
-) -> Vec<ThunkBlockBuilder<'data, 'state, P>> {
+) -> usize {
     verbose_timing_phase!("Assign thunk blocks");
 
     let post_gc_bounds = group_states
@@ -374,7 +428,7 @@ fn assign_thunk_blocks_to_groups<'data, 'state, P: Platform>(
         })
         .collect_vec();
 
-    let num_blocks = assign_thunk_blocks(
+    assign_thunk_blocks(
         post_gc_bounds.iter().copied(),
         max_branch_range,
         |fid, bid, is_owner| {
@@ -383,25 +437,7 @@ fn assign_thunk_blocks_to_groups<'data, 'state, P: Platform>(
                 obj.owns_thunk_block = is_owner;
             }
         },
-    );
-
-    let mut block_builders = (0..num_blocks.max(1))
-        .map(|_| ThunkBlockBuilder::default())
-        .collect_vec();
-
-    for group in group_states.iter() {
-        for file in &group.files {
-            if let FileLayoutState::Object(obj) = file
-                && obj.post_gc_primary_bytes > 0
-            {
-                block_builders[obj.thunk_block_id.as_usize()]
-                    .objects
-                    .push(obj);
-            }
-        }
-    }
-
-    block_builders
+    )
 }
 
 /// Assigns objects to thunk blocks based on their post-GC positions.
