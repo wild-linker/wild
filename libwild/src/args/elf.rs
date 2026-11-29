@@ -69,6 +69,8 @@ pub struct ElfArgs {
     pub(crate) soname: Option<String>,
     pub(crate) exclude_libs: ExcludeLibs,
     pub(crate) gc_sections: bool,
+    pub(crate) icf: IcfMode,
+    pub(crate) print_icf_sections: bool,
     pub(crate) build_id: BuildIdOption,
 
     // Whether to emit errors if our input objects have undefined symbols that we can't resolve. If
@@ -178,6 +180,14 @@ pub struct ElfArgs {
 
     pub(crate) only_keep_debug_requested: bool,
     pub(crate) strip_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IcfMode {
+    #[default]
+    None,
+    All,
+    // TODO: `--icf=safe`
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +413,8 @@ impl Default for ElfArgs {
             // slow or slower than --gc-sections. For that reason, the latter is
             // probably a good default.
             gc_sections: true,
+            icf: IcfMode::None,
+            print_icf_sections: false,
             merge_sections: true,
             copy_relocations: CopyRelocations::Allowed,
             version_script_path: None,
@@ -1925,9 +1937,28 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
         .help("Enable identical code folding (merge duplicate functions)")
         .execute(|args, _modifier_stack, value| {
             match value {
-                "none" => {}
+                "none" => args.icf = IcfMode::None,
+                "all" => args.icf = IcfMode::All,
                 other => args.warn_unsupported(&format!("--icf={other}"))?,
             }
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("print-icf-sections")
+        .help("List identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no-print-icf-sections")
+        .help("Do not list identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = false;
             Ok(())
         });
 
