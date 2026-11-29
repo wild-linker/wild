@@ -33,6 +33,7 @@ pub(crate) mod glob_match;
 pub(crate) mod grouping;
 pub(crate) mod hash;
 pub(crate) mod host;
+pub(crate) mod icf;
 pub(crate) mod input_data;
 pub(crate) mod input_section_id;
 pub(crate) mod layout;
