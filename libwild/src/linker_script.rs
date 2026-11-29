@@ -376,10 +376,24 @@ fn parse_token<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     }
 }
 
+#[inline]
 pub(crate) fn skip_comments_and_whitespace(input: &mut &BStr) -> winnow::Result<()> {
-    loop {
-        multispace0(input)?;
+    let bytes = &**input;
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    *input = BStr::new(&bytes[i..]);
+    if bytes.get(i) == Some(&b'#') || bytes[i..].starts_with(b"/*") {
+        skip_comments(input)?;
+    }
+    Ok(())
+}
 
+#[cold]
+#[inline(never)]
+fn skip_comments(input: &mut &BStr) -> winnow::Result<()> {
+    loop {
         if input.starts_with(b"#") {
             take_until(1.., "\n").parse_next(input)?;
         } else if input.starts_with(b"/*") {
@@ -392,6 +406,7 @@ pub(crate) fn skip_comments_and_whitespace(input: &mut &BStr) -> winnow::Result<
         } else {
             return Ok(());
         }
+        multispace0(input)?;
     }
 }
 
