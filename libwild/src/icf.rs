@@ -1,12 +1,1052 @@
+use crate::alignment::Alignment;
+use crate::args::elf::IcfMode;
+use crate::elf;
+use crate::elf::EhFrameHdrEntry;
+use crate::elf::Elf;
+use crate::elf::ElfClass;
+use crate::elf::RelocationRequirement;
+use crate::elf::RelrEncoder;
+use crate::elf::RelrEntryEncoding;
+use crate::elf::part_id as elf_part_id;
+use crate::error::Result;
+use crate::input_data::FileId;
+use crate::input_section_id::InputSectionId;
+use crate::input_section_id::InputSectionIndex;
+use crate::layout::FileLayoutState;
+use crate::layout::GroupState;
+use crate::layout::ObjectLayoutState;
+use crate::output_section_id::OutputSectionId;
+use crate::output_section_id::OutputSections;
+use crate::output_section_map::OutputSectionMap;
+use crate::part_id::PartId;
+use crate::platform::Arch;
+use crate::platform::ObjectFile as _;
+use crate::platform::Platform as _;
+use crate::platform::Relocation as _;
+use crate::platform::SectionHeader as _;
+use crate::resolution::IcfLeader;
+use crate::resolution::SectionSlot;
+use crate::string_merging;
+use crate::string_merging::MergedStringsSection;
+use crate::symbol_db::SymbolDb;
+use crate::symbol_db::SymbolId;
+use crate::thunks::ThunkLayoutBuilder;
+use crate::timing_phase;
+use crate::value_flags::FlagsForSymbol as _;
+use crate::value_flags::PerSymbolFlags;
+use crate::verbose_timing_phase;
+use hashbrown::HashMap;
+use linker_utils::relaxation::RelocationModifier;
+use object::LittleEndian;
+use object::read::elf::SectionHeader as _;
+use rayon::iter::IndexedParallelIterator;
+use rayon::iter::IntoParallelIterator;
 use rayon::iter::IntoParallelRefIterator;
+use rayon::iter::IntoParallelRefMutIterator;
 use rayon::iter::ParallelIterator;
+use smallvec::SmallVec;
 use std::hash::BuildHasher as _;
+use std::hash::Hash as _;
 use std::hash::Hasher as _;
+use std::io::BufWriter;
+use std::io::Write as _;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 /// Maximum number of parallel refinement rounds before falling back to Valmari (2012).
 const MAX_PARALLEL_REFINEMENT_ROUNDS: usize = 8;
+
+const NOT_ELIGIBLE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct EligibleSection {
+    file_id: FileId,
+    section_index: InputSectionIndex,
+    input_section_id: InputSectionId,
+    output_section_id: OutputSectionId,
+    alignment: Alignment,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RelocTargetKey {
+    None(i64),
+    FixedSymbol(SymbolId, i64),
+    MergedString(OutputSectionId, u32, i64),
+    FixedSection(InputSectionId, i64),
+    Eligible {
+        target_icf_idx: u32,
+        offset_plus_addend: i64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Round0RelocTarget {
+    None(i64),
+    FixedSymbol(SymbolId, i64),
+    MergedString(OutputSectionId, u32, i64),
+    FixedSection(InputSectionId, i64),
+    Eligible(i64),
+}
+
+impl RelocTargetKey {
+    fn to_round0(self) -> Round0RelocTarget {
+        match self {
+            Self::None(a) => Round0RelocTarget::None(a),
+            Self::FixedSymbol(s, a) => Round0RelocTarget::FixedSymbol(s, a),
+            Self::MergedString(sec, off, a) => Round0RelocTarget::MergedString(sec, off, a),
+            Self::FixedSection(sec, off) => Round0RelocTarget::FixedSection(sec, off),
+            Self::Eligible {
+                offset_plus_addend, ..
+            } => Round0RelocTarget::Eligible(offset_plus_addend),
+        }
+    }
+}
+
+type CieKey<'data> = (
+    &'data [u8],
+    SmallVec<[(u32, object::elf::RelocationType, Option<SymbolId>, i64); 1]>,
+);
+
+struct IcfContext<'a, 'data, C: ElfClass> {
+    groups: &'a [GroupState<'data, Elf<C>>],
+    symbol_db: &'a SymbolDb<'data, Elf<C>>,
+    per_symbol_flags: &'a PerSymbolFlags,
+    merged_strings: &'a OutputSectionMap<MergedStringsSection<'data>>,
+    sections: &'a [EligibleSection],
+    section_id_to_icf_idx: &'a [u32],
+    fdes_by_section: &'a [SmallVec<[u32; 1]>],
+    cie_icf_ids: &'a [Vec<Vec<u32>>],
+}
+
+impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
+    #[inline(always)]
+    fn object(&self, file_id: FileId) -> &'a ObjectLayoutState<'data, Elf<C>> {
+        match &self.groups[file_id.group()].files[file_id.file()] {
+            FileLayoutState::Object(obj) => obj,
+            _ => unreachable!("ICF section must belong to an Object file"),
+        }
+    }
+
+    fn classify_target(
+        &self,
+        src_obj: &ObjectLayoutState<'data, Elf<C>>,
+        symbol: Option<object::SymbolIndex>,
+        addend: i64,
+    ) -> Result<RelocTargetKey> {
+        let Some(sym_index) = symbol else {
+            return Ok(RelocTargetKey::None(addend));
+        };
+
+        let local_sym_id = src_obj.symbol_id_range.input_to_id(sym_index);
+        let def_sym_id = self.symbol_db.definition(local_sym_id);
+        let mut flags = self.per_symbol_flags.flags_for_symbol(def_sym_id);
+        flags.merge(self.per_symbol_flags.flags_for_symbol(local_sym_id));
+
+        // Interposable symbols may be preempted at runtime, so references to distinct
+        // interposable symbols must remain distinct.
+        if flags.is_interposable()
+            || flags.is_dynamic()
+            || flags.is_ifunc()
+            || flags.is_absolute()
+        {
+            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+        }
+
+        let target_file_id = self.symbol_db.file_id_for_symbol(def_sym_id);
+        let FileLayoutState::Object(target_obj) =
+            &self.groups[target_file_id.group()].files[target_file_id.file()]
+        else {
+            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+        };
+
+        let target_local_idx = target_obj.symbol_id_range.id_to_input(def_sym_id);
+        let target_sym = target_obj.object.symbol(target_local_idx)?;
+        let Some(target_sec_idx) = target_obj
+            .object
+            .symbol_section(target_sym, target_local_idx)?
+        else {
+            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+        };
+
+        if matches!(
+            target_obj.sections[target_sec_idx.0],
+            SectionSlot::MergeStrings(_)
+        ) && let Some((out_sec, bucket_off, residual)) =
+            string_merging::get_merged_string_key::<Elf<C>>(
+                target_local_idx,
+                addend,
+                target_obj.object,
+                &target_obj.sections,
+                &self.symbol_db.section_part_ids,
+                target_obj.section_id_range,
+                self.merged_strings,
+            )?
+        {
+            return Ok(RelocTargetKey::MergedString(out_sec, bucket_off, residual));
+        }
+
+        let sym_offset = target_obj
+            .object
+            .symbol_offset_in_section(target_sym, target_sec_idx)?;
+        let offset_plus_addend = (sym_offset as i64).wrapping_add(addend);
+        let target_sec_id = target_obj.section_id_range.input_to_id(target_sec_idx);
+        let target_icf_idx = self.section_id_to_icf_idx[target_sec_id.as_usize()];
+        if target_icf_idx != NOT_ELIGIBLE {
+            Ok(RelocTargetKey::Eligible {
+                target_icf_idx,
+                offset_plus_addend,
+            })
+        } else {
+            Ok(RelocTargetKey::FixedSection(
+                target_sec_id,
+                offset_plus_addend,
+            ))
+        }
+    }
+
+    fn hash_section_round0(&self, icf_idx: usize) -> Result<u64> {
+        let sec = self.sections[icf_idx];
+        let obj = self.object(sec.file_id);
+        let sec_idx: object::SectionIndex = sec.section_index.into();
+        let header = obj.object.section(sec_idx)?;
+        let data = obj.object.raw_section_data(header)?;
+
+        let mut hasher = foldhash::fast::FixedState::default().build_hasher();
+        sec.output_section_id.hash(&mut hasher);
+        header.sh_type(LittleEndian).hash(&mut hasher);
+        (header.sh_flags(LittleEndian).0 & !object::elf::SHF_GROUP.0).hash(&mut hasher);
+        data.len().hash(&mut hasher);
+        hasher.write(data);
+
+        let fde_indices = &self.fdes_by_section[icf_idx];
+        fde_indices.len().hash(&mut hasher);
+        let obj_cie_ids = &self.cie_icf_ids[sec.file_id.group()][sec.file_id.file()];
+        for &fde_idx in fde_indices {
+            let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
+            obj_cie_ids[fde.cie_index as usize].hash(&mut hasher);
+            fde.pc_begin_offset.hash(&mut hasher);
+            fde.bytes_after_header.len().hash(&mut hasher);
+            hasher.write(fde.bytes_after_header);
+            fde.relocations.len().hash(&mut hasher);
+            for rel in &fde.relocations {
+                rel.offset_in_entry.hash(&mut hasher);
+                rel.r_type.hash(&mut hasher);
+                self.classify_target(obj, rel.symbol, rel.addend)?
+                    .to_round0()
+                    .hash(&mut hasher);
+            }
+        }
+
+        let mut rel_count = 0usize;
+        obj.relocations(sec_idx)?.for_each(|rel| {
+            rel_count += 1;
+            rel.offset().hash(&mut hasher);
+            rel.raw_type().hash(&mut hasher);
+            self.classify_target(obj, rel.symbol(), rel.addend())?
+                .to_round0()
+                .hash(&mut hasher);
+            Ok(RelocationModifier::Normal)
+        })?;
+        rel_count.hash(&mut hasher);
+
+        Ok(hasher.finish())
+    }
+
+    fn sections_equal_round0(&self, a_idx: usize, b_idx: usize) -> Result<bool> {
+        let a = self.sections[a_idx];
+        let b = self.sections[b_idx];
+        if a.output_section_id != b.output_section_id {
+            return Ok(false);
+        }
+
+        let obj_a = self.object(a.file_id);
+        let obj_b = self.object(b.file_id);
+        let sec_idx_a: object::SectionIndex = a.section_index.into();
+        let sec_idx_b: object::SectionIndex = b.section_index.into();
+        let hdr_a = obj_a.object.section(sec_idx_a)?;
+        let hdr_b = obj_b.object.section(sec_idx_b)?;
+
+        if hdr_a.sh_type(LittleEndian) != hdr_b.sh_type(LittleEndian) {
+            return Ok(false);
+        }
+        let flag_mask = !object::elf::SHF_GROUP.0;
+        if (hdr_a.sh_flags(LittleEndian).0 & flag_mask)
+            != (hdr_b.sh_flags(LittleEndian).0 & flag_mask)
+        {
+            return Ok(false);
+        }
+
+        let data_a = obj_a.object.raw_section_data(hdr_a)?;
+        let data_b = obj_b.object.raw_section_data(hdr_b)?;
+        if data_a != data_b {
+            return Ok(false);
+        }
+
+        let fdes_a = &self.fdes_by_section[a_idx];
+        let fdes_b = &self.fdes_by_section[b_idx];
+        if fdes_a.len() != fdes_b.len() {
+            return Ok(false);
+        }
+        if !fdes_a.is_empty() {
+            let cie_ids_a = &self.cie_icf_ids[a.file_id.group()][a.file_id.file()];
+            let cie_ids_b = &self.cie_icf_ids[b.file_id.group()][b.file_id.file()];
+            for (&fa_i, &fb_i) in fdes_a.iter().zip(fdes_b.iter()) {
+                let fa = &obj_a.format_specific.icf_fdes[fa_i as usize];
+                let fb = &obj_b.format_specific.icf_fdes[fb_i as usize];
+                if cie_ids_a[fa.cie_index as usize] != cie_ids_b[fb.cie_index as usize]
+                    || fa.pc_begin_offset != fb.pc_begin_offset
+                    || fa.bytes_after_header != fb.bytes_after_header
+                    || fa.relocations.len() != fb.relocations.len()
+                {
+                    return Ok(false);
+                }
+                for (ra, rb) in fa.relocations.iter().zip(fb.relocations.iter()) {
+                    if ra.offset_in_entry != rb.offset_in_entry
+                        || ra.r_type != rb.r_type
+                        || self.classify_target(obj_a, ra.symbol, ra.addend)?.to_round0()
+                            != self.classify_target(obj_b, rb.symbol, rb.addend)?.to_round0()
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        let mut rels_a: SmallVec<[(u64, object::elf::RelocationType, Round0RelocTarget); 8]> =
+            SmallVec::new();
+        obj_a.relocations(sec_idx_a)?.for_each(|rel| {
+            rels_a.push((
+                rel.offset(),
+                rel.raw_type(),
+                self.classify_target(obj_a, rel.symbol(), rel.addend())?
+                    .to_round0(),
+            ));
+            Ok(RelocationModifier::Normal)
+        })?;
+
+        let mut rel_pos = 0usize;
+        let mut mismatch = false;
+        obj_b.relocations(sec_idx_b)?.for_each(|rel| {
+            if mismatch {
+                return Ok(RelocationModifier::Normal);
+            }
+            if rel_pos >= rels_a.len() {
+                mismatch = true;
+                return Ok(RelocationModifier::Normal);
+            }
+            let expected = rels_a[rel_pos];
+            rel_pos += 1;
+            if rel.offset() != expected.0
+                || rel.raw_type() != expected.1
+                || self
+                    .classify_target(obj_b, rel.symbol(), rel.addend())?
+                    .to_round0()
+                    != expected.2
+            {
+                mismatch = true;
+            }
+            Ok(RelocationModifier::Normal)
+        })?;
+
+        Ok(!mismatch && rel_pos == rels_a.len())
+    }
+}
+
+pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
+    groups: &mut [GroupState<'data, Elf<C>>],
+    symbol_db: &mut SymbolDb<'data, Elf<C>>,
+    per_symbol_flags: &PerSymbolFlags,
+    output_sections: &OutputSections<'data, Elf<C>>,
+    merged_strings: &OutputSectionMap<MergedStringsSection<'data>>,
+    thunk_layout_builder: Option<&ThunkLayoutBuilder>,
+) -> Result<bool> {
+    if symbol_db.args.icf == IcfMode::None || symbol_db.args.should_output_partial_object {
+        return Ok(false);
+    }
+
+    timing_phase!("Identical code folding");
+
+    let cie_icf_ids = uniquify_cies(groups, symbol_db);
+    let (sections, section_id_to_icf_idx, fdes_by_section) =
+        gather_eligible_sections(groups, symbol_db, output_sections)?;
+
+    if sections.len() < 2 {
+        return Ok(false);
+    }
+
+    let (mut class_id, mut candidate_classes, mut next_class_id) = {
+        let ctx = IcfContext {
+            groups,
+            symbol_db,
+            per_symbol_flags,
+            merged_strings,
+            sections: &sections,
+            section_id_to_icf_idx: &section_id_to_icf_idx,
+            fdes_by_section: &fdes_by_section,
+            cie_icf_ids: &cie_icf_ids,
+        };
+        partition_round0(&ctx)?
+    };
+
+    if candidate_classes.is_empty() {
+        return Ok(false);
+    }
+
+    let (edges, edge_indices, active_classes) = {
+        let ctx = IcfContext {
+            groups,
+            symbol_db,
+            per_symbol_flags,
+            merged_strings,
+            sections: &sections,
+            section_id_to_icf_idx: &section_id_to_icf_idx,
+            fdes_by_section: &fdes_by_section,
+            cie_icf_ids: &cie_icf_ids,
+        };
+        gather_active_edges(&ctx, &mut candidate_classes)?
+    };
+
+    if !active_classes.is_empty() {
+        verbose_timing_phase!("Refine ICF partitions");
+        refine_partitions(
+            &mut class_id,
+            active_classes,
+            &edges,
+            &edge_indices,
+            &mut next_class_id,
+        );
+    }
+
+    // Group surviving multi-member equivalence classes by final class ID. Only vertices that were
+    // in a Round 0 candidate class can belong to a multi-member final class.
+    let mut final_classes: Vec<Vec<u32>> = {
+        verbose_timing_phase!("Group final ICF classes");
+        let mut by_class: HashMap<u32, Vec<u32>> = HashMap::new();
+        for members in &candidate_classes {
+            for &v in members {
+                by_class.entry(class_id[v as usize]).or_default().push(v);
+            }
+        }
+        let mut classes: Vec<Vec<u32>> = by_class
+            .into_values()
+            .filter(|members| members.len() >= 2)
+            .collect();
+        for members in &mut classes {
+            members.sort_unstable();
+        }
+        classes.sort_unstable_by_key(|members| members[0]);
+        classes
+    };
+
+    if final_classes.is_empty() {
+        return Ok(false);
+    }
+
+    if symbol_db.args.print_icf_sections {
+        print_icf_sections(groups, &sections, &final_classes)?;
+    }
+
+    apply_folding::<C, A>(
+        groups,
+        symbol_db,
+        per_symbol_flags,
+        output_sections,
+        thunk_layout_builder,
+        &sections,
+        &fdes_by_section,
+        &mut final_classes,
+    )?;
+
+    Ok(true)
+}
+
+fn uniquify_cies<'data, C: ElfClass>(
+    groups: &[GroupState<'data, Elf<C>>],
+    symbol_db: &SymbolDb<'data, Elf<C>>,
+) -> Vec<Vec<Vec<u32>>> {
+    verbose_timing_phase!("Uniquify CIEs for ICF");
+    let mut map: HashMap<CieKey<'data>, u32> = HashMap::new();
+
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .files
+                .iter()
+                .map(|file| {
+                    let FileLayoutState::Object(obj) = file else {
+                        return Vec::new();
+                    };
+                    obj.format_specific
+                        .icf_cies
+                        .iter()
+                        .map(|cie| {
+                            let rels: SmallVec<[_; 1]> = cie
+                                .relocations
+                                .iter()
+                                .map(|rel| {
+                                    let sym = rel.symbol.map(|s| {
+                                        symbol_db.definition(obj.symbol_id_range.input_to_id(s))
+                                    });
+                                    (rel.offset_in_entry, rel.r_type, sym, rel.addend)
+                                })
+                                .collect();
+                            let next_id = map.len() as u32;
+                            *map.entry((cie.bytes, rels)).or_insert(next_id)
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn is_c_identifier(name: &[u8]) -> bool {
+    let Some((&first, rest)) = name.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_eligible_section<C: ElfClass>(
+    obj: &ObjectLayoutState<'_, Elf<C>>,
+    section_index: object::SectionIndex,
+    slot: &SectionSlot,
+) -> Result<bool> {
+    let SectionSlot::Loaded(sec) = slot else {
+        return Ok(false);
+    };
+    if sec.size == 0 {
+        return Ok(false);
+    }
+
+    let header = obj.object.section(section_index)?;
+    if !header.is_alloc() || header.is_no_bits() || header.is_tls() {
+        return Ok(false);
+    }
+
+    let name = obj.object.section_name(section_index).unwrap_or_default();
+    if is_c_identifier(name) {
+        return Ok(false);
+    }
+
+    if header.is_executable() {
+        return Ok(name != b".init" && name != b".fini");
+    }
+
+    Ok(name == b".gcc_except_table" || name.starts_with(b".gcc_except_table."))
+}
+
+fn gather_eligible_sections<'data, C: ElfClass>(
+    groups: &[GroupState<'data, Elf<C>>],
+    symbol_db: &SymbolDb<'data, Elf<C>>,
+    output_sections: &OutputSections<'data, Elf<C>>,
+) -> Result<(Vec<EligibleSection>, Vec<u32>, Vec<SmallVec<[u32; 1]>>)> {
+    verbose_timing_phase!("Gather ICF sections");
+
+    let per_group: Vec<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> = groups
+        .par_iter()
+        .map(|group| -> Result<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> {
+            let mut out = Vec::new();
+            for file in &group.files {
+                let FileLayoutState::Object(obj) = file else {
+                    continue;
+                };
+                let mut fdes_for_obj: HashMap<InputSectionIndex, SmallVec<[u32; 1]>> =
+                    HashMap::new();
+                for (fde_idx, fde) in obj.format_specific.icf_fdes.iter().enumerate() {
+                    fdes_for_obj
+                        .entry(fde.target_section)
+                        .or_default()
+                        .push(fde_idx as u32);
+                }
+
+                for (idx, slot) in obj.sections.iter().enumerate() {
+                    let sec_idx = object::SectionIndex(idx);
+                    if !is_eligible_section(obj, sec_idx, slot)? {
+                        continue;
+                    }
+                    let input_section_id = obj.section_id_range.input_to_id(sec_idx);
+                    let part_id = symbol_db.section_part_ids[input_section_id.as_usize()];
+                    let output_section_id = part_id.output_section_id::<Elf<C>>();
+                    let alignment = part_id.alignment(output_sections);
+                    let sec_fdes = fdes_for_obj
+                        .remove(&InputSectionIndex::from(sec_idx))
+                        .unwrap_or_default();
+                    out.push((
+                        EligibleSection {
+                            file_id: obj.file_id,
+                            section_index: sec_idx.into(),
+                            input_section_id,
+                            output_section_id,
+                            alignment,
+                        },
+                        sec_fdes,
+                    ));
+                }
+            }
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let total: usize = per_group.iter().map(Vec::len).sum();
+    let mut sections = Vec::with_capacity(total);
+    let mut fdes_by_section = Vec::with_capacity(total);
+    let mut section_id_to_icf_idx = vec![NOT_ELIGIBLE; symbol_db.section_part_ids.len()];
+
+    for group_secs in per_group {
+        for (sec, fdes) in group_secs {
+            let icf_idx = sections.len() as u32;
+            section_id_to_icf_idx[sec.input_section_id.as_usize()] = icf_idx;
+            sections.push(sec);
+            fdes_by_section.push(fdes);
+        }
+    }
+
+    Ok((sections, section_id_to_icf_idx, fdes_by_section))
+}
+
+fn partition_round0<C: ElfClass>(
+    ctx: &IcfContext<'_, '_, C>,
+) -> Result<(Vec<u32>, Vec<Vec<u32>>, u32)> {
+    verbose_timing_phase!("ICF initial partition");
+    let n = ctx.sections.len();
+
+    let hashes: Vec<u64> = (0..n)
+        .into_par_iter()
+        .map(|i| ctx.hash_section_round0(i))
+        .collect::<Result<Vec<_>>>()?;
+
+    let num_buckets = rayon::current_num_threads().next_power_of_two().max(1);
+    let bucket_mask = num_buckets - 1;
+
+    let mut buckets: Vec<Vec<(u64, u32)>> = vec![Vec::new(); num_buckets];
+    for (idx, &h) in hashes.iter().enumerate() {
+        buckets[(h as usize) & bucket_mask].push((h, idx as u32));
+    }
+
+    let bucket_classes: Vec<Vec<Vec<u32>>> = buckets
+        .into_par_iter()
+        .map(|mut entries| -> Result<Vec<Vec<u32>>> {
+            entries.sort_unstable_by_key(|&(h, idx)| (h, idx));
+            let mut classes: Vec<Vec<u32>> = Vec::new();
+            let mut i = 0;
+            while i < entries.len() {
+                let h = entries[i].0;
+                let run_start = i;
+                while i < entries.len() && entries[i].0 == h {
+                    i += 1;
+                }
+                if i - run_start < 2 {
+                    continue;
+                }
+                let base = classes.len();
+                for &(_, idx) in &entries[run_start..i] {
+                    let mut matched = false;
+                    for group in &mut classes[base..] {
+                        if ctx.sections_equal_round0(group[0] as usize, idx as usize)? {
+                            group.push(idx);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        classes.push(vec![idx]);
+                    }
+                }
+                // Drop singletons created by splitting a hash collision.
+                let mut write = base;
+                for read in base..classes.len() {
+                    if classes[read].len() >= 2 {
+                        if write != read {
+                            classes.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                classes.truncate(write);
+            }
+            Ok(classes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Assign every vertex its own index as initial singleton class ID, then overwrite candidate
+    // classes with a shared class ID.
+    let mut class_id: Vec<u32> = (0..n as u32).collect();
+    let mut candidate_classes = Vec::new();
+    for groups in bucket_classes {
+        for group in groups {
+            let shared_id = group[0];
+            for &v in &group {
+                class_id[v as usize] = shared_id;
+            }
+            candidate_classes.push(group);
+        }
+    }
+
+    Ok((class_id, candidate_classes, n as u32))
+}
+
+fn gather_active_edges<C: ElfClass>(
+    ctx: &IcfContext<'_, '_, C>,
+    candidate_classes: &mut [Vec<u32>],
+) -> Result<(Vec<u32>, Vec<u32>, Vec<Vec<u32>>)> {
+    verbose_timing_phase!("Gather ICF active edges");
+    let n = ctx.sections.len();
+
+    let per_class_edges: Vec<Vec<(u32, SmallVec<[u32; 4]>)>> = candidate_classes
+        .par_iter()
+        .map(|members| -> Result<Vec<(u32, SmallVec<[u32; 4]>)>> {
+            let mut out = Vec::with_capacity(members.len());
+            for &v in members {
+                let sec = ctx.sections[v as usize];
+                let obj = ctx.object(sec.file_id);
+                let mut targets: SmallVec<[u32; 4]> = SmallVec::new();
+
+                for &fde_idx in &ctx.fdes_by_section[v as usize] {
+                    let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
+                    for rel in &fde.relocations {
+                        if let RelocTargetKey::Eligible { target_icf_idx, .. } =
+                            ctx.classify_target(obj, rel.symbol, rel.addend)?
+                        {
+                            targets.push(target_icf_idx);
+                        }
+                    }
+                }
+
+                obj.relocations(sec.section_index.into())?.for_each(|rel| {
+                    if let RelocTargetKey::Eligible { target_icf_idx, .. } =
+                        ctx.classify_target(obj, rel.symbol(), rel.addend())?
+                    {
+                        targets.push(target_icf_idx);
+                    }
+                    Ok(RelocationModifier::Normal)
+                })?;
+
+                out.push((v, targets));
+            }
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut active_classes = Vec::new();
+    let mut edge_counts = vec![0u32; n + 1];
+    let mut active_edge_lists: Vec<(u32, SmallVec<[u32; 4]>)> = Vec::new();
+
+    for (members, edges_for_class) in candidate_classes.iter().zip(per_class_edges) {
+        // Every member in a Round 0 class has the same number of eligible outgoing edges.
+        // Classes with 0 eligible outgoing edges are already finalized.
+        let has_edges = edges_for_class
+            .first()
+            .is_some_and(|(_, targets)| !targets.is_empty());
+        if !has_edges {
+            continue;
+        }
+        active_classes.push(members.clone());
+        for (v, targets) in edges_for_class {
+            edge_counts[v as usize + 1] = targets.len() as u32;
+            active_edge_lists.push((v, targets));
+        }
+    }
+
+    for i in 1..=n {
+        edge_counts[i] += edge_counts[i - 1];
+    }
+
+    let mut edges = vec![0u32; edge_counts[n] as usize];
+    for (v, targets) in active_edge_lists {
+        let start = edge_counts[v as usize] as usize;
+        edges[start..start + targets.len()].copy_from_slice(&targets);
+    }
+
+    Ok((edges, edge_counts, active_classes))
+}
+
+fn print_icf_sections<C: ElfClass>(
+    groups: &[GroupState<'_, Elf<C>>],
+    sections: &[EligibleSection],
+    classes: &[Vec<u32>],
+) -> Result {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for members in classes {
+        let leader = sections[members[0] as usize];
+        let FileLayoutState::Object(leader_obj) =
+            &groups[leader.file_id.group()].files[leader.file_id.file()]
+        else {
+            continue;
+        };
+        writeln!(
+            out,
+            "selected section {}:({})",
+            leader_obj.input,
+            leader_obj
+                .object
+                .section_display_name(leader.section_index.into())
+        )?;
+        for &member_idx in &members[1..] {
+            let sec = sections[member_idx as usize];
+            let FileLayoutState::Object(obj) =
+                &groups[sec.file_id.group()].files[sec.file_id.file()]
+            else {
+                continue;
+            };
+            writeln!(
+                out,
+                "  removing identical section {}:({})",
+                obj.input,
+                obj.object.section_display_name(sec.section_index.into())
+            )?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
+    groups: &mut [GroupState<'data, Elf<C>>],
+    symbol_db: &mut SymbolDb<'data, Elf<C>>,
+    per_symbol_flags: &PerSymbolFlags,
+    output_sections: &OutputSections<'data, Elf<C>>,
+    thunk_layout_builder: Option<&ThunkLayoutBuilder>,
+    sections: &[EligibleSection],
+    fdes_by_section: &[SmallVec<[u32; 1]>],
+    classes: &mut [Vec<u32>],
+) -> Result {
+    verbose_timing_phase!("Apply ICF folding");
+
+    // Promote each leader's alignment to the maximum alignment of its class.
+    for members in classes.iter() {
+        let leader = sections[members[0] as usize];
+        let max_align = members
+            .iter()
+            .map(|&idx| sections[idx as usize].alignment)
+            .max()
+            .unwrap_or(leader.alignment);
+
+        if max_align > leader.alignment && leader.output_section_id.is_regular::<Elf<C>>() {
+            let group = &mut groups[leader.file_id.group()];
+            let FileLayoutState::Object(obj) = &mut group.files[leader.file_id.file()] else {
+                unreachable!();
+            };
+            let SectionSlot::Loaded(sec) = obj.sections[leader.section_index.as_usize()] else {
+                unreachable!();
+            };
+            let old_part_id = symbol_db.section_part_ids[leader.input_section_id.as_usize()];
+            let new_part_id = leader
+                .output_section_id
+                .part_id_with_alignment::<Elf<C>>(max_align);
+
+            group
+                .common
+                .deallocate(old_part_id, sec.capacity(old_part_id, output_sections));
+            symbol_db.section_part_ids[leader.input_section_id.as_usize()] = new_part_id;
+            group
+                .common
+                .allocate(new_part_id, sec.capacity(new_part_id, output_sections));
+
+            if let Some(tb) = thunk_layout_builder {
+                let primary = tb.primary_function_part_id();
+                if old_part_id == primary && new_part_id != primary {
+                    obj.post_gc_primary_bytes -= sec.size;
+                } else if old_part_id != primary && new_part_id == primary {
+                    obj.post_gc_primary_bytes += sec.size;
+                }
+            }
+        }
+    }
+
+    // Group folded sections by owning group so each group can be updated in parallel.
+    let mut folded_by_group: Vec<Vec<(usize, IcfLeader, PartId)>> =
+        vec![Vec::new(); groups.len()];
+    for members in classes.iter() {
+        let leader_sec = sections[members[0] as usize];
+        let leader = IcfLeader {
+            file_id: leader_sec.file_id,
+            section_index: leader_sec.section_index,
+        };
+        let leader_part_id = symbol_db.section_part_ids[leader_sec.input_section_id.as_usize()];
+        for &member_idx in &members[1..] {
+            let sec = sections[member_idx as usize];
+            folded_by_group[sec.file_id.group()].push((
+                member_idx as usize,
+                leader,
+                leader_part_id,
+            ));
+        }
+    }
+
+    let section_part_ids = &symbol_db.section_part_ids;
+    let sym_db_ref: &SymbolDb<'data, Elf<C>> = symbol_db;
+
+    groups
+        .par_iter_mut()
+        .zip(folded_by_group)
+        .try_for_each(|(group, folded_list)| -> Result {
+            for (icf_idx, leader, leader_part_id) in folded_list {
+                let sec_info = sections[icf_idx];
+                let sec_idx: object::SectionIndex = sec_info.section_index.into();
+                let FileLayoutState::Object(obj) = &mut group.files[sec_info.file_id.file()] else {
+                    unreachable!();
+                };
+                let SectionSlot::Loaded(sec) = obj.sections[sec_idx.0] else {
+                    unreachable!();
+                };
+                let part_id = section_part_ids[sec_info.input_section_id.as_usize()];
+
+                group
+                    .common
+                    .deallocate(part_id, sec.capacity(part_id, output_sections));
+
+                // Undo .eh_frame and .eh_frame_hdr allocations for this folded section's FDEs.
+                let fdes = &fdes_by_section[icf_idx];
+                if !fdes.is_empty() {
+                    let fde_bytes: u64 = fdes
+                        .iter()
+                        .map(|&fi| u64::from(obj.format_specific.icf_fdes[fi as usize].frame_size))
+                        .sum();
+                    obj.format_specific.eh_frame_size -= fde_bytes;
+                    if sym_db_ref.args.should_write_eh_frame_hdr {
+                        group.common.deallocate(
+                            elf_part_id::EH_FRAME_HDR,
+                            size_of::<EhFrameHdrEntry>() as u64 * fdes.len() as u64,
+                        );
+                    }
+                }
+
+                // Undo dynamic relocation allocations emitted for this folded section.
+                undo_section_dynamic_relocations::<C, A>(
+                    obj,
+                    &mut group.common,
+                    sec_idx,
+                    part_id,
+                    sym_db_ref,
+                    per_symbol_flags,
+                )?;
+
+                // Undo --emit-relocs relocation section allocation if present.
+                if sym_db_ref.args.emit_relocs
+                    && let Some(rela_sec_idx) =
+                        Elf::<C>::relocation_section(&obj.relocations, sec_idx)
+                    && let SectionSlot::Loaded(rela_sec) = obj.sections[rela_sec_idx.0]
+                {
+                    let rela_part_id = obj.section_part_id(rela_sec_idx, section_part_ids);
+                    group
+                        .common
+                        .deallocate(rela_part_id, rela_sec.capacity(rela_part_id, output_sections));
+                    obj.sections[rela_sec_idx.0] = SectionSlot::Discard;
+                }
+
+                obj.erratum_sections.remove(&sec_idx.0);
+                obj.format_specific
+                    .erratum_sections
+                    .remove(&sec_info.section_index);
+
+                if let Some(tb) = thunk_layout_builder {
+                    let primary = tb.primary_function_part_id();
+                    if part_id == primary {
+                        obj.post_gc_primary_bytes -= sec.size;
+                    } else if leader_part_id == primary {
+                        // A non-primary section was folded into a primary-part leader, so ensure
+                        // its canonical symbols are tracked if referenced from non-primary code.
+                        for (local_sym_idx, sym) in obj.object.enumerate_symbols() {
+                            let sym_id = obj.symbol_id_range.input_to_id(local_sym_idx);
+                            if sym_db_ref.is_canonical(sym_id)
+                                && obj.object.symbol_section(sym, local_sym_idx)? == Some(sec_idx)
+                            {
+                                tb.add_non_primary_referenced_symbol(sym_id);
+                            }
+                        }
+                    }
+                }
+
+                obj.sections[sec_idx.0] = SectionSlot::IcfFolded(leader);
+            }
+            Ok(())
+        })?;
+
+    Ok(())
+}
+
+fn undo_section_dynamic_relocations<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
+    obj: &ObjectLayoutState<'data, Elf<C>>,
+    common: &mut crate::layout::CommonGroupState<'data, Elf<C>>,
+    section_index: object::SectionIndex,
+    section_part_id: PartId,
+    symbol_db: &SymbolDb<'data, Elf<C>>,
+    per_symbol_flags: &PerSymbolFlags,
+) -> Result {
+    let args = symbol_db.args;
+    let output_kind = symbol_db.output_kind;
+    let header = obj.object.section(section_index)?;
+    let mut relr_writer = RelrEncoder::<C>::default();
+
+    obj.relocations(section_index)?.for_each(|rel| {
+        let Some(local_sym_index) = rel.symbol() else {
+            return Ok(RelocationModifier::Normal);
+        };
+        let local_sym_id = obj.symbol_id_range.input_to_id(local_sym_index);
+        let sym_id = symbol_db.definition(local_sym_id);
+        let mut flags = per_symbol_flags.flags_for_symbol(sym_id);
+        flags.merge(per_symbol_flags.flags_for_symbol(local_sym_id));
+
+        let mut classified = elf::classify_symbol_relocation::<C, A, _>(
+            obj.object,
+            &rel,
+            header,
+            args,
+            output_kind,
+            flags,
+        )?;
+        let rel_offset = classified.rel_offset;
+        let next_modifier = classified.next_modifier;
+
+        elf::relocation_requirements::<C, A, _, _>(
+            args,
+            output_kind,
+            header,
+            false,
+            &mut classified,
+            || symbol_db.symbol_name_for_display(sym_id),
+            || symbol_db.symbol_debug(per_symbol_flags, sym_id),
+            |requirement| {
+                match requirement {
+                    RelocationRequirement::DynamicRelocation => {
+                        common.deallocate(elf_part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                    }
+                    RelocationRequirement::RelativeRelocation => {
+                        if args.is_relr_enabled()
+                            && section_part_id != elf_part_id::EH_FRAME
+                            && elf::can_pack_relative_relocation(
+                                header.sh_addralign(LittleEndian).into(),
+                                rel_offset,
+                            )
+                        {
+                            relr_writer.encode(rel_offset, |_, encoding| {
+                                if matches!(encoding, RelrEntryEncoding::New) {
+                                    common.deallocate(elf_part_id::RELR_DYN, C::RELR_ENTRY_SIZE);
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            common.deallocate(elf_part_id::RELA_DYN_RELATIVE, C::RELA_ENTRY_SIZE);
+                        }
+                    }
+                    RelocationRequirement::StaticTls
+                    | RelocationRequirement::Tlsld
+                    | RelocationRequirement::Textrel => {}
+                }
+                Ok(())
+            },
+        )?;
+
+        Ok(next_modifier)
+    })
+}
 
 /// Refines an initial equivalence partition over a labeled directed graph to its coarsest
 /// fixpoint. Each class in `active_classes` must contain at least two vertices sharing the same
