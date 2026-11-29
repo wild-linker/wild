@@ -624,6 +624,9 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         loaded: &mut LoadedInputs<'data, P>,
         herd: &'data Herd,
     ) -> Result {
+        if loaded.objects.is_empty() && loaded.lto_objects.is_empty() {
+            return Ok(());
+        }
         let objects = A::synthetic_archive_objects();
         if objects.is_empty() {
             return Ok(());
