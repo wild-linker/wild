@@ -22,7 +22,6 @@ use itertools::Itertools as _;
 #[allow(clippy::wildcard_imports)]
 use linker_utils::elf::secnames::*;
 use linker_utils::utils::slice_from_all_bytes;
-use object::Endianness;
 use object::File;
 use object::Object as _;
 use object::ObjectSection;
@@ -58,7 +57,6 @@ mod version_diff;
 mod x86_64;
 
 type Result<T = (), E = anyhow::Error> = core::result::Result<T, E>;
-type ElfFile64<'data> = object::read::elf::ElfFile64<'data, Endianness>;
 type ValidationMap = (&'static str, fn(&Binary) -> Result);
 
 pub use crate::colour::ColourMode;
@@ -191,6 +189,9 @@ impl Config {
                 ".hash",
                 "section.hash.alignment",
                 "section.hash.entsize",
+                // bfd sets this to 4 and 0 on 32-bit and 64-bit architectures respectively. lld
+                // emits 0 on both.
+                "section.gnu.hash.entsize",
                 // Some other linkers seem to generate a `.hash` section even when there are no
                 // dynamic symbols.
                 "section.hash",
@@ -322,6 +323,9 @@ impl Config {
                 [
                     // TODO: for some reason, main is put into .dynsym by GNU ld.
                     "dynsym.main.section",
+                    // When there is no .sdata, wild places __global_pointer$ relative to the first
+                    // section (.interp) like LLD, where GNU ld reports it as having no section.
+                    "dynsym.__global_pointer$.section",
                     // GOT entries may differ due to unimplemented relaxations
                     "section.got.*",
                     // Dynamic relocations may differ

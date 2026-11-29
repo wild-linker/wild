@@ -88,12 +88,16 @@ impl<'data, P: Platform> Resolver<'data, P> {
     /// entries to load. Some symbols may not have definitions, in which case we'll note those for
     /// later processing. Can be called multiple times with additional groups having been added to
     /// the SymbolDb in between.
+    ///
+    /// Extra roots are selected definitions whose defining objects must be loaded. They are also
+    /// marked as having non-IR references so LTO preserves them.
     pub(crate) fn resolve_symbols_and_select_archive_entries(
         &mut self,
         symbol_db: &mut SymbolDb<'data, P>,
         per_symbol_flags: &mut PerSymbolFlags,
+        extra_roots: &[SymbolId],
     ) -> Result {
-        resolve_symbols_and_select_archive_entries(self, symbol_db, per_symbol_flags)
+        resolve_symbols_and_select_archive_entries(self, symbol_db, per_symbol_flags, extra_roots)
     }
 
     /// For all regular objects that we've decided to load, decide what to do with each section.
@@ -117,6 +121,7 @@ impl<'data, P: Platform> Resolver<'data, P> {
             &mut symbol_db.section_part_ids,
             output_sections,
             symbol_db.args,
+            symbol_db.herd,
         );
 
         let start_stop_sections =
@@ -181,6 +186,7 @@ fn resolve_symbols_and_select_archive_entries<'data, P: Platform>(
     resolver: &mut Resolver<'data, P>,
     symbol_db: &mut SymbolDb<'data, P>,
     per_symbol_flags: &mut PerSymbolFlags,
+    extra_roots: &[SymbolId],
 ) -> Result {
     timing_phase!("Resolve symbols");
 
@@ -262,6 +268,15 @@ fn resolve_symbols_and_select_archive_entries<'data, P: Platform>(
     };
 
     rayon::in_place_scope(|scope| {
+        for &symbol in extra_roots {
+            resources
+                .per_symbol_flags
+                .get_atomic(symbol)
+                .or_assign(ValueFlags::HAS_NON_IR_REF);
+
+            resources.try_request_file_id(symbol_db.file_id_for_symbol(symbol), scope);
+        }
+
         initial_work.into_par_iter().for_each(|work_item| {
             process_object(work_item, &resources, scope);
         });
@@ -912,6 +927,7 @@ fn assign_section_ids<'data, P: Platform>(
     section_part_ids: &mut [PartId],
     output_sections: &mut OutputSections<'data, P>,
     args: &P::Args,
+    herd: &'data bumpalo_herd::Herd,
 ) {
     timing_phase!("Assign section IDs");
 
@@ -929,14 +945,75 @@ fn assign_section_ids<'data, P: Platform>(
         return assign_section_ids_partial(resolved, section_part_ids, output_sections, args);
     }
 
-    for group in resolved {
+    let allocator = herd.get();
+
+    for group in resolved.iter_mut() {
         for file in &mut group.files {
             if let ResolvedFile::Object(s) = file {
                 let obj_part_ids = &mut section_part_ids[s.section_id_range.as_usize()];
 
                 for custom in &s.custom_sections {
-                    obj_part_ids[custom.index.as_usize()] =
-                        output_sections.get_or_create_custom_section_part(args, custom);
+                    let Ok(input_header) = s.common.object.section(custom.index.into()) else {
+                        continue;
+                    };
+                    if args.emit_relocs() && input_header.is_rela() {
+                        let Some(target_sec_idx) = input_header.relocation_target() else {
+                            obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
+                            continue;
+                        };
+                        let Some(target_output_sec_id) = (match s.sections.get(target_sec_idx.0) {
+                            Some(SectionSlot::FrameData(..)) => P::EH_FRAME_SECTION_ID,
+                            _ => obj_part_ids
+                                .get(target_sec_idx.0)
+                                .copied()
+                                .filter(|&part_id| part_id != part_id::UNMAPPED)
+                                .map(|part_id| part_id.output_section_id::<P>()),
+                        }) else {
+                            obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
+                            continue;
+                        };
+                        let primary_target_sec_id =
+                            output_sections.primary_output_section(target_output_sec_id);
+                        let Some(primary_target_name) = output_sections.name(primary_target_sec_id)
+                        else {
+                            obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
+                            continue;
+                        };
+
+                        let mut full_name =
+                            Vec::with_capacity(5 + primary_target_name.bytes().len());
+                        full_name.extend_from_slice(b".rela");
+                        full_name.extend_from_slice(primary_target_name.bytes());
+                        let name_bytes: &'data [u8] = allocator.alloc_slice_copy(&full_name);
+
+                        let Some(identity) = P::section_identity_from_name(SectionName(name_bytes))
+                        else {
+                            obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
+                            continue;
+                        };
+
+                        let section_id = output_sections.get_or_create_named_section(
+                            identity,
+                            custom.alignment,
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                            None,
+                            false,
+                        );
+
+                        let rela_part_id = if section_id.is_regular::<P>() {
+                            section_id.part_id_with_alignment::<P>(custom.alignment)
+                        } else {
+                            section_id.base_part_id::<P>()
+                        };
+
+                        obj_part_ids[custom.index.as_usize()] = rela_part_id;
+                    } else {
+                        obj_part_ids[custom.index.as_usize()] =
+                            output_sections.get_or_create_custom_section_part(args, custom);
+                    }
                 }
 
                 apply_init_fini_secondaries(
@@ -1435,6 +1512,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                                     per_symbol_flags,
                                     symbol_db.definition(def_id),
                                     visibility,
+                                    symbol_db.output_kind.is_partial_link(),
                                 );
                             }
                         }
@@ -1458,6 +1536,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                                 per_symbol_flags,
                                 symbol_db.definition(def_id),
                                 visibility,
+                                symbol_db.output_kind.is_partial_link(),
                             );
                         }
                     }
@@ -1694,6 +1773,10 @@ fn resolve_section<'data, P: Platform>(
 
     let rule_outcome = if args.should_output_partial_object() {
         P::lookup_for_partial_link(section_name, input_section, args)
+    } else if args.emit_relocs() && input_section.is_crel() {
+        bail!("CREL with --emit-relocs isn't yet supported: {obj}");
+    } else if args.emit_relocs() && input_section.is_rela() {
+        SectionRuleOutcome::Custom
     } else {
         layout_rules
             .section_rules
@@ -1779,11 +1862,11 @@ fn resolve_section<'data, P: Platform>(
             ));
         }
         SectionRuleOutcome::Debug => {
-            if args.should_strip_debug() && !input_section.is_alloc() {
+            if args.should_strip_debug() && input_section.is_discardable() {
                 return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
             }
 
-            is_debug_info = !input_section.is_alloc();
+            is_debug_info = input_section.is_discardable();
 
             part_id = PartId::CUSTOM_PLACEHOLDER;
             unloaded_section = UnloadedSection::new();
@@ -1798,7 +1881,8 @@ fn resolve_section<'data, P: Platform>(
             )?;
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
         }
-        SectionRuleOutcome::Custom => {
+        outcome @ (SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep) => {
+            must_load |= matches!(outcome, SectionRuleOutcome::CustomKeep);
             part_id = PartId::CUSTOM_PLACEHOLDER;
             unloaded_section = UnloadedSection::new();
             unloaded_section.start_stop_eligible = !section_name.starts_with(b".");
@@ -1963,14 +2047,21 @@ pub(crate) fn resolve_symbol<'data, 'scope, P: Platform>(
         Some(symbol_id) => {
             *definition_out = symbol_id;
             // If the undefined reference has non-default visibility, the definition must be
-            // downgraded so it cannot leak into dynsym
+            // downgraded so it cannot leak into dynsym. In a partial link, it stays global but is
+            // written as hidden, since a later link still needs to resolve references to it.
             if !local_symbol_attributes.default_visibility {
                 let visibility = resources.symbol_db.input_symbol_visibility(local_symbol_id);
                 match visibility {
                     Visibility::Hidden => {
-                        resources.per_symbol_flags.get_atomic(symbol_id).or_assign(
-                            ValueFlags::NON_INTERPOSABLE | ValueFlags::DOWNGRADE_TO_LOCAL,
-                        );
+                        let flags = if resources.symbol_db.output_kind.is_partial_link() {
+                            ValueFlags::HIDDEN
+                        } else {
+                            ValueFlags::NON_INTERPOSABLE | ValueFlags::DOWNGRADE_TO_LOCAL
+                        };
+                        resources
+                            .per_symbol_flags
+                            .get_atomic(symbol_id)
+                            .or_assign(flags);
                     }
                     Visibility::Protected => {
                         if !resources

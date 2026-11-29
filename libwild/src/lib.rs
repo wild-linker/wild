@@ -40,6 +40,8 @@ pub(crate) mod layout_rules;
 #[cfg_attr(not(feature = "plugins"), path = "linker_plugins_disabled.rs")]
 mod linker_plugins;
 pub(crate) mod linker_script;
+#[cfg(feature = "llvm-lto")]
+mod llvm_lto;
 mod lto;
 pub(crate) mod macho;
 pub(crate) mod macho_aarch64;
@@ -133,17 +135,13 @@ pub fn run(args: Args) -> error::Result {
 
 /// Like [`run`], using the supplied filesystem for linker inputs and outputs.
 pub fn run_with_file_system<F: FileSystem>(mut args: Args, file_system: F) -> error::Result {
-    let _thread_guard = timing::enter_linker_thread();
-    let thread_pool = args.common_mut().build_thread_pool()?;
-    thread_pool.install(move || -> error::Result {
+    args.with_thread_pool(move |args| {
         let linker = Linker::with_file_system(file_system);
-        linker.run(&args)?;
+        linker.run(args)?;
         drop(linker);
         timing::finalise_perfetto_trace()?;
         Ok(())
-    })?;
-
-    Ok(())
+    })
 }
 
 /// Sets up whatever tracing, if any, is indicated by the supplied arguments. This can only be
@@ -234,6 +232,7 @@ impl<F: FileSystem> Linker<F> {
     /// the value of `--threads` in `args` has no effect. If you want a thread pool configured from
     /// the supplied arguments, use the top-level [`run`] function instead, which creates such a
     /// pool, runs the linker in it, then tears it down together with other associated resources.
+    /// Alternatively, you can use [`Args::with_thread_pool`] then call this function.
     pub fn run<'layout_inputs>(
         &'layout_inputs self,
         args: &'layout_inputs Args,
@@ -344,7 +343,8 @@ impl<F: FileSystem> Linker<F> {
     ) -> error::Result<(LinkerOutput<'data>, F::Output)> {
         let mut plugin = P::maybe_init_lto(args, &self.linker_plugin_arena, &self.herd)?;
 
-        let loaded = file_loader.load_inputs::<P>(&args.common().inputs, args, &mut plugin);
+        let loaded =
+            file_loader.load_inputs::<P>(&args.common().inputs, args, &mut plugin, &self.herd);
 
         args.common().save_dir.finish(file_loader, args)?;
 
@@ -390,8 +390,11 @@ impl<F: FileSystem> Linker<F> {
 
         let mut resolver = resolution::Resolver::default();
 
-        resolver
-            .resolve_symbols_and_select_archive_entries(&mut symbol_db, &mut per_symbol_flags)?;
+        resolver.resolve_symbols_and_select_archive_entries(
+            &mut symbol_db,
+            &mut per_symbol_flags,
+            &[],
+        )?;
 
         // Now that we know which archive entries are being loaded, we can resolve alternative
         // symbol definitions.

@@ -10,9 +10,10 @@ use crate::platform::Arch;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::DebugSectionInput;
+use crate::wasm::OutputDataChunk;
+use crate::wasm::OutputDataSegment;
 use crate::wasm::WASM_DEAD_INDEX;
 use crate::wasm::Wasm;
-use crate::wasm::WasmDataSegmentLayout;
 use crate::wasm::WasmFunctionBody;
 use crate::wasm::WasmGotMemSource;
 use crate::wasm::WasmInputTargetFeature;
@@ -22,12 +23,13 @@ use crate::wasm::WasmSymbol;
 use crate::wasm::count_output_imports;
 use crate::wasm::deferred_tls_template_pointer;
 use crate::wasm::demangle_symbol_name;
-use crate::wasm::output_data_has_passive;
-use crate::wasm::output_data_segment_count;
+use crate::wasm::memory_address_base;
 use crate::wasm::output_section_id;
+use crate::wasm::remap_wasm_index;
+use crate::wasm::tls_reloc_value;
 use crate::wasm::wasm_symbol_name_str;
-use hashbrown::HashMap;
 use hashbrown::HashSet;
+use leb128::write::signed_len as sleb128_size;
 use leb128::write::unsigned_len as uleb128_size;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -146,6 +148,159 @@ fn finalize_reloc_value(reloc: &object::wasm::Relocation, base: u32) -> Result<u
     }
 }
 
+/// Resolve a code/data relocation to its output value using the symbol table from the same object.
+fn resolve_reloc(
+    index_map: &WasmObjectIndexMap,
+    reloc: &object::wasm::Relocation,
+    symbols: &[WasmSymbol],
+    function_table_slots: &[u32],
+    memory_base: u32,
+    table_base: u32,
+    tls_base: u32,
+) -> Result<u32> {
+    if reloc.r_type == object::wasm::R_WASM_TYPE_INDEX_LEB {
+        return remap_wasm_index(&index_map.type_indices, reloc.r_index, "type");
+    }
+
+    let sym = symbols
+        .get(reloc.r_index as usize)
+        .with_context(|| format!("relocation symbol index {} out of range", reloc.r_index))?;
+
+    match reloc.r_type {
+        object::wasm::R_WASM_FUNCTION_INDEX_LEB | object::wasm::R_WASM_FUNCTION_INDEX_I32 => {
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_FUNCTION,
+                "R_WASM_FUNCTION_INDEX_* references non-function symbol"
+            );
+            index_map.output_function_index(reloc.r_index as usize, sym)
+        }
+        object::wasm::R_WASM_GLOBAL_INDEX_LEB | object::wasm::R_WASM_GLOBAL_INDEX_I32 => {
+            match sym.kind {
+                object::wasm::SYM_TYPE_GLOBAL => {
+                    if index_map
+                        .undefined_globals
+                        .get(sym.index as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Ok(u32::MAX);
+                    }
+                    remap_wasm_index(&index_map.global_indices, sym.index, "global")
+                }
+                object::wasm::SYM_TYPE_DATA => index_map
+                    .got_mem_globals
+                    .get(reloc.r_index as usize)
+                    .copied()
+                    .flatten()
+                    .with_context(|| {
+                        format!(
+                            "missing GOT.mem global for data symbol index {}",
+                            reloc.r_index
+                        )
+                    }),
+                object::wasm::SYM_TYPE_FUNCTION => index_map
+                    .got_func_globals
+                    .get(reloc.r_index as usize)
+                    .copied()
+                    .flatten()
+                    .with_context(|| {
+                        format!(
+                            "missing GOT.func global for function symbol index {}",
+                            reloc.r_index
+                        )
+                    }),
+                other => {
+                    bail!("R_WASM_GLOBAL_INDEX_* references unsupported symbol kind {other:?}")
+                }
+            }
+        }
+        object::wasm::R_WASM_TABLE_NUMBER_LEB => {
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_TABLE,
+                "R_WASM_TABLE_NUMBER_LEB references non-table symbol"
+            );
+            remap_wasm_index(&index_map.table_indices, sym.index, "table")
+        }
+        object::wasm::R_WASM_MEMORY_ADDR_LEB
+        | object::wasm::R_WASM_MEMORY_ADDR_SLEB
+        | object::wasm::R_WASM_MEMORY_ADDR_I32
+        | object::wasm::R_WASM_MEMORY_ADDR_REL_SLEB
+        | object::wasm::R_WASM_MEMORY_ADDR_TLS_SLEB => {
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_DATA,
+                "R_WASM_MEMORY_ADDR_* references non-data symbol"
+            );
+            let addr = index_map
+                .data_addresses
+                .get(reloc.r_index as usize)
+                .copied()
+                .with_context(|| {
+                    format!(
+                        "data address for symbol index {} out of range",
+                        reloc.r_index
+                    )
+                })?;
+            if reloc.r_type == object::wasm::R_WASM_MEMORY_ADDR_TLS_SLEB {
+                tls_reloc_value(addr, tls_base, reloc.r_addend)
+            } else if reloc.r_type == object::wasm::R_WASM_MEMORY_ADDR_REL_SLEB {
+                let addr = memory_address_base(addr)?;
+                let relative =
+                    i64::from(addr.unwrap_or(0)) - i64::from(memory_base) + reloc.r_addend;
+                let relative =
+                    i32::try_from(relative).context("Wasm REL_SLEB relocation out of range")?;
+                Ok(relative as u32)
+            } else {
+                Ok(memory_address_base(addr)?.unwrap_or(0))
+            }
+        }
+        object::wasm::R_WASM_TABLE_INDEX_SLEB
+        | object::wasm::R_WASM_TABLE_INDEX_I32
+        | object::wasm::R_WASM_TABLE_INDEX_REL_SLEB => {
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_FUNCTION,
+                "R_WASM_TABLE_INDEX_* references non-function symbol"
+            );
+            let func_out = index_map.output_function_index(reloc.r_index as usize, sym)?;
+            let slot = function_table_slots
+                .get(func_out as usize)
+                .copied()
+                .unwrap_or(u32::MAX);
+            ensure!(
+                slot != u32::MAX,
+                "function {func_out} has no indirect table slot"
+            );
+            if reloc.r_type == object::wasm::R_WASM_TABLE_INDEX_REL_SLEB {
+                if slot == 0 {
+                    return Ok(0);
+                }
+                let relative = slot
+                    .checked_sub(table_base)
+                    .context("Wasm TABLE_INDEX_REL_SLEB relocation out of range")?;
+                Ok(relative)
+            } else {
+                Ok(slot)
+            }
+        }
+        object::wasm::R_WASM_EVENT_INDEX_LEB => {
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_EVENT,
+                "R_WASM_EVENT_INDEX_LEB references non-tag symbol"
+            );
+            remap_wasm_index(&index_map.tag_indices, sym.index, "tag")
+        }
+        object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
+            bail!("function offset relocations are not supported yet");
+        }
+        object::wasm::R_WASM_SECTION_OFFSET_I32 => {
+            bail!("section offset relocations are not supported yet");
+        }
+        other => bail!(
+            "unsupported Wasm relocation type {}",
+            other.name().unwrap_or("unknown")
+        ),
+    }
+}
+
 fn apply_resolved_reloc(
     index_map: &WasmObjectIndexMap,
     reloc: &object::wasm::Relocation,
@@ -156,7 +311,8 @@ fn apply_resolved_reloc(
     tls_base: u32,
     buf: &mut [u8],
 ) -> Result<()> {
-    let base = index_map.resolve_reloc(
+    let base = resolve_reloc(
+        index_map,
         reloc,
         symbols,
         function_table_slots,
@@ -337,6 +493,110 @@ fn copy_encoded_section(encoded: Option<&Vec<u8>>, out: &mut [u8]) -> Result<()>
     Ok(())
 }
 
+/// Section envelope size: 1-byte id + payload size LEB + payload.
+fn wasm_section_size(payload_size: u64) -> u64 {
+    1 + uleb128_size(payload_size) as u64 + payload_size
+}
+
+fn code_section_payload_size(bodies: &[WasmFunctionBody<'_>]) -> u64 {
+    let count_leb_size = uleb128_size(bodies.len() as u64) as u64;
+    let bodies_with_prefix_total: u64 = bodies
+        .iter()
+        .map(|b| {
+            let body_len = b.bytes.len() as u64;
+            uleb128_size(body_len) as u64 + body_len
+        })
+        .sum();
+    count_leb_size + bodies_with_prefix_total
+}
+
+pub(crate) fn compute_code_section_size(bodies: &[WasmFunctionBody<'_>]) -> u64 {
+    if bodies.is_empty() {
+        return 0;
+    }
+    wasm_section_size(code_section_payload_size(bodies))
+}
+
+fn output_data_segment_count(segments: &[OutputDataSegment<'_>]) -> u32 {
+    u32::try_from(segments.len()).unwrap_or(u32::MAX)
+}
+
+fn output_data_has_passive(segments: &[OutputDataSegment<'_>]) -> bool {
+    segments.iter().any(|segment| segment.passive)
+}
+
+fn data_section_payload_size(segments: &[OutputDataSegment<'_>], segment_count: u32) -> u64 {
+    let count_leb_size = uleb128_size(u64::from(segment_count)) as u64;
+    let segments_total: u64 = segments
+        .iter()
+        .map(|segment| u64::from(segment.encoded_output_size))
+        .sum();
+    count_leb_size + segments_total
+}
+
+pub(crate) fn compute_data_section_size(segments: &[OutputDataSegment<'_>]) -> u64 {
+    let segment_count = output_data_segment_count(segments);
+    if segment_count == 0 {
+        return 0;
+    }
+    wasm_section_size(data_section_payload_size(segments, segment_count))
+}
+
+fn data_segment_encoded_size(data_len: usize, active_header: Option<(u32, u32)>) -> Result<u32> {
+    let data_len = u32::try_from(data_len).context("Wasm data segment too large")?;
+    let payload_len = uleb128_size(u64::from(data_len)) as u32 + data_len;
+    let Some((memory_index, init_len)) = active_header else {
+        return payload_len
+            .checked_add(1)
+            .context("Wasm data segment size overflow");
+    };
+    let header = if memory_index == 0 {
+        1
+    } else {
+        1 + uleb128_size(u64::from(memory_index)) as u32
+    };
+    header
+        .checked_add(init_len)
+        .and_then(|n| n.checked_add(payload_len))
+        .context("Wasm data segment size overflow")
+}
+
+/// Encoded size of one segment in the data section payload. See `data` in
+/// <https://webassembly.github.io/spec/core/binary/modules.html#data-section>.
+pub(crate) fn wasm_data_segment_encoded_size(
+    kind: &wasmparser::DataKind<'_>,
+    data_len: usize,
+) -> Result<u32> {
+    let active_header = match kind {
+        wasmparser::DataKind::Passive => None,
+        wasmparser::DataKind::Active {
+            memory_index,
+            offset_expr,
+        } => {
+            let body = const_expr_body(offset_expr)
+                .context("Wasm const expression is missing end opcode")?;
+            let init_len =
+                u32::try_from(body.len() + 1).context("Wasm const expression too large")?;
+            Some((*memory_index, init_len))
+        }
+    };
+    data_segment_encoded_size(data_len, active_header)
+}
+
+pub(crate) fn output_data_segment_encoded_size(
+    data_len: usize,
+    output_memory_offset: u32,
+    output_memory_index: u32,
+    passive: bool,
+) -> Result<u32> {
+    let active_header = (!passive).then(|| {
+        // `i32.const` + SLEB + `end`
+        let init_len = 1 + sleb128_size(i64::from(output_memory_offset)) as u32 + 1;
+        (output_memory_index, init_len)
+    });
+    data_segment_encoded_size(data_len, active_header)
+}
+
 // Each `WasmFunctionBody.bytes` is the raw body content (locals + operators) without a size prefix.
 fn write_code_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()> {
     let bodies = &wasm_layout.function_bodies;
@@ -364,15 +624,7 @@ fn write_code_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
     pos += 1;
 
     let count = bodies.len() as u64;
-    let count_leb_size = uleb128_size(count);
-    let bodies_with_prefix_total: usize = bodies
-        .iter()
-        .map(|b| {
-            let body_len = b.bytes.len() as u64;
-            uleb128_size(body_len) + b.bytes.len()
-        })
-        .sum();
-    let payload_size = (count_leb_size + bodies_with_prefix_total) as u64;
+    let payload_size = code_section_payload_size(bodies);
 
     pos += write_uleb128(&mut out[pos..], payload_size);
     pos += write_uleb128(&mut out[pos..], count);
@@ -439,12 +691,26 @@ fn write_code_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
     Ok(())
 }
 
+const DATA_BATCH_TARGET_BYTES: usize = 128 * 1024;
+const DATA_BATCH_MAX_CHUNKS: usize = 512;
+const ZERO_FILL_BATCH_BYTES: usize = 256 * 1024;
+
+enum DataWriteBatch<'out> {
+    Chunks {
+        buf: &'out mut [u8],
+        base_offset_in_seg: u32,
+        chunk_range: Range<u32>,
+        tls_template: bool,
+    },
+    ZeroFill {
+        buf: &'out mut [u8],
+    },
+}
+
 fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()> {
-    let object_data_layouts = &wasm_layout.object_data_layouts;
-    let segment_count: u32 = object_data_layouts
-        .iter()
-        .map(|obj| u32::try_from(obj.len()).unwrap_or(u32::MAX))
-        .sum();
+    let segments = &wasm_layout.output_data_segments;
+    let chunks = &wasm_layout.output_data_chunks;
+    let segment_count = output_data_segment_count(segments);
     if segment_count == 0 {
         ensure!(
             out.is_empty(),
@@ -454,30 +720,53 @@ fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
         return Ok(());
     }
 
-    // Flatten (object_index, segment) for parallel emit. Header is serial.
-    let flat: Vec<(usize, &WasmDataSegmentLayout<'_>)> = object_data_layouts
-        .iter()
-        .enumerate()
-        .flat_map(|(obj_idx, segs)| segs.iter().map(move |seg| (obj_idx, seg)))
-        .collect();
-    ensure!(
-        flat.len() == segment_count as usize,
-        "Wasm data segment count mismatch"
-    );
-
     let mut pos = 0;
     out[pos] = object::wasm::SEC_DATA.0;
     pos += 1;
 
-    let segments_total: u64 = flat
-        .iter()
-        .map(|(_, seg)| u64::from(seg.encoded_output_size))
-        .sum();
-    let count_leb_size = uleb128_size(u64::from(segment_count));
-    let payload_size = count_leb_size as u64 + segments_total;
+    let payload_size = data_section_payload_size(segments, segment_count);
     pos += write_uleb128(&mut out[pos..], payload_size);
     pos += write_uleb128(&mut out[pos..], u64::from(segment_count));
-    let segments_region_start = pos;
+
+    let mut batches: Vec<DataWriteBatch<'_>> = Vec::new();
+    {
+        verbose_timing_phase!("Write Wasm data segment headers and split batches");
+        let mut rest = &mut out[pos..];
+        for segment in segments {
+            let slot_len = segment.encoded_output_size as usize;
+            ensure!(
+                rest.len() >= slot_len,
+                "Wasm data section segment slot overflow (need {slot_len}, have {})",
+                rest.len()
+            );
+            let (slot, next) = rest.split_at_mut(slot_len);
+            rest = next;
+
+            let header_len = write_data_segment_header(slot, segment)?;
+            let payload = &mut slot[header_len..];
+            ensure!(
+                payload.len() == segment.size as usize,
+                "Wasm data segment payload size {} != {}",
+                payload.len(),
+                segment.size
+            );
+            if segment.size == 0 {
+                continue;
+            }
+            if segment.zero_filled_bss {
+                for slice in payload.chunks_mut(ZERO_FILL_BATCH_BYTES) {
+                    batches.push(DataWriteBatch::ZeroFill { buf: slice });
+                }
+            } else {
+                split_segment_chunks_into_batches(payload, segment, chunks, &mut batches)?;
+            }
+        }
+        ensure!(
+            rest.is_empty(),
+            "Wasm data section has {} trailing unused bytes after segment slots",
+            rest.len()
+        );
+    }
 
     let object_index_maps = &wasm_layout.object_index_maps;
     let object_data_relocations = &wasm_layout.object_data_relocations;
@@ -487,72 +776,75 @@ fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
     let table_base = wasm_layout.table_base;
     let tls_base = wasm_layout.tls_base;
 
-    let mut segment_slots: Vec<(&mut [u8], usize, &WasmDataSegmentLayout<'_>)> =
-        Vec::with_capacity(flat.len());
-    {
-        verbose_timing_phase!("Split Wasm data segment slots");
-        let mut rest = &mut out[segments_region_start..];
-        for (obj_idx, segment) in flat {
-            let slot_len = segment.encoded_output_size as usize;
-            ensure!(
-                rest.len() >= slot_len,
-                "Wasm data section segment slot overflow (need {slot_len}, have {})",
-                rest.len()
-            );
-            let (slot, next) = rest.split_at_mut(slot_len);
-            segment_slots.push((slot, obj_idx, segment));
-            rest = next;
+    let emit_batch = |batch: DataWriteBatch<'_>| -> Result<()> {
+        verbose_timing_phase!("Emit Wasm data batch");
+        match batch {
+            DataWriteBatch::ZeroFill { buf } => {
+                buf.fill(0);
+            }
+            DataWriteBatch::Chunks {
+                buf,
+                base_offset_in_seg,
+                chunk_range,
+                tls_template,
+            } => {
+                let mut local_cursor = 0usize;
+                for chunk in &chunks[chunk_range.start as usize..chunk_range.end as usize] {
+                    let rel_start = (chunk.offset_in_segment - base_offset_in_seg) as usize;
+                    if rel_start > local_cursor {
+                        buf[local_cursor..rel_start].fill(0);
+                    }
+                    let rel_end = rel_start + chunk.data.len();
+                    let dst = &mut buf[rel_start..rel_end];
+                    dst.copy_from_slice(chunk.data);
+                    if !chunk.reloc_range.is_empty() {
+                        let obj_idx = chunk.object_index as usize;
+                        let index_map = &object_index_maps[obj_idx];
+                        let symbols = per_object_symbols[obj_idx];
+                        let object_relocs = object_data_relocations
+                            .get(obj_idx)
+                            .map_or(&[][..], Vec::as_slice);
+                        for reloc in relocs_in_index_range(object_relocs, chunk.reloc_range.clone())
+                        {
+                            apply_section_reloc(
+                                index_map,
+                                reloc,
+                                chunk.payload_start,
+                                symbols,
+                                function_table_slots,
+                                memory_base,
+                                table_base,
+                                tls_base,
+                                tls_template,
+                                dst,
+                            )?;
+                        }
+                    }
+                    local_cursor = rel_end;
+                }
+                if local_cursor < buf.len() {
+                    buf[local_cursor..].fill(0);
+                }
+            }
         }
-        ensure!(
-            rest.is_empty(),
-            "Wasm data section has {} trailing unused bytes after segment slots",
-            rest.len()
-        );
-    }
+        Ok(())
+    };
 
     {
         verbose_timing_phase!("Emit Wasm data segments");
-        segment_slots
-            .into_par_iter()
-            .try_for_each(|(slot, obj_idx, segment)| -> Result<()> {
-                verbose_timing_phase!("Emit Wasm data segment");
-                write_data_segment(
-                    slot,
-                    segment,
-                    &object_index_maps[obj_idx],
-                    object_data_relocations
-                        .get(obj_idx)
-                        .map_or(&[][..], Vec::as_slice),
-                    per_object_symbols[obj_idx],
-                    function_table_slots,
-                    memory_base,
-                    table_base,
-                    tls_base,
-                )
-            })?;
+        if batches.len() <= 1 {
+            for batch in batches {
+                emit_batch(batch)?;
+            }
+        } else {
+            batches.into_par_iter().try_for_each(emit_batch)?;
+        }
     }
 
     Ok(())
 }
 
-fn write_data_segment(
-    out: &mut [u8],
-    segment: &WasmDataSegmentLayout<'_>,
-    index_map: &WasmObjectIndexMap,
-    object_relocs: &[object::wasm::Relocation],
-    symbols: &[WasmSymbol],
-    function_table_slots: &[u32],
-    memory_base: u32,
-    table_base: u32,
-    tls_base: u32,
-) -> Result<()> {
-    ensure!(
-        out.len() == segment.encoded_output_size as usize,
-        "Wasm data segment buffer size {} != encoded_output_size {}",
-        out.len(),
-        segment.encoded_output_size
-    );
-
+fn write_data_segment_header(out: &mut [u8], segment: &OutputDataSegment<'_>) -> Result<usize> {
     let mut pos = 0;
     if segment.passive {
         out[pos] = 0x01;
@@ -567,31 +859,61 @@ fn write_data_segment(
         pos += write_uleb128(&mut out[pos..], u64::from(segment.output_memory_index));
         pos = write_active_offset_expr(out, pos, segment.output_memory_offset)?;
     }
+    pos += write_uleb128(&mut out[pos..], u64::from(segment.size));
+    Ok(pos)
+}
 
-    let data_len = segment.data.len() as u64;
-    pos += write_uleb128(&mut out[pos..], data_len);
-    let payload = &mut out[pos..pos + segment.data.len()];
-    payload.copy_from_slice(segment.data);
-    for reloc in relocs_in_index_range(object_relocs, segment.reloc_range.clone()) {
-        apply_section_reloc(
-            index_map,
-            reloc,
-            segment.payload_start,
-            symbols,
-            function_table_slots,
-            memory_base,
-            table_base,
-            tls_base,
-            segment.tls_template,
-            payload,
-        )?;
+fn split_segment_chunks_into_batches<'out>(
+    payload: &'out mut [u8],
+    segment: &OutputDataSegment<'_>,
+    chunks: &[OutputDataChunk<'_>],
+    batches: &mut Vec<DataWriteBatch<'out>>,
+) -> Result<()> {
+    let mut rest = payload;
+    let mut cursor_in_seg = 0usize;
+    let mut chunk_idx = segment.chunk_range.start as usize;
+    let chunk_end = segment.chunk_range.end as usize;
+    let seg_size = segment.size as usize;
+
+    while chunk_idx < chunk_end {
+        let batch_chunk_start = chunk_idx;
+        let batch_byte_start = cursor_in_seg;
+        let mut last_chunk_end = batch_byte_start;
+
+        while chunk_idx < chunk_end {
+            let chunk = &chunks[chunk_idx];
+            last_chunk_end = chunk.offset_in_segment as usize + chunk.data.len();
+            chunk_idx += 1;
+            if chunk_idx - batch_chunk_start >= DATA_BATCH_MAX_CHUNKS
+                || last_chunk_end - batch_byte_start >= DATA_BATCH_TARGET_BYTES
+            {
+                break;
+            }
+        }
+
+        let batch_byte_end = if chunk_idx == chunk_end {
+            seg_size
+        } else {
+            last_chunk_end
+        };
+        let batch_len = batch_byte_end
+            .checked_sub(batch_byte_start)
+            .context("Wasm data batch length underflow")?;
+        let (buf, next) = rest.split_at_mut(batch_len);
+        batches.push(DataWriteBatch::Chunks {
+            buf,
+            base_offset_in_seg: batch_byte_start as u32,
+            chunk_range: batch_chunk_start as u32..chunk_idx as u32,
+            tls_template: segment.tls_template,
+        });
+        rest = next;
+        cursor_in_seg = batch_byte_end;
     }
-    pos += segment.data.len();
 
     ensure!(
-        pos == out.len(),
-        "Wasm data segment wrote {pos} bytes but buffer is {} bytes",
-        out.len()
+        rest.is_empty(),
+        "Wasm data segment has {} trailing bytes after chunk batches",
+        rest.len()
     );
     Ok(())
 }
@@ -998,9 +1320,9 @@ pub(crate) fn encode_metadata_sections(
         // Validators reject `memory.init` / `data.drop` without this section. A remaining
         // passive segment emits it too.
         if layout.code_references_data_segment
-            || output_data_has_passive(&layout.object_data_layouts)
+            || output_data_has_passive(&layout.output_data_segments)
         {
-            let count = output_data_segment_count(&layout.object_data_layouts);
+            let count = output_data_segment_count(&layout.output_data_segments);
             encoded.data_count = Some(encode_wasm_section(&wasm_encoder::DataCountSection {
                 count,
             }));
@@ -1161,6 +1483,9 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
         if let Some(idx) = names.init_memory_func {
             set_name_first_wins(&mut function_names, idx, "__wasm_init_memory");
         }
+        for &idx in &names.undefined_stub_funcs {
+            set_name_first_wins(&mut function_names, idx, "undefined_stub");
+        }
     }
 
     let per_object_names: Vec<ObjectNameEntries<'_>> = {
@@ -1229,9 +1554,20 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
         }
     }
 
+    let data_names: Vec<Option<&str>> = layout
+        .output_data_segments
+        .iter()
+        .map(|segment| segment.name.filter(|name| !name.is_empty()))
+        .collect();
     let function_entries = collect_name_entries(&function_names, names.demangle);
     let global_entries = collect_name_entries(&global_names, names.demangle);
-    encode_name_custom_section(&names.module_name, function_entries, global_entries)
+    let data_entries = collect_name_entries(&data_names, false);
+    encode_name_custom_section(
+        &names.module_name,
+        function_entries,
+        global_entries,
+        data_entries,
+    )
 }
 
 fn set_name_first_wins<'a>(names: &mut Vec<Option<&'a str>>, index: u32, name: &'a str) {
@@ -1323,8 +1659,9 @@ fn encode_name_custom_section(
     module_name: &str,
     function_entries: Option<NameEntries<'_>>,
     global_entries: Option<NameEntries<'_>>,
+    data_entries: Option<NameEntries<'_>>,
 ) -> Option<Vec<u8>> {
-    if function_entries.is_none() && global_entries.is_none() {
+    if function_entries.is_none() && global_entries.is_none() && data_entries.is_none() {
         return None;
     }
     timing_phase!("Encode Wasm name custom section");
@@ -1334,6 +1671,9 @@ fn encode_name_custom_section(
         content_len += name_subsection_len(entries.count, entries.entries_len);
     }
     if let Some(entries) = &global_entries {
+        content_len += name_subsection_len(entries.count, entries.entries_len);
+    }
+    if let Some(entries) = &data_entries {
         content_len += name_subsection_len(entries.count, entries.entries_len);
     }
     let total = 1 + uleb128_size(content_len as u64) + content_len;
@@ -1351,6 +1691,9 @@ fn encode_name_custom_section(
     }
     if let Some(entries) = global_entries {
         pos = write_name_subsection(&mut out, pos, 7, entries);
+    }
+    if let Some(entries) = data_entries {
+        pos = write_name_subsection(&mut out, pos, 9, entries);
     }
     debug_assert_eq!(pos, out.len());
     Some(out)
@@ -1398,14 +1741,21 @@ fn fill_name_entries(dest: &mut [u8], entries: NameEntries<'_>) {
     }
     {
         timing_phase!("Emit Wasm name entries");
-        slots.into_par_iter().for_each(|(slot, index, name)| {
+        let emit_entry = |(slot, index, name): (&mut [u8], u32, Cow<'_, str>)| {
             verbose_timing_phase!("Emit Wasm name entry");
             let mut at = write_uleb128(slot, u64::from(index));
             at += write_uleb128(&mut slot[at..], name.len() as u64);
             let name_len = name.len();
             slot[at..at + name_len].copy_from_slice(name.as_bytes());
             debug_assert_eq!(at + name_len, slot.len());
-        });
+        };
+        if slots.len() <= 64 {
+            for entry in slots {
+                emit_entry(entry);
+            }
+        } else {
+            slots.into_par_iter().for_each(emit_entry);
+        }
     }
 }
 
@@ -1416,29 +1766,14 @@ pub(crate) fn build_target_features_section<'a>(
     explicit_features: Option<&'a [String]>,
     check_features: bool,
 ) -> Result<Option<wasm_encoder::CustomSection<'static>>> {
-    let mut used: HashSet<&'a str> = HashSet::new();
-    let mut disallowed: HashMap<&'a str, crate::input_data::FileId> = HashMap::new();
     // `--no-check-features` with `--features` keeps only the explicit names.
-    if explicit_features.is_none() || check_features {
-        for entry in features {
-            match entry.feature.prefix {
-                object::wasm::FEATURE_PREFIX_USED => {
-                    used.insert(entry.feature.name);
-                }
-                object::wasm::FEATURE_PREFIX_DISALLOWED => {
-                    disallowed
-                        .entry(entry.feature.name)
-                        .or_insert(entry.file_id);
-                }
-                other => {
-                    bail!(
-                        "unrecognized target_features prefix 0x{other:02x} for feature `{}`",
-                        entry.feature.name
-                    );
-                }
-            }
-        }
-    }
+    let (mut used, disallowed) = if explicit_features.is_none() || check_features {
+        crate::wasm::collect_target_feature_sets(
+            features.iter().map(|entry| (entry.file_id, entry.feature)),
+        )?
+    } else {
+        (HashSet::new(), Default::default())
+    };
 
     if check_features {
         let mut object_used: Vec<&str> = used.iter().copied().collect();

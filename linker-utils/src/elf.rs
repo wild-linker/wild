@@ -140,11 +140,11 @@ pub fn aarch64_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'s
 }
 
 #[must_use]
-pub fn riscv64_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'static, str> {
+pub fn riscv_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'static, str> {
     if let Some(name) = object::elf::NAMES_R_RISCV.name(r_type) {
         Cow::Borrowed(name)
     } else {
-        Cow::Owned(format!("Unknown riscv64 relocation type 0x{r_type:x}"))
+        Cow::Owned(format!("Unknown riscv relocation type 0x{r_type:x}"))
     }
 }
 
@@ -162,7 +162,11 @@ pub fn ppc64_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'sta
     if let Some(name) = object::elf::NAMES_R_PPC64.name(r_type) {
         Cow::Borrowed(name)
     } else {
-        Cow::Owned(format!("Unknown ppc64 relocation type 0x{r_type:x}"))
+        match r_type {
+            crate::ppc64::R_PPC64_PLTSEQ => Cow::Borrowed("R_PPC64_PLTSEQ"),
+            crate::ppc64::R_PPC64_PLTCALL => Cow::Borrowed("R_PPC64_PLTCALL"),
+            _ => Cow::Owned(format!("Unknown ppc64 relocation type 0x{r_type:x}")),
+        }
     }
 }
 
@@ -322,6 +326,10 @@ pub mod secnames {
     pub const DATA_REL_RO_SECTION_NAME: &[u8] = DATA_REL_RO_SECTION_NAME_STR.as_bytes();
     pub const TOC_SECTION_NAME_STR: &str = ".toc";
     pub const TOC_SECTION_NAME: &[u8] = TOC_SECTION_NAME_STR.as_bytes();
+    pub const SDATA_SECTION_NAME_STR: &str = ".sdata";
+    pub const SDATA_SECTION_NAME: &[u8] = SDATA_SECTION_NAME_STR.as_bytes();
+    pub const SBSS_SECTION_NAME_STR: &str = ".sbss";
+    pub const SBSS_SECTION_NAME: &[u8] = SBSS_SECTION_NAME_STR.as_bytes();
     pub const RISCV_ATTRIBUTES_SECTION_NAME_STR: &str = ".riscv.attributes";
     pub const RISCV_ATTRIBUTES_SECTION_NAME: &[u8] = RISCV_ATTRIBUTES_SECTION_NAME_STR.as_bytes();
 
@@ -550,6 +558,9 @@ pub enum RelocationKind {
     /// opportunity.
     TlsDescCall,
 
+    /// Architecture-specific TLS marker relocation that carries no direct fixup unless relaxed.
+    TlsMarker,
+
     /// No relocation needs to be applied. Produced when we eliminate a relocation due to an
     /// optimisation.
     None,
@@ -578,6 +589,7 @@ impl RelocationKind {
                 | Self::TlsDescCall
                 | Self::TlsDescGot
                 | Self::TlsDescGotBase
+                | Self::TlsMarker
                 | Self::TlsGd
                 | Self::TlsGdGot
                 | Self::TlsGdGotBase
@@ -675,15 +687,21 @@ impl DynamicRelocationKind {
     }
 
     #[must_use]
-    pub fn from_riscv64_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
+    pub fn from_riscv_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
         let kind = match r_type {
             object::elf::R_RISCV_COPY => DynamicRelocationKind::Copy,
             object::elf::R_RISCV_IRELATIVE => DynamicRelocationKind::Irelative,
-            object::elf::R_RISCV_TLS_DTPMOD64 => DynamicRelocationKind::DtpMod,
-            object::elf::R_RISCV_TLS_DTPREL64 => DynamicRelocationKind::DtpOff,
-            object::elf::R_RISCV_TLS_TPREL64 => DynamicRelocationKind::TpOff,
+            object::elf::R_RISCV_TLS_DTPMOD64 | object::elf::R_RISCV_TLS_DTPMOD32 => {
+                DynamicRelocationKind::DtpMod
+            }
+            object::elf::R_RISCV_TLS_DTPREL64 | object::elf::R_RISCV_TLS_DTPREL32 => {
+                DynamicRelocationKind::DtpOff
+            }
+            object::elf::R_RISCV_TLS_TPREL64 | object::elf::R_RISCV_TLS_TPREL32 => {
+                DynamicRelocationKind::TpOff
+            }
             object::elf::R_RISCV_RELATIVE => DynamicRelocationKind::Relative,
-            object::elf::R_RISCV_64 => DynamicRelocationKind::Absolute,
+            object::elf::R_RISCV_64 | object::elf::R_RISCV_32 => DynamicRelocationKind::Absolute,
             object::elf::R_RISCV_TLSDESC => DynamicRelocationKind::TlsDesc,
             object::elf::R_RISCV_JUMP_SLOT => DynamicRelocationKind::JumpSlot,
             _ => return None,
@@ -702,6 +720,22 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_RISCV_64,
             DynamicRelocationKind::GotEntry => object::elf::R_RISCV_64,
+            DynamicRelocationKind::TlsDesc => object::elf::R_RISCV_TLSDESC,
+            DynamicRelocationKind::JumpSlot => object::elf::R_RISCV_JUMP_SLOT,
+        }
+    }
+
+    #[must_use]
+    pub fn riscv32_r_type(&self) -> object::elf::RelocationType {
+        match self {
+            DynamicRelocationKind::Copy => object::elf::R_RISCV_COPY,
+            DynamicRelocationKind::Irelative => object::elf::R_RISCV_IRELATIVE,
+            DynamicRelocationKind::DtpMod => object::elf::R_RISCV_TLS_DTPMOD32,
+            DynamicRelocationKind::DtpOff => object::elf::R_RISCV_TLS_DTPREL32,
+            DynamicRelocationKind::TpOff => object::elf::R_RISCV_TLS_TPREL32,
+            DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
+            DynamicRelocationKind::Absolute => object::elf::R_RISCV_32,
+            DynamicRelocationKind::GotEntry => object::elf::R_RISCV_32,
             DynamicRelocationKind::TlsDesc => object::elf::R_RISCV_TLSDESC,
             DynamicRelocationKind::JumpSlot => object::elf::R_RISCV_JUMP_SLOT,
         }

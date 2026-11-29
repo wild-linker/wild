@@ -10,8 +10,6 @@
 //#AbstractConfig:clang:base
 //#Compiler:clang
 //#LinkerDriver:clang
-// RISC-V LTO objects have an empty .text aligned to 4, but live code aligned to 2.
-//#DiffIgnore:section.text.alignment
 
 //#AbstractConfig:gcc:base
 //#Compiler:gcc
@@ -38,6 +36,9 @@
 //#Object:weak.c:-flto
 //#Object:strong.c:-flto
 
+//#Config:clang-no-gc:clang-ir-weak-first-ref
+//#LinkArgs:-Wl,--no-gc-sections
+
 //#Config:clang-native-archive:clang
 //#Archive:weak.c
 //#Object:strong.c:-flto
@@ -52,6 +53,21 @@
 //#Object:weak.c
 //#Archive:strong.c:-flto
 //#NoSym:strong_anchor
+
+//#AbstractConfig:llvm:clang
+// Prevent Clang from passing a linker plugin for the bitcode inputs.
+//#LinkArgs:-fno-lto
+//#RequiresLinkerPlugin:false
+//#RequiresLlvmLto:true
+//#ReferenceLinkers:lld
+
+//#Config:llvm-full:llvm
+//#Object:weak.c
+//#Object:strong.c:-flto
+
+//#Config:llvm-thin:llvm
+//#Object:weak.c
+//#Object:strong.c:-flto=thin
 
 //#Config:gcc-weak-first:gcc
 //#Object:weak.c
@@ -71,6 +87,9 @@
 //#CompArgs:-DDIRECT_REF
 //#Object:weak.c:-flto
 //#Object:strong.c:-flto
+
+//#Config:gcc-no-gc:gcc-ir-weak-first-ref
+//#LinkArgs:-Wl,--no-gc-sections
 
 //#Config:gcc-native-archive:gcc
 //#Archive:weak.c

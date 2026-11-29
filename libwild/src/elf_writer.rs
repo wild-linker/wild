@@ -13,7 +13,6 @@ use crate::elf::EhFrameHdrEntry;
 use crate::elf::Elf;
 use crate::elf::ElfClass;
 use crate::elf::ElfWord as _;
-use crate::elf::GLOBAL_POINTER_SYMBOL_NAME;
 use crate::elf::GNU_NOTE_NAME;
 use crate::elf::GnuHashHeader;
 use crate::elf::NonAddressableCounts;
@@ -66,7 +65,10 @@ use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
 use crate::output_trace::HexU64;
 use crate::output_trace::TraceOutput;
+use crate::parsing::InternalSymDefInfo;
+use crate::parsing::Redirect;
 use crate::parsing::SymbolLoc;
+use crate::parsing::SymbolPlacement;
 use crate::part_id::PartId;
 use crate::platform;
 use crate::platform::Arch;
@@ -101,10 +103,10 @@ use crate::writable_elf::WritableRelr as _;
 use crate::writable_elf::WritableSectionHeader as _;
 use crate::writable_elf::WritableSymbol as _;
 use hashbrown::HashMap;
+use hashbrown::HashSet;
 use linker_utils::elf::Bias;
 use linker_utils::elf::DynamicRelocationKind;
 use linker_utils::elf::RISCV_ATTRIBUTE_VENDOR_NAME;
-use linker_utils::elf::RISCV_TLS_DTV_OFFSET;
 use linker_utils::elf::RelocationKind;
 use linker_utils::elf::RelocationKindInfo;
 use linker_utils::elf::RelocationSize;
@@ -299,11 +301,12 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
     fill_padding_for_sections::<C, A>(layout, padding);
 
-    let sym_index_map = if layout.args().should_output_partial_object() {
-        build_sym_index_map(layout)
-    } else {
-        Vec::new()
-    };
+    let sym_index_map =
+        if layout.args().should_output_partial_object() || layout.args().emit_relocs() {
+            build_sym_index_map(layout)
+        } else {
+            Vec::new()
+        };
 
     let mut writable_buckets = split_buffers_by_alignment(&mut section_buffers, layout);
     let groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
@@ -771,11 +774,10 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             buffers.take(part_id::GNU_VERSION_R),
             versym.is_empty().not().then_some(versym),
         );
-
         TableWriter {
             output_kind,
-            got: <[elf::Word<C>]>::mut_from_bytes(buffers.take(part_id::GOT)).unwrap(),
-            got_relr: <[elf::Word<C>]>::mut_from_bytes(buffers.take(part_id::GOT_RELR)).unwrap(),
+            got: slice_from_all_bytes_mut(buffers.take(part_id::GOT)),
+            got_relr: slice_from_all_bytes_mut(buffers.take(part_id::GOT_RELR)),
             plt_got: buffers.take(part_id::PLT_GOT),
             rela_plt: slice_from_all_bytes_mut(buffers.take(part_id::RELA_PLT)),
             tls,
@@ -1783,6 +1785,13 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         if flags.is_downgraded_to_local() {
             entry.set_binding_and_type(object::elf::STB_LOCAL, sym.st_type());
         }
+        if flags.contains(ValueFlags::HIDDEN) {
+            // Replace only the visibility, the low two bits. Some architectures use the others.
+            let hidden: object::elf::SymbolOther = object::elf::STV_HIDDEN.into();
+            entry.set_other(object::elf::SymbolOther(
+                (sym.st_other().0 & !0x3) | hidden.0,
+            ));
+        }
         Ok(entry)
     }
 
@@ -1808,6 +1817,13 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         // Fix binding if symbol was downgraded to local by version script
         if flags.is_downgraded_to_local() {
             entry.set_binding_and_type(object::elf::STB_LOCAL, sym.st_type());
+        }
+        if flags.contains(ValueFlags::HIDDEN) {
+            // Replace only the visibility, the low two bits. Some architectures use the others.
+            let hidden: object::elf::SymbolOther = object::elf::STV_HIDDEN.into();
+            entry.set_other(object::elf::SymbolOther(
+                (sym.st_other().0 & !0x3) | hidden.0,
+            ));
         }
         Ok(entry)
     }
@@ -1993,10 +2009,19 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                     && input_header.sh_type(LittleEndian) == object::elf::SHT_GROUP
                 {
                     write_group_section::<C, A>(object, *sec, section_index, buffers, layout)?;
-                } else if layout.args().should_output_partial_object()
+                } else if (layout.args().should_output_partial_object()
+                    || layout.args().emit_relocs())
                     && input_header.sh_type(LittleEndian) == object::elf::SHT_RELA
                 {
-                    write_rela_section(
+                    let target_sec_idx =
+                        object::SectionIndex(input_header.sh_info(LittleEndian) as usize);
+                    if matches!(
+                        object.sections[target_sec_idx.0],
+                        SectionSlot::FrameData(..)
+                    ) {
+                        continue;
+                    }
+                    write_rela_section::<C, A>(
                         object,
                         *sec,
                         section_index,
@@ -2020,7 +2045,15 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                 write_debug_section::<C, A>(object, layout, *sec, section_index, buffers)?;
             }
             SectionSlot::FrameData(section_index) => {
-                write_eh_frame_data::<C, A>(object, *section_index, layout, table_writer, trace)?;
+                write_eh_frame_data::<C, A>(
+                    object,
+                    *section_index,
+                    buffers,
+                    layout,
+                    sym_index_map,
+                    table_writer,
+                    trace,
+                )?;
             }
             _ => (),
         }
@@ -2193,84 +2226,142 @@ fn build_sym_index_map<C: ElfClass>(layout: &ElfLayout<'_, C>) -> Vec<Option<u32
             let mut group_local_base = group.symtab_local_start_index;
 
             for file in &group.files {
-                let FileLayout::Object(object) = file else {
-                    continue;
-                };
-
-                for ((sym_index, sym), flags) in object
-                    .object
-                    .enumerate_symbols()
-                    .zip(layout.per_symbol_flags.raw_range(object.symbol_id_range))
-                {
-                    let symbol_id = object.symbol_id_range.input_to_id(sym_index);
-
-                    if sym.st_type() == object::elf::STT_SECTION
-                        && let Ok(Some(input_section_index)) =
-                            object.object.symbol_section(sym, sym_index)
-                    {
-                        if let Some(singleton) = object.sections[input_section_index.0].singleton()
+                match file {
+                    FileLayout::Object(object) => {
+                        for ((sym_index, sym), flags) in object
+                            .object
+                            .enumerate_symbols()
+                            .zip(layout.per_symbol_flags.raw_range(object.symbol_id_range))
                         {
-                            map[symbol_id.as_usize() - start_symbol_index] =
-                                Some(singleton_section_sym_base + singleton.ordinal);
-                        } else if let Some(output_section_id) =
-                            match object.sections[input_section_index.0] {
-                                SectionSlot::Loaded(_) | SectionSlot::MergeStrings(_) => Some(
-                                    object
-                                        .section_part_id(
-                                            input_section_index,
-                                            &layout.symbol_db.section_part_ids,
-                                        )
-                                        .output_section_id::<elf::Elf<C>>(),
-                                ),
-                                SectionSlot::FrameData(..) => Some(output_section_id::EH_FRAME),
-                                _ => None,
+                            let symbol_id = object.symbol_id_range.input_to_id(sym_index);
+
+                            if sym.st_type() == object::elf::STT_SECTION
+                                && let Ok(Some(input_section_index)) =
+                                    object.object.symbol_section(sym, sym_index)
+                            {
+                                if let Some(singleton) =
+                                    object.sections[input_section_index.0].singleton()
+                                {
+                                    map[symbol_id.as_usize() - start_symbol_index] =
+                                        Some(singleton_section_sym_base + singleton.ordinal);
+                                } else if let Some(output_section_id) = match object.sections
+                                    [input_section_index.0]
+                                {
+                                    SectionSlot::Loaded(_)
+                                    | SectionSlot::Sorted(_)
+                                    | SectionSlot::LoadedDebugInfo(_)
+                                    | SectionSlot::MergeStrings(_) => Some(
+                                        object
+                                            .section_part_id(
+                                                input_section_index,
+                                                &layout.symbol_db.section_part_ids,
+                                            )
+                                            .output_section_id::<elf::Elf<C>>(),
+                                    ),
+                                    SectionSlot::FrameData(..) => Some(output_section_id::EH_FRAME),
+                                    _ => None,
+                                } {
+                                    let primary_id = layout
+                                        .output_sections
+                                        .primary_output_section(output_section_id);
+                                    let sym_idx = section_sym_indices.get(primary_id);
+                                    map[symbol_id.as_usize() - start_symbol_index] = Some(*sym_idx);
+                                }
                             }
+
+                            if SymbolCopyInfo::new(
+                                object.object,
+                                sym_index,
+                                sym,
+                                symbol_id,
+                                &layout.symbol_db,
+                                flags.get(),
+                                &object.sections,
+                            )
+                            .is_some()
+                            {
+                                if flags.get().is_symtab_local(sym) {
+                                    map[symbol_id.as_usize() - start_symbol_index] =
+                                        Some(group_local_base);
+                                    group_local_base += 1;
+                                } else {
+                                    map[symbol_id.as_usize() - start_symbol_index] =
+                                        Some(group_global_base);
+                                    group_global_base += 1;
+                                }
+                            }
+                        }
+
+                        for (sym_index, sym) in object.object.symbols.enumerate() {
+                            let symbol_id = object.symbol_id_range.input_to_id(sym_index);
+                            if SymbolCopyInfo::for_undefined(
+                                object.object,
+                                sym_index,
+                                sym,
+                                symbol_id,
+                                &layout.symbol_db,
+                                &object.section_groups,
+                            )
+                            .is_some()
+                            {
+                                map[symbol_id.as_usize() - start_symbol_index] =
+                                    Some(group_global_base);
+                                group_global_base += 1;
+                            }
+                        }
+                    }
+                    FileLayout::Dynamic(object) => {
+                        if layout.args().emit_relocs() {
+                            for ((symbol_id, resolution), _symbol) in layout
+                                .resolutions_in_range(object.symbol_id_range)
+                                .zip(object.object.symbols.iter())
+                            {
+                                if resolution.is_some() {
+                                    map[symbol_id.as_usize() - start_symbol_index] =
+                                        Some(group_global_base);
+                                    group_global_base += 1;
+                                }
+                            }
+                        }
+                    }
+                    FileLayout::Prelude(prelude) => {
+                        let mut local_base = if layout.args().should_output_partial_object()
+                            || layout.args().emit_relocs()
                         {
-                            let primary_id = layout
-                                .output_sections
-                                .primary_output_section(output_section_id);
-                            let sym_idx = section_sym_indices.get(primary_id);
-                            map[symbol_id.as_usize() - start_symbol_index] = Some(*sym_idx);
-                        }
-                    }
-
-                    if SymbolCopyInfo::new(
-                        object.object,
-                        sym_index,
-                        sym,
-                        symbol_id,
-                        &layout.symbol_db,
-                        flags.get(),
-                        &object.sections,
-                    )
-                    .is_some()
-                    {
-                        if flags.get().is_symtab_local(sym) {
-                            map[symbol_id.as_usize() - start_symbol_index] = Some(group_local_base);
-                            group_local_base += 1;
+                            singleton_section_sym_base
                         } else {
-                            map[symbol_id.as_usize() - start_symbol_index] =
-                                Some(group_global_base);
-                            group_global_base += 1;
-                        }
+                            1
+                        };
+                        assign_internal_symbol_indices(
+                            &prelude.internal_symbols,
+                            layout,
+                            map,
+                            start_symbol_index,
+                            &mut local_base,
+                            &mut group_global_base,
+                        );
                     }
-                }
-
-                for (sym_index, sym) in object.object.symbols.enumerate() {
-                    let symbol_id = object.symbol_id_range.input_to_id(sym_index);
-                    if SymbolCopyInfo::for_undefined(
-                        object.object,
-                        sym_index,
-                        sym,
-                        symbol_id,
-                        &layout.symbol_db,
-                        &object.section_groups,
-                    )
-                    .is_some()
-                    {
-                        map[symbol_id.as_usize() - start_symbol_index] = Some(group_global_base);
-                        group_global_base += 1;
+                    FileLayout::SyntheticSymbols(syn) => {
+                        assign_internal_symbol_indices(
+                            &syn.internal_symbols,
+                            layout,
+                            map,
+                            start_symbol_index,
+                            &mut group_local_base,
+                            &mut group_global_base,
+                        );
                     }
+                    FileLayout::LinkerScript(script) => {
+                        assign_internal_symbol_indices(
+                            &script.internal_symbols,
+                            layout,
+                            map,
+                            start_symbol_index,
+                            &mut group_local_base,
+                            &mut group_global_base,
+                        );
+                    }
+                    _ => {}
                 }
             }
         });
@@ -2278,23 +2369,76 @@ fn build_sym_index_map<C: ElfClass>(layout: &ElfLayout<'_, C>) -> Vec<Option<u32
     map
 }
 
+fn active_internal_symbols<'a, C: ElfClass>(
+    internal_symbols: &'a InternalSymbols<elf::Elf<C>>,
+    layout: &'a ElfLayout<C>,
+) -> impl Iterator<
+    Item = (
+        SymbolId,
+        &'a InternalSymDefInfo<'a, elf::Elf<C>>,
+        Resolution<elf::Elf<C>>,
+        bool,
+    ),
+> + 'a {
+    internal_symbols
+        .symbol_definitions
+        .iter()
+        .enumerate()
+        .filter_map(move |(local_index, def_info)| {
+            if def_info.name.is_empty() {
+                return None;
+            }
+            let symbol_id = internal_symbols.start_symbol_id.add_usize(local_index);
+            if !layout.symbol_db.is_canonical(symbol_id) {
+                return None;
+            }
+            let resolution = *layout.local_symbol_resolution(symbol_id)?;
+            let is_local = platform::Symbol::is_hidden(&def_info.symbol);
+            Some((symbol_id, def_info, resolution, is_local))
+        })
+}
+
+fn assign_internal_symbol_indices<C: ElfClass>(
+    internal_symbols: &InternalSymbols<elf::Elf<C>>,
+    layout: &ElfLayout<C>,
+    map: &mut [Option<u32>],
+    start_symbol_index: usize,
+    local_base: &mut u32,
+    group_global_base: &mut u32,
+) {
+    for (symbol_id, _, _, is_local) in active_internal_symbols(internal_symbols, layout) {
+        if is_local {
+            map[symbol_id.as_usize() - start_symbol_index] = Some(*local_base);
+            *local_base += 1;
+        } else {
+            map[symbol_id.as_usize() - start_symbol_index] = Some(*group_global_base);
+            *group_global_base += 1;
+        }
+    }
+}
+
+fn emitted_section_symbols<'a, C: ElfClass>(
+    layout: &'a ElfLayout<C>,
+) -> impl Iterator<Item = (OutputSectionId, u32)> + 'a {
+    (&layout.output_order).into_iter().filter_map(|event| {
+        let OrderEvent::Section(section_id) = event else {
+            return None;
+        };
+        let shndx = layout.output_sections.output_index_of_section(section_id)?;
+        if !layout
+            .output_sections
+            .will_emit_section_symbol_for_partial_objects(section_id)
+        {
+            return None;
+        }
+        Some((section_id, shndx))
+    })
+}
+
 fn build_section_sym_indices<C: ElfClass>(layout: &ElfLayout<C>) -> (OutputSectionMap<u32>, u32) {
     let mut map = OutputSectionMap::with_size(layout.output_sections.num_sections());
     let mut next_sym_idx: u32 = 1;
-    for event in &layout.output_order {
-        let OrderEvent::Section(section_id) = event else {
-            continue;
-        };
-        if layout
-            .output_sections
-            .output_index_of_section(section_id)
-            .is_none()
-            || !layout
-                .output_sections
-                .will_emit_section_symbol_for_partial_objects(section_id)
-        {
-            continue;
-        }
+    for (section_id, _) in emitted_section_symbols(layout) {
         *map.get_mut(section_id) = next_sym_idx;
         next_sym_idx += 1;
     }
@@ -2332,7 +2476,7 @@ fn write_group_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     Ok(())
 }
 
-fn write_rela_section<'data, C: ElfClass>(
+fn write_rela_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     section: Section,
     sec_idx: object::SectionIndex,
@@ -2347,6 +2491,26 @@ fn write_rela_section<'data, C: ElfClass>(
 
     let target_sec_idx = object::SectionIndex(header.sh_info(e) as usize);
     let target_is_singleton = object.sections[target_sec_idx.0].singleton().is_some();
+    let relax_deltas = object.section_relax_deltas.get(target_sec_idx.0);
+    let target_part_id = object.section_part_id(target_sec_idx, &layout.symbol_db.section_part_ids);
+    let should_reverse = should_reverse_contents(
+        target_sec_idx,
+        target_part_id,
+        object.object,
+        &layout.output_sections,
+    );
+    let target_header = object.object.section(target_sec_idx)?;
+    let target_is_exec = target_header.sh_flags(e).contains(shf::EXECINSTR);
+    let target_bytes = if target_is_exec && target_header.sh_type(e) != object::elf::SHT_NOBITS {
+        object.object.raw_section_data(target_header)?
+    } else {
+        &[]
+    };
+    let target_size = if should_reverse {
+        target_header.sh_size(e).into()
+    } else {
+        0u64
+    };
 
     let section_address = if target_is_singleton {
         0
@@ -2410,26 +2574,93 @@ fn write_rela_section<'data, C: ElfClass>(
             .unwrap_or(0);
 
         let addend = sym
-            .and_then(|s| {
-                let sym_entry = object.object.symbol(s).ok()?;
+            .map(|s| -> Result<Option<i64>> {
+                let sym_entry = object.object.symbol(s)?;
 
                 if sym_entry.st_type() != object::elf::STT_SECTION {
-                    return None;
+                    return Ok(None);
                 }
 
-                let sec_idx = object.object.symbol_section(sym_entry, s).ok()??;
+                let Some(sec_idx) = object.object.symbol_section(sym_entry, s)? else {
+                    return Ok(None);
+                };
 
                 if object.sections[sec_idx.0].singleton().is_some() {
-                    Some(0)
+                    Ok(Some(addend))
+                } else if matches!(object.sections[sec_idx.0], SectionSlot::MergeStrings(..)) {
+                    let Some(addr) =
+                        crate::string_merging::get_merged_string_output_address::<elf::Elf<C>>(
+                            s,
+                            addend,
+                            object.object,
+                            &object.sections,
+                            &layout.symbol_db.section_part_ids,
+                            object.section_id_range,
+                            &layout.merged_strings,
+                            &layout.merged_string_start_addresses,
+                            false,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    let part_id =
+                        object.section_part_id(sec_idx, &layout.symbol_db.section_part_ids);
+                    let output_sec_id = part_id.output_section_id::<elf::Elf<C>>();
+                    let primary_id = layout.output_sections.primary_output_section(output_sec_id);
+                    let base_addr = layout.section_layouts.get(primary_id).mem_offset;
+                    Ok(Some(addr.saturating_sub(base_addr) as i64))
                 } else {
-                    object.section_resolutions[sec_idx.0].address()
+                    let Some(sec_addr) = object.section_resolutions[sec_idx.0].address() else {
+                        return Ok(None);
+                    };
+                    let part_id =
+                        object.section_part_id(sec_idx, &layout.symbol_db.section_part_ids);
+                    let output_sec_id = part_id.output_section_id::<elf::Elf<C>>();
+                    let primary_id = layout.output_sections.primary_output_section(output_sec_id);
+                    let base_addr = layout.section_layouts.get(primary_id).mem_offset;
+                    Ok(Some(addend + sec_addr.saturating_sub(base_addr) as i64))
                 }
             })
-            .map_or(addend, |offset| addend + offset as i64);
+            .transpose()?
+            .flatten()
+            .unwrap_or(addend);
 
-        out.set_offset(section_address + rel.offset())?;
+        let can_relax = !layout.args().should_output_partial_object()
+            && target_is_exec
+            && sym.is_some_and(|s| {
+                let symbol_id = object.symbol_id_range.input_to_id(s);
+                let flags = layout.flags_for_symbol(symbol_id);
+                let output_kind = layout.symbol_db.output_kind;
+                let relax_enabled = layout.args().relax
+                    || (output_kind.is_static_executable()
+                        && output_kind.is_position_independent());
+                relax_enabled
+                    && elf::can_relax_symbol(flags, output_kind, flags.is_linker_script_symbol())
+                    && !flags.is_interposable()
+                    && !flags.is_ifunc()
+            });
+        let relaxed = A::relaxed_relocation(
+            rel.raw_type(),
+            rel.offset(),
+            target_bytes,
+            relax_deltas,
+            can_relax,
+            rel.addend(),
+        );
+        let rel_offset = if should_reverse {
+            target_size.saturating_sub(rel.offset() + C::ADDRESS_SIZE)
+        } else {
+            opt_input_to_output(relax_deltas, rel.offset())
+                .saturating_add_signed(relaxed.offset_delta)
+        };
+
+        out.set_offset(section_address + rel_offset)?;
         out.set_addend(addend)?;
-        out.set_info(sym_idx, rel.raw_type())?;
+        out.set_info(sym_idx, relaxed.r_type)?;
+    }
+
+    if should_reverse {
+        out_relas.reverse();
     }
 
     Ok(())
@@ -2445,7 +2676,7 @@ fn write_object_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     trace: &TraceOutput,
 ) -> Result {
     let part_id = object.section_part_id(section_index, &layout.symbol_db.section_part_ids);
-    if layout.args().should_output_partial_object() {
+    if layout.args().should_output_partial_object() || layout.args().emit_relocs() {
         let input_header = object.object.section(section_index)?;
         let input_type = input_header.sh_type(LittleEndian);
         if input_type == object::elf::SHT_RELA || input_type == object::elf::SHT_REL {
@@ -2468,6 +2699,27 @@ fn write_object_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     let (out, instruction_mapping) =
         write_section_raw::<C, A>(object, layout, section, section_index, buffers)?;
 
+    relocate_section::<C, A>(
+        object,
+        layout,
+        section_index,
+        out,
+        &instruction_mapping,
+        table_writer,
+        trace,
+    )
+}
+
+fn relocate_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'data, elf::Elf<C>>,
+    layout: &ElfLayout<'data, C>,
+    section_index: object::SectionIndex,
+    out: &mut [u8],
+    instruction_mapping: &HashMap<u64, u64>,
+    table_writer: &mut TableWriter<'_, '_, C>,
+    trace: &TraceOutput,
+) -> Result {
+    let part_id = object.section_part_id(section_index, &layout.symbol_db.section_part_ids);
     // We need to reverse the contents and adjust relocations because .ctors/.dtors are executed in
     // reverse order while .init_array/.fini_array are executed in forward order.
     if should_reverse_contents(
@@ -2497,7 +2749,7 @@ fn write_object_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
             out,
             section_index,
             rela.iter().map(|rela| Ok(elf::ElfRela::new(*rela))),
-            &instruction_mapping,
+            instruction_mapping,
             layout,
             table_writer,
             trace,
@@ -2507,7 +2759,7 @@ fn write_object_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
             out,
             section_index,
             crel_iter.map(|r| r.map(elf::ElfCrel::new)),
-            &instruction_mapping,
+            instruction_mapping,
             layout,
             table_writer,
             trace,
@@ -2656,82 +2908,92 @@ fn write_section_raw<'out, 'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
             );
         }
         let out = section_buffer.split_off_mut(..allocation_size).unwrap();
-        let object_section = object.object.section(section_index)?;
-        if object_section.sh_type(LittleEndian) == object::elf::SHT_NOBITS {
-            return Ok((out, HashMap::new()));
-        }
-        let relax_deltas = object.section_relax_deltas.get(section_index.0);
-
-        let section_info = layout
-            .output_sections
-            .output_info(part_id.output_section_id::<elf::Elf<C>>());
-        let effective_size = match relax_deltas {
-            None => {
-                let section_size = object.object.section_size(object_section)?;
-                let section_size = section_size as usize;
-                object
-                    .object
-                    .copy_section_data(object_section, &mut out[..section_size])?;
-                fill_section_padding::<C, A>(&mut out[section_size..], section_info);
-                section_size
-            }
-            Some(deltas) => {
-                let input_data = object.object.raw_section_data(object_section)?;
-                let effective_size = sec.size as usize;
-
-                let mut input_pos: usize = 0;
-                let mut output_pos: usize = 0;
-
-                for delta in deltas.deltas() {
-                    let skip_start = delta.input_offset as usize;
-                    // Copy everything from input_pos up to the deletion point.
-                    let copy_len = skip_start - input_pos;
-                    if copy_len > 0 {
-                        out[output_pos..output_pos + copy_len]
-                            .copy_from_slice(&input_data[input_pos..skip_start]);
-                        output_pos += copy_len;
-                    }
-                    // Skip over the deleted bytes in the input.
-                    input_pos = skip_start + delta.bytes_deleted as usize;
-                }
-
-                // Copy the remainder after the last deletion.
-                let remaining = input_data.len() - input_pos;
-                if remaining > 0 {
-                    out[output_pos..output_pos + remaining]
-                        .copy_from_slice(&input_data[input_pos..]);
-                    output_pos += remaining;
-                }
-                fill_section_padding::<C, A>(&mut out[output_pos..], section_info);
-
-                effective_size
-            }
-        };
-
-        // AArch64 erratum is mutually exclusive from architectures using relax relocations.
-        if let Some(info) = object.erratum_sections.get(&section_index.0) {
-            debug_assert!(!layout.args().should_output_partial_object());
-            let address = object.section_resolutions[section_index.0]
-                .address()
-                .context("Missing erratum section address")?;
-            let instruction_mapping = crate::erratum843419::patch_erratum_sequences(
-                out,
-                effective_size,
-                address,
-                &info.offsets,
-                object.object,
-                section_index,
-                &layout.erratum_patches,
-            )?;
-            layout
-                .erratum_padding
-                .fetch_add(info.maximal_padding as u64, Relaxed);
-            Ok((out, instruction_mapping))
-        } else {
-            Ok((&mut out[..effective_size], HashMap::new()))
-        }
+        write_section_contents::<C, A>(object, layout, sec, section_index, out)
     } else {
         Ok((&mut [], HashMap::new()))
+    }
+}
+
+fn write_section_contents<'out, 'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'data, elf::Elf<C>>,
+    layout: &ElfLayout<C>,
+    sec: Section,
+    section_index: object::SectionIndex,
+    out: &'out mut [u8],
+) -> Result<(&'out mut [u8], HashMap<u64, u64>)> {
+    let part_id = object.section_part_id(section_index, &layout.symbol_db.section_part_ids);
+    let object_section = object.object.section(section_index)?;
+    if object_section.sh_type(LittleEndian) == object::elf::SHT_NOBITS {
+        return Ok((out, HashMap::new()));
+    }
+    let relax_deltas = object.section_relax_deltas.get(section_index.0);
+
+    let section_info = layout
+        .output_sections
+        .output_info(part_id.output_section_id::<elf::Elf<C>>());
+    let effective_size = match relax_deltas {
+        None => {
+            let section_size = object.object.section_size(object_section)?;
+            let section_size = section_size as usize;
+            object
+                .object
+                .copy_section_data(object_section, &mut out[..section_size])?;
+            fill_section_padding::<C, A>(&mut out[section_size..], section_info);
+            section_size
+        }
+        Some(deltas) => {
+            let input_data = object.object.raw_section_data(object_section)?;
+            let effective_size = sec.size as usize;
+
+            let mut input_pos: usize = 0;
+            let mut output_pos: usize = 0;
+
+            for delta in deltas.deltas() {
+                let skip_start = delta.input_offset as usize;
+                // Copy everything from input_pos up to the deletion point.
+                let copy_len = skip_start - input_pos;
+                if copy_len > 0 {
+                    out[output_pos..output_pos + copy_len]
+                        .copy_from_slice(&input_data[input_pos..skip_start]);
+                    output_pos += copy_len;
+                }
+                // Skip over the deleted bytes in the input.
+                input_pos = skip_start + delta.bytes_deleted as usize;
+            }
+
+            // Copy the remainder after the last deletion.
+            let remaining = input_data.len() - input_pos;
+            if remaining > 0 {
+                out[output_pos..output_pos + remaining].copy_from_slice(&input_data[input_pos..]);
+                output_pos += remaining;
+            }
+            fill_section_padding::<C, A>(&mut out[output_pos..], section_info);
+
+            effective_size
+        }
+    };
+
+    // AArch64 erratum is mutually exclusive from architectures using relax relocations.
+    if let Some(info) = object.erratum_sections.get(&section_index.0) {
+        debug_assert!(!layout.args().should_output_partial_object());
+        let address = object.section_resolutions[section_index.0]
+            .address()
+            .context("Missing erratum section address")?;
+        let instruction_mapping = crate::erratum843419::patch_erratum_sequences(
+            out,
+            effective_size,
+            address,
+            &info.offsets,
+            object.object,
+            section_index,
+            &layout.erratum_patches,
+        )?;
+        layout
+            .erratum_padding
+            .fetch_add(info.maximal_padding as u64, Relaxed);
+        Ok((out, instruction_mapping))
+    } else {
+        Ok((&mut out[..effective_size], HashMap::new()))
     }
 }
 
@@ -2786,7 +3048,7 @@ fn write_symbols<'data, C: ElfClass>(
         }
     }
 
-    if layout.args().should_output_partial_object() {
+    if layout.args().should_output_partial_object() || layout.args().emit_relocs() {
         for (sym_index, sym) in object.object.symbols.enumerate() {
             let symbol_id = object.symbol_id_range.input_to_id(sym_index);
             let Some(info) = SymbolCopyInfo::for_undefined(
@@ -3356,7 +3618,9 @@ mod debug_relocation_shard_tests {
 fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     eh_frame_section_index: object::SectionIndex,
+    buffers: &mut OutputSectionPartMap<&mut [u8]>,
     layout: &ElfLayout<'data, C>,
+    sym_index_map: &[Option<u32>],
     table_writer: &mut TableWriter<'_, '_, C>,
     trace: &TraceOutput,
 ) -> Result {
@@ -3365,25 +3629,55 @@ fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         return Ok(());
     }
     let eh_frame_section = object.object.section(eh_frame_section_index)?;
+    let rela_out: Option<&mut [elf::Rela<C>]> = if layout.args().emit_relocs()
+        && let Some(rela_sec_idx) = <elf::Elf<C> as Platform>::relocation_section(
+            &object.relocations,
+            eh_frame_section_index,
+        )
+        && let SectionSlot::Loaded(rela_sec) = object.sections[rela_sec_idx.0]
+    {
+        let part_id = object.section_part_id(rela_sec_idx, &layout.symbol_db.section_part_ids);
+        let allocation_size = rela_sec.capacity(part_id, &layout.output_sections) as usize;
+        let num_relocs = object
+            .relocations(eh_frame_section_index)?
+            .num_relocations();
+        let num_bytes = num_relocs * C::RELA_ENTRY_SIZE as usize;
+        let part_buf = buffers.get_mut(part_id);
+        let out_buf = part_buf
+            .split_off_mut(..allocation_size)
+            .with_context(|| format!("Insufficient buffer for rela section {rela_sec_idx:?}"))?;
+        let (out_buf, padding) = out_buf.split_at_mut_checked(num_bytes).with_context(|| {
+            format!("Insufficient allocation for rela section {rela_sec_idx:?}")
+        })?;
+        padding.fill(0);
+        Some(slice_from_all_bytes_mut(out_buf))
+    } else {
+        None
+    };
+
     match object.relocations(eh_frame_section_index)? {
         elf::RelocationList::Rela(relocations) => {
             write_eh_frame_relocations::<C, A, elf::ElfRela<C>>(
                 object,
                 layout,
+                sym_index_map,
                 table_writer,
                 trace,
                 eh_frame_section,
                 relocations.iter().copied().map(elf::ElfRela::new),
+                rela_out,
             )
         }
         elf::RelocationList::Crel(relocations) => {
             write_eh_frame_relocations::<C, A, elf::ElfCrel<C>>(
                 object,
                 layout,
+                sym_index_map,
                 table_writer,
                 trace,
                 eh_frame_section,
                 relocations.filter_map(|r| r.ok().map(elf::ElfCrel::new)),
+                rela_out,
             )
         }
     }
@@ -3397,10 +3691,12 @@ fn write_eh_frame_relocations<
 >(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     layout: &ElfLayout<'data, C>,
+    sym_index_map: &[Option<u32>],
     table_writer: &mut TableWriter<'_, '_, C>,
     trace: &TraceOutput,
     eh_frame_section: &elf::SectionHeader<C>,
     relocations: impl Iterator<Item = R> + Clone,
+    mut rela_out: Option<&mut [elf::Rela<C>]>,
 ) -> std::result::Result<(), error::Error> {
     let data = object.object.raw_section_data(eh_frame_section)?;
     const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
@@ -3409,6 +3705,7 @@ fn write_eh_frame_relocations<
     let mut relocations = elf::ordered_eh_frame_relocations(relocations).peekable();
     let mut input_pos = 0;
     let mut output_pos = 0;
+    let mut rela_idx = 0;
     let frame_info_ptr_base = table_writer.eh_frame_start_address;
     let eh_frame_hdr_address = layout.mem_address_of_built_in(output_section_id::EH_FRAME_HDR);
 
@@ -3542,6 +3839,21 @@ fn write_eh_frame_relocations<
                         display_relocation::<C, A, R>(object, rel, layout)
                     )
                 })?;
+                if let Some(rela_out) = &mut rela_out {
+                    let out = &mut rela_out[rela_idx];
+                    rela_idx += 1;
+                    let target_offset = table_writer.eh_frame_start_address
+                        + output_pos as u64
+                        + (rel_offset - input_pos as u64);
+                    write_eh_frame_reloc::<C, R>(
+                        object,
+                        layout,
+                        sym_index_map,
+                        rel,
+                        target_offset,
+                        out,
+                    )?;
+                }
                 relocations.next();
             }
             output_pos = next_output_pos;
@@ -3549,6 +3861,13 @@ fn write_eh_frame_relocations<
             // We're ignoring this entry, skip any relocations for it.
             while let Some(rel) = relocations.peek() {
                 if rel.offset() < next_input_pos as u64 {
+                    if let Some(rela_out) = &mut rela_out {
+                        let out = &mut rela_out[rela_idx];
+                        rela_idx += 1;
+                        out.set_offset(table_writer.eh_frame_start_address)?;
+                        out.set_addend(0)?;
+                        out.set_info(0, object::elf::RelocationType(0))?;
+                    }
                     relocations.next();
                 } else {
                     break;
@@ -3568,8 +3887,63 @@ fn write_eh_frame_relocations<
         output_pos += remaining;
     }
 
+    if let Some(rela_out) = &mut rela_out {
+        for _ in relocations {
+            let out = &mut rela_out[rela_idx];
+            rela_idx += 1;
+            out.set_offset(table_writer.eh_frame_start_address)?;
+            out.set_addend(0)?;
+            out.set_info(0, object::elf::RelocationType(0))?;
+        }
+    }
+
     table_writer.eh_frame_start_address += output_pos as u64;
 
+    Ok(())
+}
+
+fn write_eh_frame_reloc<'data, C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'data, elf::Elf<C>>,
+    layout: &ElfLayout<'data, C>,
+    sym_index_map: &[Option<u32>],
+    rel: &R,
+    target_offset: u64,
+    out: &mut elf::Rela<C>,
+) -> Result {
+    let sym = rel.symbol();
+    let sym_idx = sym
+        .and_then(|s| {
+            let symbol_id = object.symbol_id_range.input_to_id(s);
+            if let Some(idx) = sym_index_map.get(symbol_id.as_usize()).copied().flatten() {
+                return Some(idx);
+            }
+            let canonical_id = layout.symbol_db.definition(symbol_id);
+            sym_index_map
+                .get(canonical_id.as_usize())
+                .copied()
+                .flatten()
+        })
+        .unwrap_or(0);
+
+    let addend = sym
+        .and_then(|s| {
+            let sym_entry = object.object.symbol(s).ok()?;
+            if sym_entry.st_type() != object::elf::STT_SECTION {
+                return None;
+            }
+            let sec_idx = object.object.symbol_section(sym_entry, s).ok()??;
+            let sec_addr = object.section_resolutions[sec_idx.0].address()?;
+            let part_id = object.section_part_id(sec_idx, &layout.symbol_db.section_part_ids);
+            let output_sec_id = part_id.output_section_id::<elf::Elf<C>>();
+            let primary_id = layout.output_sections.primary_output_section(output_sec_id);
+            let base_addr = layout.section_layouts.get(primary_id).mem_offset;
+            Some(rel.addend() + sec_addr.saturating_sub(base_addr) as i64)
+        })
+        .unwrap_or_else(|| rel.addend());
+
+    out.set_offset(target_offset)?;
+    out.set_addend(addend)?;
+    out.set_info(sym_idx, rel.raw_type())?;
     Ok(())
 }
 
@@ -3865,6 +4239,13 @@ fn apply_relocation<
         offset_in_section = new_place - section_address;
     }
     let original_place = section_address + offset_in_section;
+    // The offset comes from the input file, so a malformed object could point outside the section.
+    ensure!(
+        offset_in_section <= out.len() as u64,
+        "relocation offset {:#x} is outside its section, which is {:#x} bytes",
+        offset_in_section,
+        out.len(),
+    );
     let _span = tracing::trace_span!(
         "relocation",
         address = original_place,
@@ -3943,8 +4324,7 @@ fn apply_relocation<
     let rel_info;
     let output_kind = layout.symbol_db.output_kind;
 
-    let symbol_id = layout.symbol_db.definition(local_symbol_id);
-    let is_linker_script_symbol = layout.symbol_db.is_linker_script_symbol(symbol_id);
+    let is_linker_script_symbol = flags.is_linker_script_symbol();
     let can_relax = elf::can_relax_symbol(flags, output_kind, is_linker_script_symbol);
 
     let relaxation = if can_relax {
@@ -4405,7 +4785,7 @@ fn apply_relocation<
             .wrapping_add(bias)
             .bitand(mask.got_entry)
             .wrapping_sub(layout.got_base().bitand(mask.got)),
-        RelocationKind::None | RelocationKind::TlsDescCall => 0,
+        RelocationKind::None | RelocationKind::TlsDescCall | RelocationKind::TlsMarker => 0,
         RelocationKind::Alignment
         | RelocationKind::MachoAddition
         | RelocationKind::MachoSubtraction => unreachable!(),
@@ -4582,7 +4962,7 @@ fn apply_debug_relocation<
     let rel_info = A::relocation_from_raw(r_type)?;
 
     match rel_info.kind {
-        RelocationKind::None => return Ok(()),
+        RelocationKind::None | RelocationKind::TlsMarker => return Ok(()),
         RelocationKind::Absolute if rel.symbol().is_none() => {
             rel_info.write_to_buffer(addend as u64, &mut out[offset_in_section as usize..])?;
             return Ok(());
@@ -4776,9 +5156,7 @@ fn write_absolute_relocation<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>
             &layout.merged_strings,
             &layout.merged_string_start_addresses,
         )?;
-        let local_symbol_id = object_layout.symbol_id_range.input_to_id(symbol_index);
-        let symbol_id = layout.symbol_db.definition(local_symbol_id);
-        if layout.symbol_db.is_linker_script_symbol(symbol_id) && section_info.is_writable {
+        if resolution.flags.is_linker_script_symbol() && section_info.is_writable {
             if resolution.is_absolute() {
                 table_writer.write_rela_dyn_general(0, 0, object::elf::RelocationType(0), 0)?;
                 Ok(address)
@@ -5034,7 +5412,7 @@ fn write_symbol_table_entries<C: ElfClass>(
     // Define symbol 0. This needs to be a null placeholder.
     symbol_writer.undefined_symbol(true, &[])?;
 
-    if layout.args().should_output_partial_object() {
+    if layout.args().should_output_partial_object() || layout.args().emit_relocs() {
         write_section_symbols(symbol_writer, layout)?;
     }
 
@@ -5048,20 +5426,15 @@ fn write_section_symbols<C: ElfClass>(
     symbol_writer: &mut SymbolTableWriter<'_, '_, C>,
     layout: &ElfLayout<C>,
 ) -> Result {
-    for event in &layout.output_order {
-        let OrderEvent::Section(section_id) = event else {
-            continue;
+    let is_partial = layout.args().should_output_partial_object();
+    for (section_id, shndx) in emitted_section_symbols(layout) {
+        let address = if is_partial {
+            0
+        } else {
+            layout.section_layouts.get(section_id).mem_offset
         };
-        let Some(shndx) = layout.output_sections.output_index_of_section(section_id) else {
-            continue;
-        };
-        if !layout
-            .output_sections
-            .will_emit_section_symbol_for_partial_objects(section_id)
-        {
-            continue;
-        }
-        let entry = symbol_writer.define_symbol(true, SymbolSection::Index(shndx), 0, 0, None)?;
+        let entry =
+            symbol_writer.define_symbol(true, SymbolSection::Index(shndx), address, 0, None)?;
         entry.set_binding_and_type(object::elf::STB_LOCAL, object::elf::STT_SECTION);
     }
 
@@ -5757,94 +6130,149 @@ fn write_linker_script_dynsym<C: ElfClass>(
 /// This is used to copy attributes from a target symbol to a defsym alias.
 fn get_symbol_attributes<C: ElfClass>(
     layout: &ElfLayout<C>,
-    symbol_id: SymbolId,
+    mut symbol_id: SymbolId,
 ) -> Result<(SymbolSection, object::elf::SymbolType)> {
-    let file_id = layout.symbol_db.file_id_for_symbol(symbol_id);
+    let mut visited = HashSet::new();
+    let mut section_if_absolute = None;
 
-    match layout.file_layout(file_id) {
-        FileLayout::Object(obj) => {
-            let local_index = symbol_id.to_input(obj.symbol_id_range);
-            let sym = obj.object.symbol(local_index)?;
+    let (shndx, st_type) = loop {
+        let file_id = layout.symbol_db.file_id_for_symbol(symbol_id);
 
-            let shndx = obj
-                .object
-                .symbol_section(sym, local_index)?
-                .and_then(|section_index| {
-                    let slot = &obj.sections[section_index.0];
-                    match slot {
-                        SectionSlot::PartialLinkSingleton(singleton) => {
-                            Some(layout.partial_link.output_index(singleton))
+        let def_info = match layout.file_layout(file_id) {
+            FileLayout::Object(obj) => {
+                let local_index = symbol_id.to_input(obj.symbol_id_range);
+                let sym = obj.object.symbol(local_index)?;
+
+                let shndx = obj
+                    .object
+                    .symbol_section(sym, local_index)?
+                    .and_then(|section_index| {
+                        let slot = &obj.sections[section_index.0];
+                        match slot {
+                            SectionSlot::PartialLinkSingleton(singleton) => {
+                                Some(layout.partial_link.output_index(singleton))
+                            }
+                            SectionSlot::Loaded(_)
+                            | SectionSlot::MergeStrings(_)
+                            | SectionSlot::Sorted(_) => {
+                                let output_section_id = obj
+                                    .section_part_id(
+                                        section_index,
+                                        &layout.symbol_db.section_part_ids,
+                                    )
+                                    .output_section_id::<elf::Elf<C>>();
+                                layout
+                                    .output_sections
+                                    .output_index_of_section(output_section_id)
+                            }
+                            _ => None,
                         }
-                        SectionSlot::Loaded(_)
-                        | SectionSlot::MergeStrings(_)
-                        | SectionSlot::Sorted(_) => {
-                            let output_section_id = obj
-                                .section_part_id(section_index, &layout.symbol_db.section_part_ids)
-                                .output_section_id::<elf::Elf<C>>();
-                            layout
-                                .output_sections
-                                .output_index_of_section(output_section_id)
-                        }
-                        _ => None,
-                    }
-                })
-                .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
+                    })
+                    .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
 
-            let st_type = sym.st_type();
+                let st_type = sym.st_type();
 
-            Ok((shndx, st_type))
-        }
-        FileLayout::LinkerScript(script) => {
-            let local_index = symbol_id.to_input(script.symbol_id_range);
-            let def_info = &script.internal_symbols.symbol_definitions[local_index.0];
-            let shndx = if let crate::parsing::SymbolPlacement::Redirect(redirect) =
-                &def_info.placement
-                && let SymbolLoc::SectionEnd(section_id) = redirect.loc
-            {
-                let section_id = layout.output_sections.primary_output_section(section_id);
-                layout
-                    .output_sections
-                    .output_index_of_nearest_section(section_id)
-            } else {
-                def_info.section_id().and_then(|section_id| {
-                    let section_id = layout.output_sections.primary_output_section(section_id);
-                    layout.output_sections.output_index_of_section(section_id)
-                })
+                break (shndx, st_type);
             }
+            FileLayout::LinkerScript(script) => {
+                let local_index = symbol_id.to_input(script.symbol_id_range);
+                &script.internal_symbols.symbol_definitions[local_index.0]
+            }
+            FileLayout::Prelude(prelude) => {
+                let offset = symbol_id.offset_from(prelude.internal_symbols.start_symbol_id);
+                &prelude.internal_symbols.symbol_definitions[offset]
+            }
+            FileLayout::SyntheticSymbols(_)
+            | FileLayout::Dynamic(_)
+            | FileLayout::Epilogue(_)
+            | FileLayout::NotLoaded => {
+                break (object::elf::SHN_ABS.into(), object::elf::STT_NOTYPE);
+            }
+            FileLayout::StubLibrary(_) => unreachable!(),
+        };
+
+        let SymbolPlacement::Redirect(redirect) = &def_info.placement else {
+            break get_internal_symbol_attributes(layout, def_info)?;
+        };
+        let Expression::Symbol(target_name) = redirect.expression else {
+            break get_internal_symbol_attributes(layout, def_info)?;
+        };
+
+        // Cyclic assignments have no terminal symbol from which to inherit a type.
+        if !visited.insert(symbol_id) {
+            break (
+                redirect_symbol_section(layout, &redirect.loc),
+                object::elf::STT_NOTYPE,
+            );
+        }
+
+        if let Some(section_id) = redirect.loc.relative_section_id()
+            && let Some(index) = internal_symbol_section_index(layout, section_id)
+        {
+            section_if_absolute = Some(index);
+        }
+
+        let target_id = layout
+            .symbol_db
+            .get_unversioned(&UnversionedSymbolName::prehashed(target_name))
+            .ok_or_else(|| redirect.missing_target(target_name))?;
+        symbol_id = layout.symbol_db.definition(target_id);
+    };
+
+    if matches!(shndx, SymbolSection::Raw(object::elf::SHN_ABS))
+        && let Some(index) = section_if_absolute
+    {
+        return Ok((SymbolSection::Index(index), st_type));
+    }
+
+    Ok((shndx, st_type))
+}
+
+fn internal_symbol_section_index<C: ElfClass>(
+    layout: &ElfLayout<C>,
+    section_id: OutputSectionId,
+) -> Option<u32> {
+    let section_id = layout.output_sections.primary_output_section(section_id);
+    layout.output_sections.output_index_of_section(section_id)
+}
+
+fn get_internal_symbol_attributes<C: ElfClass>(
+    layout: &ElfLayout<C>,
+    def_info: &InternalSymDefInfo<elf::Elf<C>>,
+) -> Result<(SymbolSection, object::elf::SymbolType)> {
+    let (mut shndx, st_type) = if let SymbolPlacement::Redirect(redirect) = &def_info.placement {
+        get_defsym_attributes(layout, redirect)?
+    } else {
+        let shndx = def_info
+            .section_id()
+            .map(|section_id| {
+                internal_symbol_section_index(layout, section_id).with_context(|| {
+                    format!(
+                        "symbol '{}' in section '{}' that we're not going to output",
+                        String::from_utf8_lossy(def_info.name),
+                        layout.output_sections.display_name(section_id)
+                    )
+                })
+            })
+            .transpose()?
             .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
 
-            Ok((shndx, object::elf::STT_NOTYPE))
-        }
-        FileLayout::Prelude(prelude) => {
-            let offset = symbol_id.offset_from(SymbolId::undefined());
-            let def_info = &prelude.internal_symbols.symbol_definitions[offset];
-            let shndx = def_info
-                .section_id()
-                .and_then(|section_id| {
-                    let section_id = layout.output_sections.primary_output_section(section_id);
-                    layout.output_sections.output_index_of_section(section_id)
-                })
-                .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
-            Ok((shndx, def_info.symbol.st_type()))
-        }
-        FileLayout::SyntheticSymbols(_) => {
-            // For other non-object files (e.g. epilogue), default to ABS
-            Ok((object::elf::SHN_ABS.into(), object::elf::STT_NOTYPE))
-        }
-        FileLayout::Dynamic(_) | FileLayout::Epilogue(_) | FileLayout::NotLoaded => {
-            Ok((object::elf::SHN_ABS.into(), object::elf::STT_NOTYPE))
-        }
-        FileLayout::StubLibrary(_) => unreachable!(),
+        (shndx, def_info.symbol.st_type())
+    };
+
+    // Move symbols that are in our header (section 0) into the first section, otherwise they'll
+    // show up as undefined.
+    if matches!(shndx, SymbolSection::Index(0)) {
+        shndx = SymbolSection::Index(1);
     }
+
+    Ok((shndx, st_type))
 }
 
 fn get_defsym_attributes<C: ElfClass>(
     layout: &ElfLayout<C>,
-    def_info: &crate::parsing::InternalSymDefInfo<elf::Elf<C>>,
-) -> Result<(SymbolSection, object::elf::SymbolType), error::Error> {
-    let crate::parsing::SymbolPlacement::Redirect(redirect) = &def_info.placement else {
-        unreachable!()
-    };
+    redirect: &Redirect,
+) -> Result<(SymbolSection, object::elf::SymbolType)> {
     if let Expression::Symbol(target_name) = redirect.expression {
         let target_symbol_id =
             layout
@@ -5859,8 +6287,7 @@ fn get_defsym_attributes<C: ElfClass>(
             if let Some(rel_sec) = redirect.loc.relative_section_id()
                 && matches!(target_shndx, SymbolSection::Raw(object::elf::SHN_ABS))
             {
-                let os = layout.output_sections.primary_output_section(rel_sec);
-                let shndx = layout.output_sections.output_index_of_section(os);
+                let shndx = internal_symbol_section_index(layout, rel_sec);
                 Ok((
                     shndx.map_or(
                         SymbolSection::Raw(object::elf::SHN_ABS),
@@ -5875,31 +6302,27 @@ fn get_defsym_attributes<C: ElfClass>(
             Err(redirect.missing_target(target_name))
         }
     } else {
-        let shndx = match redirect.loc {
-            SymbolLoc::SectionEnd(os) => {
-                let os = layout.output_sections.primary_output_section(os);
-                layout.output_sections.output_index_of_nearest_section(os)
-            }
-            SymbolLoc::SectionStartRelative(os) | SymbolLoc::SectionEndRelative(os) => {
-                let os = layout.output_sections.primary_output_section(os);
-                layout.output_sections.output_index_of_section(os)
-            }
-            SymbolLoc::FirstSection => Some(1),
-            SymbolLoc::LocationCounter(_, Some(os)) => {
-                let os = layout.output_sections.primary_output_section(os);
-                layout.output_sections.output_index_of_section(os)
-            }
-            SymbolLoc::LocationCounter(_, None) => Some(1),
-            SymbolLoc::None => return Ok((object::elf::SHN_ABS.into(), object::elf::STT_NOTYPE)),
-        };
         Ok((
-            shndx.map_or(
-                SymbolSection::Raw(object::elf::SHN_ABS),
-                SymbolSection::Index,
-            ),
+            redirect_symbol_section(layout, &redirect.loc),
             object::elf::STT_NOTYPE,
         ))
     }
+}
+
+fn redirect_symbol_section<C: ElfClass>(layout: &ElfLayout<C>, loc: &SymbolLoc) -> SymbolSection {
+    let shndx = match *loc {
+        SymbolLoc::SectionEnd(os) => {
+            let os = layout.output_sections.primary_output_section(os);
+            layout.output_sections.output_index_of_nearest_section(os)
+        }
+        SymbolLoc::SectionStartRelative(os)
+        | SymbolLoc::SectionEndRelative(os)
+        | SymbolLoc::LocationCounter(_, Some(os)) => internal_symbol_section_index(layout, os),
+        SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, None) => Some(1),
+        SymbolLoc::None => None,
+    };
+
+    shndx.map_or(object::elf::SHN_ABS.into(), SymbolSection::Index)
 }
 
 fn write_prelude_dynsym<C: ElfClass>(
@@ -5921,58 +6344,28 @@ fn write_internal_dynsym<C: ElfClass>(
     dynsym_writer: &mut SymbolTableWriter<'_, '_, C>,
     layout: &ElfLayout<C>,
     symbol_id: SymbolId,
-    def_info: &crate::parsing::InternalSymDefInfo<elf::Elf<C>>,
+    def_info: &InternalSymDefInfo<elf::Elf<C>>,
 ) -> Result {
-    if matches!(
-        def_info.placement,
-        crate::parsing::SymbolPlacement::Redirect(_)
-    ) {
-        return write_defsym_dynsym(dynsym_writer, layout, symbol_id, def_info);
+    let (shndx, st_type) = get_internal_symbol_attributes(layout, def_info)?;
+
+    let resolution = layout
+        .local_symbol_resolution(symbol_id)
+        .with_context(|| format!("Missing resolution for {}", layout.symbol_debug(symbol_id)))?;
+
+    let mut address = if matches!(def_info.placement, SymbolPlacement::Redirect(_)) {
+        resolution.raw_value
+    } else {
+        def_info
+            .section_id()
+            .context("Tried to export dynamic symbol not associated with a section")?;
+
+        resolution.address()?
+    };
+
+    if st_type == object::elf::STT_TLS {
+        address -= layout.tls_start_address();
     }
 
-    let section_id = def_info
-        .section_id()
-        .context("Tried to export dynamic symbol not associated with a section")?;
-
-    let section_id = layout.output_sections.primary_output_section(section_id);
-
-    let shndx = layout
-        .output_sections
-        .output_index_of_section(section_id)
-        .context("Tried to write dynamic symbol in section that's not being output")?;
-
-    let resolution = layout
-        .local_symbol_resolution(symbol_id)
-        .with_context(|| format!("Missing resolution for {}", layout.symbol_debug(symbol_id)))?;
-
-    let address = resolution.address()?;
-    let name = layout.symbol_db.symbol_name(symbol_id)?;
-
-    let entry = dynsym_writer.define_symbol(
-        false,
-        SymbolSection::Index(shndx),
-        address,
-        0,
-        Some(name.bytes()),
-    )?;
-    entry.set_binding_and_type(object::elf::STB_GLOBAL, object::elf::STT_NOTYPE);
-
-    Ok(())
-}
-
-/// Writes a dynsym entry for a symbol defined via --defsym or linker script symbol assignment.
-fn write_defsym_dynsym<C: ElfClass>(
-    dynsym_writer: &mut SymbolTableWriter<'_, '_, C>,
-    layout: &ElfLayout<C>,
-    symbol_id: SymbolId,
-    def_info: &crate::parsing::InternalSymDefInfo<elf::Elf<C>>,
-) -> Result {
-    let (shndx, st_type) = get_defsym_attributes(layout, def_info)?;
-
-    let resolution = layout
-        .local_symbol_resolution(symbol_id)
-        .with_context(|| format!("Missing resolution for {}", layout.symbol_debug(symbol_id)))?;
-    let address = resolution.raw_value;
     let name = layout.symbol_db.symbol_name(symbol_id)?;
 
     let entry = dynsym_writer
@@ -6138,87 +6531,32 @@ fn write_internal_symbols<C: ElfClass>(
     layout: &ElfLayout<C>,
     symbol_writer: &mut SymbolTableWriter<'_, '_, C>,
 ) -> Result {
-    for (local_index, def_info) in internal_symbols.symbol_definitions.iter().enumerate() {
-        if def_info.name.is_empty() {
-            continue;
-        }
-        let symbol_id = internal_symbols.start_symbol_id.add_usize(local_index);
-        if !layout.symbol_db.is_canonical(symbol_id) {
-            continue;
-        }
-        let Some(resolution) = layout.local_symbol_resolution(symbol_id) else {
-            continue;
-        };
-
+    for (symbol_id, def_info, resolution, is_local) in
+        active_internal_symbols(internal_symbols, layout)
+    {
         let symbol_name = layout.symbol_db.symbol_name(symbol_id)?;
 
-        // For Redirect, get attributes from the target symbol
-        let (mut shndx, st_type) = if matches!(
-            def_info.placement,
-            crate::parsing::SymbolPlacement::Redirect(_)
-        ) {
-            get_defsym_attributes(layout, def_info)?
-        } else {
-            let shndx = def_info
-                .section_id()
-                .map(|section_id| {
-                    let section_id = layout.output_sections.primary_output_section(section_id);
-
-                    layout
-                        .output_sections
-                        .output_index_of_section(section_id)
-                        .with_context(|| {
-                            format!(
-                                "symbol '{}' in section '{}' that we're not going to output {resolution:?}",
-                                layout.symbol_db.symbol_name_for_display(symbol_id),
-                                layout.output_sections.display_name(section_id)
-                            )
-                        })
-                })
-                .transpose()?
-                .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
-
-            (shndx, def_info.symbol.st_type())
-        };
-
-        // Move symbols that are in our header (section 0) into the first section, otherwise they'll
-        // show up as undefined.
-        if matches!(shndx, SymbolSection::Index(0)) {
-            shndx = SymbolSection::Index(1);
-        }
+        let (shndx, st_type) = get_internal_symbol_attributes(layout, def_info)?;
 
         let mut address = resolution.value();
 
-        if platform::Symbol::is_tls(&def_info.symbol) {
+        if st_type == object::elf::STT_TLS {
             address -= layout.tls_start_address();
         }
 
-        // Mandatory RISC-V symbol defined by the default linker script as:
-        // __global_pointer$ = MIN(__SDATA_BEGIN__ + 0x800, MAX(__DATA_BEGIN__ + 0x800, __BSS_END__
-        // - 0x800));
-        if symbol_name.bytes() == GLOBAL_POINTER_SYMBOL_NAME.as_bytes() {
-            address += RISCV_TLS_DTV_OFFSET;
-        }
-
         // PROVIDE_HIDDEN symbols should be local, not global
-        let st_bind = if platform::Symbol::is_hidden(&def_info.symbol) {
+        let st_bind = if is_local {
             object::elf::STB_LOCAL
         } else {
             object::elf::STB_GLOBAL
         };
 
         let entry = symbol_writer
-            .define_symbol(
-                st_bind == object::elf::STB_LOCAL,
-                shndx,
-                address,
-                0,
-                Some(symbol_name.bytes()),
-            )
+            .define_symbol(is_local, shndx, address, 0, Some(symbol_name.bytes()))
             .with_context(|| format!("Failed to write {}", layout.symbol_debug(symbol_id)))?;
 
         entry.set_binding_and_type(st_bind, st_type);
-        if platform::Symbol::is_hidden(&def_info.symbol) {
+        if is_local {
             entry.set_other(object::elf::STV_HIDDEN.into());
         }
     }
@@ -6544,7 +6882,10 @@ const EPILOGUE_DYNAMIC_ENTRY_WRITERS: &[DynamicEntryWriter] = &[
         object::elf::DT_RISCV_VARIANT_CC,
         |inputs| {
             inputs.has_variant_pcs
-                && inputs.args.architecture() == crate::arch::Architecture::RiscV64
+                && matches!(
+                    inputs.args.architecture(),
+                    crate::arch::Architecture::RiscV64 | crate::arch::Architecture::RiscV32
+                )
         },
         |_inputs| 0,
     ),
@@ -6872,34 +7213,48 @@ fn write_section_headers<C: ElfClass>(
             flags = flags.without(shf::COMPRESSED);
         }
 
+        let is_custom_rela = (layout.args().should_output_partial_object()
+            || layout.args().emit_relocs())
+            && section_type == sht::RELA
+            && section_id.is_custom::<elf::Elf<C>>();
+
+        if is_custom_rela {
+            flags = flags.with(shf::INFO_LINK);
+        }
+
         entry.set_flags(flags)?;
 
         let mut info_value = *info_values.get(section_id);
 
-        if layout.args().should_output_partial_object()
-            && section_type == sht::RELA
-            && section_id.is_custom::<elf::Elf<C>>()
-        {
+        if is_custom_rela {
             if let Some(symtab_idx) =
                 output_sections.output_index_of_section(output_section_id::SYMTAB_LOCAL)
             {
                 link = symtab_idx;
             }
-            if let Some(target_name) = name.bytes().strip_prefix(b".rela")
-                && let Some(rela_identity) = output_sections.identity(section_id)
-                && let Some(target_id) =
-                    output_sections.custom_identity_to_id(SectionIdentity::new(
-                        SectionName(target_name),
-                        rela_identity.format_specific().relocation_target(),
-                    ))
-                && let Some(target_idx) = output_sections.output_index_of_section(target_id)
-            {
-                info_value = target_idx;
+            if let Some(target_name) = name.bytes().strip_prefix(b".rela") {
+                let target_id = output_sections
+                    .identity(section_id)
+                    .and_then(|rela_identity| {
+                        output_sections.custom_identity_to_id(SectionIdentity::new(
+                            SectionName(target_name),
+                            rela_identity.format_specific().relocation_target(),
+                        ))
+                    })
+                    .or_else(|| output_sections.section_id_by_name(SectionName(target_name)));
+                if let Some(target_idx) =
+                    target_id.and_then(|id| output_sections.output_index_of_section(id))
+                {
+                    info_value = target_idx;
+                }
             }
         }
 
         entry.set_address(
-            if section_type == sht::NULL || layout.symbol_db.args.should_output_partial_object() {
+            if section_type == sht::NULL
+                || layout.symbol_db.args.should_output_partial_object()
+                || !flags.is_alloc()
+            {
                 0
             } else {
                 section_layout.mem_offset
@@ -7183,7 +7538,7 @@ fn write_internal_symbols_plt_got_entries<'data, C: ElfClass, A: Arch<Platform =
                     layout,
                     layout.args(),
                     res,
-                    layout.symbol_db.is_linker_script_symbol(symbol_id),
+                    res.flags.is_linker_script_symbol(),
                 )
                 .with_context(|| {
                     format!("Failed to process `{}`", layout.symbol_debug(symbol_id))
@@ -7250,30 +7605,48 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                         ValueFlags::empty(),
                     )?;
                 }
-                elf::ImportedSymbolKind::Undefined if !only_keep_debug => {
-                    // Writes to allocatable .dynsym/.dynstr and version tables.
-                    let entry = table_writer.dynsym_writer.undefined_symbol(false, name)?;
+                elf::ImportedSymbolKind::Undefined => {
+                    if !only_keep_debug {
+                        // Writes to allocatable .dynsym/.dynstr and version tables.
+                        let entry = table_writer.dynsym_writer.undefined_symbol(false, name)?;
 
-                    let symbol_type = if symbol.st_type() == object::elf::STT_GNU_IFUNC {
-                        // An undefined reference to an IFUNC needs to be emitted as type FUNC.
-                        object::elf::STT_FUNC
-                    } else {
-                        symbol.st_type()
-                    };
+                        let symbol_type = if symbol.st_type() == object::elf::STT_GNU_IFUNC {
+                            // An undefined reference to an IFUNC needs to be emitted as type FUNC.
+                            object::elf::STT_FUNC
+                        } else {
+                            symbol.st_type()
+                        };
 
-                    // Note, for undefined symbols, we always use default visibility.
-                    entry.set_binding_and_type(symbol.st_bind(), symbol_type);
+                        // Note, for undefined symbols, we always use default visibility.
+                        entry.set_binding_and_type(symbol.st_bind(), symbol_type);
 
-                    if let Some(versym) = table_writer.version_writer.versym.as_mut() {
-                        copy_symbol_version(
-                            object.object.symbol_versions(),
-                            object.symbol_id_range.id_to_offset(symbol_id),
-                            &object.format_specific.version_mapping,
-                            versym,
-                        )?;
+                        if let Some(versym) = table_writer.version_writer.versym.as_mut() {
+                            copy_symbol_version(
+                                object.object.symbol_versions(),
+                                object.symbol_id_range.id_to_offset(symbol_id),
+                                &object.format_specific.version_mapping,
+                                versym,
+                            )?;
+                        }
+                    }
+
+                    if layout.args().emit_relocs() {
+                        let symtab_name = RawSymbolName::parse(name).name;
+                        let entry = table_writer
+                            .debug_symbol_writer
+                            .undefined_symbol(false, symtab_name)?;
+                        entry.set_binding_and_type(symbol.st_bind(), symbol.st_type());
                     }
                 }
-                _ => {}
+                elf::ImportedSymbolKind::CanonicalPlt => {
+                    if layout.args().emit_relocs() {
+                        let symtab_name = RawSymbolName::parse(name).name;
+                        let entry = table_writer
+                            .debug_symbol_writer
+                            .undefined_symbol(false, symtab_name)?;
+                        entry.set_binding_and_type(symbol.st_bind(), object::elf::STT_FUNC);
+                    }
+                }
             }
 
             table_writer

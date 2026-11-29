@@ -153,6 +153,11 @@
 //!
 //! ExpectModuleName:{name} (Wasm) Asserts the `name` section's module name. `$OUTPUT` is the
 //! output file's filename, which is used when `--soname` is omitted or empty.
+//!
+//! ExpectDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count} segments.
+//!
+//! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
+//! {index} is {name}. May be repeated.
 
 //! ExpectSection:{section_name} [properties] Checks that the specified section exists in the
 //! output binary. Optional properties:
@@ -163,6 +168,7 @@
 //!   type=int: Asserts the section has the specified section type.
 //!   address=int: Asserts the section has the specified address.
 //!   index=int: Asserts the section has the specified section header index.
+//!   size=N: Asserts the section has the specified size in bytes.
 //!
 //! RelrCount:N Checks that .relr.dyn encodes at least N total relocations (counting both address
 //! entries and bitmap-encoded relocations).
@@ -277,6 +283,9 @@
 //! RequiresRustMusl:{bool} Defaults to false. Set to true to clarify that this test requires the
 //! musl Rust toolchain.
 //!
+//! RequiresLlvmLto:{bool} Selects tests requiring the built-in LLVM backend to be enabled or
+//! disabled.
+//!
 //! RequiresLinkerPlugin:{bool} Requires Wild to have linker-plugin support. When using a compiler
 //! linker driver, checks that a simple C program can be linked with `-flto` and skips the test if
 //! that fails. This can be used for both C and Rust tests. In the case of Rust tests, the clang
@@ -324,6 +333,15 @@
 //!
 //! ExpectMinAllocAddress: {address} Asserts the minimum address of all sections with the alloc
 //! flag.
+//!
+//! ExpectReloc:{section_name} [properties] Checks that the specified section contains a
+//! relocation matching the properties. Properties:
+//!   target=name: Asserts the relocation references the specified symbol or section.
+//!   at=symbol_name: Asserts the relocation is at the address of the specified symbol.
+//!   offset=int: Asserts the relocation is at the specified byte offset within the section
+//!   (mutually exclusive with `at`).
+//!   type=int: Asserts the ELF relocation type.
+//!   addend=int: Asserts the relocation addend.
 //!
 //! DriverMode:{mode} Links using a non-standard mode. See Driver Modes section below.
 //!
@@ -400,7 +418,7 @@
 //! section="section-name": Type: string. Asserts the name of the section in which the symbol is
 //! located.
 //!
-//! is_abs: Type: bool. Asserts that the symbol is an absolute symbol. Mutually exclusive with
+//! is_abs: Type: bool. Asserts whether the symbol is absolute. `is_abs=true` cannot be used with
 //! `section`.
 //!
 //! segment="segment-name": Type: string. Asserts the name of the segment containing the symbol's
@@ -445,6 +463,12 @@
 //! file-size=N: Type: Integer. Asserts the file size of the segment.
 //!
 //! mem-size=N: Type: Integer. Asserts the mem size of the segment.
+//!
+//! ## Default args (ELF)
+//!
+//! * --gc-sections (except for relocatable links)
+//! * -znow
+//! * -static unless Mode selects otherwise or a CompilerDriver is used
 
 mod external_tests;
 mod test_file_system;
@@ -681,6 +705,7 @@ struct WasmModuleInfo {
     memory_imports: Vec<(String, String, wasmparser::MemoryType)>,
     tables: Vec<wasmparser::TableType>,
     table_imports: Vec<(String, String, wasmparser::TableType)>,
+    data_segment_count: usize,
 }
 
 fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
@@ -710,6 +735,7 @@ impl WasmModuleInfo {
         let mut memory_imports = Vec::new();
         let mut tables = Vec::new();
         let mut table_imports = Vec::new();
+        let mut data_segment_count = 0usize;
 
         for payload in Parser::new(0).parse_all(&bytes) {
             match payload? {
@@ -818,8 +844,9 @@ impl WasmModuleInfo {
                 Payload::CodeSectionStart { .. } => {
                     section_names.insert("Code".to_owned());
                 }
-                Payload::DataSection(_) => {
+                Payload::DataSection(section) => {
                     section_names.insert("Data".to_owned());
+                    data_segment_count += section.count() as usize;
                 }
                 Payload::DataCountSection { .. } => {
                     section_names.insert("DataCount".to_owned());
@@ -845,6 +872,7 @@ impl WasmModuleInfo {
             memory_imports,
             tables,
             table_imports,
+            data_segment_count,
         })
     }
 
@@ -1239,6 +1267,75 @@ impl WasmModuleInfo {
                 self.path.display()
             ),
         }
+    }
+
+    fn ensure_data_segment_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        ensure!(
+            self.data_segment_count == expected,
+            "Expected {expected} data segment(s) in {linker_name} output ({}), found {}",
+            self.path.display(),
+            self.data_segment_count
+        );
+        Ok(())
+    }
+
+    fn read_data_segment_names(&self) -> Result<HashMap<u32, String>> {
+        let mut names_map = HashMap::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&self.bytes) {
+            let wasmparser::Payload::CustomSection(reader) =
+                payload.with_context(|| format!("Invalid Wasm module {}", self.path.display()))?
+            else {
+                continue;
+            };
+            if reader.name() != "name" {
+                continue;
+            }
+            let wasmparser::KnownCustom::Name(names) = reader.as_known() else {
+                bail!(
+                    "Custom section `name` in {} is not a name section",
+                    self.path.display()
+                );
+            };
+            for subsection in names {
+                let subsection = subsection
+                    .with_context(|| format!("Invalid name section in {}", self.path.display()))?;
+                if let wasmparser::Name::Data(map) = subsection {
+                    for entry in map {
+                        let entry = entry.with_context(|| {
+                            format!("Invalid data segment name entry in {}", self.path.display())
+                        })?;
+                        names_map.insert(entry.index, entry.name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(names_map)
+    }
+
+    fn ensure_data_segment_names(&self, expected: &[(u32, String)], linker_name: &str) -> Result {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let actual = self.read_data_segment_names()?;
+        for (index, expected_name) in expected {
+            match actual.get(index) {
+                Some(name) if name == expected_name => {}
+                Some(name) => bail!(
+                    "Expected data segment name `{expected_name}` at index {index} in \
+                     {linker_name} output ({}), found `{name}`",
+                    self.path.display()
+                ),
+                None => bail!(
+                    "Expected data segment name `{expected_name}` at index {index} in \
+                     {linker_name} output ({}), found none (all: {actual:?})",
+                    self.path.display()
+                ),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1807,6 +1904,7 @@ struct Config {
     rustc_channel: RustcChannel,
     requires_rust_musl: bool,
     requires_linker_plugin: bool,
+    requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
     test_output_to_dev_null: bool,
@@ -2212,6 +2310,9 @@ impl Config {
             })
             || (self.requires_sframe_backtrace && !is_sframe_backtrace_supported(arch))
             || (self.requires_linker_plugin && !cfg!(all(feature = "plugins", unix)))
+            || self
+                .requires_llvm_lto
+                .is_some_and(|required| required != cfg!(feature = "llvm-lto"))
     }
 
     fn is_linker_enabled(&self, linker: &Linker) -> bool {
@@ -2384,6 +2485,10 @@ struct Assertions {
     expected_table_maximum: Option<ExpectedTableMaximum>,
     /// Wasm: required `name` section module name.
     expected_module_name: Option<ExpectedModuleName>,
+    /// Wasm: total number of segments in the data section.
+    expected_data_segment_count: Option<usize>,
+    /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
+    expected_data_segment_names: Vec<(u32, String)>,
 
     relr_count: Option<u64>,
     expected_gdb_index_cu_count: Option<usize>,
@@ -2395,6 +2500,7 @@ struct Assertions {
     absent_program_headers: Vec<ProgramHeaderType>,
     skip_overlap_segments_check: bool,
     min_alloc_address: Option<u64>,
+    expected_relocs: Vec<ExpectedReloc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2415,6 +2521,23 @@ struct ExpectedSectionBytes {
     section_name: String,
     expected_bytes: Vec<u8>,
     match_range: Option<Range<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedReloc {
+    section_name: String,
+    assertions: RelocationAssertions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelocationAssertions {
+    at: Option<String>,
+    offset: Option<u64>,
+    target: String,
+    #[serde(rename = "type")]
+    r_type: Option<u32>,
+    addend: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2525,6 +2648,8 @@ struct SectionAssertions {
     address: Option<u64>,
 
     index: Option<usize>,
+
+    size: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2598,8 +2723,7 @@ struct SymtabAssertions {
     #[serde(rename = "section")]
     section_name: Option<String>,
 
-    #[serde(default)]
-    is_abs: bool,
+    is_abs: Option<bool>,
 
     #[serde(rename = "segment")]
     segment_name: Option<String>,
@@ -2639,8 +2763,8 @@ impl ExpectedSymtabEntry {
             "`segment` requires `section` for symbol `{name}`"
         );
         ensure!(
-            !assertions.is_abs || assertions.section_name.is_none(),
-            "`is_abs` and `section` are mutually exclusive for symbol `{name}`"
+            assertions.is_abs != Some(true) || assertions.section_name.is_none(),
+            "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -2718,6 +2842,15 @@ struct ArgumentSet {
 }
 
 impl ArgumentSet {
+    fn is_relocatable(&self) -> bool {
+        let is_relocatable = |arg: &str| matches!(arg, "-r" | "--relocatable");
+
+        self.args.iter().any(|arg| match arg.strip_prefix("-Wl,") {
+            Some(args) => args.split(',').any(is_relocatable),
+            None => is_relocatable(arg),
+        })
+    }
+
     fn parse(s: &str) -> ArgumentSet {
         ArgumentSet {
             args: s
@@ -2799,6 +2932,7 @@ impl Config {
             requires_linker_flags: Vec::new(),
             requires_nightly_rustc: false,
             requires_linker_plugin: false,
+            requires_llvm_lto: None,
             requires_wasi_libc: false,
             requires_zstd_compression: false,
             auto_add_objects: true,
@@ -3239,6 +3373,26 @@ fn process_directive(
                 ExpectedModuleName::Literal(name.to_owned())
             });
         }
+        "ExpectDataSegmentCount" => {
+            config.assertions.expected_data_segment_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectDataSegmentName" => {
+            let (idx_str, name) = arg.trim().split_once('=').with_context(|| {
+                format!("ExpectDataSegmentName requires index=name, got `{arg}`")
+            })?;
+            let index: u32 = idx_str
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid ExpectDataSegmentName index: `{idx_str}`"))?;
+            config
+                .assertions
+                .expected_data_segment_names
+                .push((index, name.trim().to_owned()));
+        }
         "ExpectTableImport" => {
             // module/name [initial=<n>,max=<n>|none]
             let arg = arg.trim();
@@ -3268,6 +3422,21 @@ fn process_directive(
             };
             config.assertions.expected_sections.push(ExpectedSection {
                 section_name: name.to_owned(),
+                assertions,
+            });
+        }
+        "ExpectReloc" => {
+            let (section_name, props) = arg
+                .trim()
+                .split_once(char::is_whitespace)
+                .context("ExpectReloc requires a section name and properties")?;
+            let assertions: RelocationAssertions = serde_keyvalue::from_key_values(props.trim())?;
+            ensure!(
+                assertions.at.is_some() != assertions.offset.is_some(),
+                "ExpectReloc requires exactly one of `at` or `offset`"
+            );
+            config.assertions.expected_relocs.push(ExpectedReloc {
+                section_name: section_name.to_owned(),
                 assertions,
             });
         }
@@ -3629,6 +3798,9 @@ fn process_directive(
         }
         "RequiresRustMusl" => {
             config.requires_rust_musl = arg.parse()?;
+        }
+        "RequiresLlvmLto" => {
+            config.requires_llvm_lto = Some(arg.parse()?);
         }
         "RequiresLinkerPlugin" => {
             config.requires_linker_plugin = arg.parse()?;
@@ -5298,10 +5470,11 @@ fn make_archive(
 ) -> Result {
     // At least on NixOS, trying to use plain "ar" to create an archive containing GCC objects
     // fails, presumably because it's trying to index the symbols.
-    let ar_cmd = if config.platform == PlatformKind::Wasm {
-        // The host ar may accept Wasm objects without indexing their symbols (e.g. on macOS).
+    let ar_cmd = if config.platform == PlatformKind::Wasm || config.requires_llvm_lto == Some(true)
+    {
+        // The host ar may accept these objects without indexing their symbols.
         find_bin(&["llvm-ar"]).context(
-            "Wasm archive tests require llvm-ar. Install LLVM and add its bin directory to PATH",
+            "Wasm and LLVM bitcode archive tests require llvm-ar. Add LLVM's bin directory to PATH",
         )?
     } else if config.requires_linker_plugin
         && matches!(
@@ -5334,7 +5507,22 @@ fn make_archive(
         );
 
         let plugin_path = String::from_utf8(output.stdout).context("Non-UTF-8 LTO plugin path")?;
-        cmd.arg("--plugin").arg(plugin_path.trim());
+        let mut plugin_path = PathBuf::from(plugin_path.trim());
+
+        if plugin_path == Path::new("LLVMgold.so") {
+            // Older Clang versions omit their own library directory from -print-file-name's
+            // search, even though their linker invocation loads the plugin from there.
+            let compiler_path = find_bin(&[compiler.name()])?
+                .canonicalize()
+                .context("Failed to resolve Clang executable")?;
+            let candidate = compiler_path.parent().unwrap().join("../lib/LLVMgold.so");
+
+            if candidate.is_file() {
+                plugin_path = candidate;
+            }
+        }
+
+        cmd.arg("--plugin").arg(plugin_path);
     }
 
     cmd.arg("cr");
@@ -5499,10 +5687,10 @@ impl LinkCommand {
                         command.arg("-mno-fix-cortex-a53-835769");
                         // Disable the compiler driver's default erratum fix so only tests
                         // that explicitly request it pass --fix-cortex-a53-843419.
-                        command.arg("-mno-fix-cortex-a53-843419");
+                        if matches!(linker_driver, Compiler::Gcc(_)) {
+                            command.arg("-mno-fix-cortex-a53-843419");
+                        }
                     }
-
-                    command.args(&linker_args.args);
                 }
                 LinkerDriver::Direct(direct_config) => {
                     command = Command::new(linker_path);
@@ -5533,10 +5721,6 @@ impl LinkCommand {
                                 }
                                 Mode::Unspecified => {}
                             }
-
-                            if !linker_args.args.iter().any(|a| a == "-r") {
-                                command.arg("--gc-sections");
-                            }
                         }
                         PlatformKind::MachO => {
                             let (_, sdk) =
@@ -5553,7 +5737,8 @@ impl LinkCommand {
                         }
                         PlatformKind::MinGW => {
                             command.arg("-m").arg(arch.mingw_emulation_name());
-                            command.arg("--gc-sections");
+                            // TODO: Requires COMDAT support
+                            // command.arg("--gc-sections");
                         }
                         PlatformKind::Wasm => {
                             let primary_wat = config
@@ -5570,10 +5755,14 @@ impl LinkCommand {
                             }
                         }
                     }
-
-                    command.args(&linker_args.args);
                 }
             }
+
+            if config.platform == PlatformKind::Elf && !linker_args.is_relocatable() {
+                command.arg(invocation_mode.format_arg("--gc-sections"));
+            }
+
+            command.args(&linker_args.args);
 
             if let Some(malfunction) = config.active_malfunction.as_ref() {
                 command.env(libwild::malfunction::ENV_NAME, malfunction);
@@ -6301,6 +6490,7 @@ impl Assertions {
         self.verify_elf_entry(&obj)?;
         Self::verify_symbols_absent(&self.no_sym, obj.symbols(), "symtab")?;
         self.verify_expected_sections(&obj)?;
+        self.verify_expected_relocs(&obj)?;
         self.verify_absent_sections(&obj)?;
         self.verify_section_bytes(&obj)?;
         self.verify_min_alloc_address(&obj)?;
@@ -6421,6 +6611,8 @@ impl Assertions {
             expected_func_type_count: self.expected_func_type_count,
             expected_table_maximum: self.expected_table_maximum,
             expected_module_name: self.expected_module_name.clone(),
+            expected_data_segment_count: self.expected_data_segment_count,
+            expected_data_segment_names: self.expected_data_segment_names.clone(),
             ..Default::default()
         };
         ensure!(
@@ -6458,6 +6650,8 @@ impl Assertions {
         info.ensure_table_import(self.expected_table_import.as_ref(), linker_name)?;
         info.ensure_table(self.expected_table_maximum, linker_name)?;
         info.ensure_module_name(self.expected_module_name.as_ref(), linker_name)?;
+        info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
+        info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
         self.verify_strings(&info.bytes)?;
         Ok(())
     }
@@ -6676,6 +6870,89 @@ impl Assertions {
                     index
                 );
             }
+
+            if let Some(expected_size) = expected.assertions.size {
+                let actual_size = section.size();
+                ensure!(
+                    actual_size == expected_size,
+                    "Section `{}` size mismatch: expected {}, got {}",
+                    expected.section_name,
+                    expected_size,
+                    actual_size
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_expected_relocs(&self, obj: &object::File) -> Result {
+        for expected in &self.expected_relocs {
+            let section = obj
+                .section_by_name(&expected.section_name)
+                .with_context(|| format!("Section `{}` not found", expected.section_name))?;
+            let expected_offset = if let Some(offset) = expected.assertions.offset {
+                section.address() + offset
+            } else {
+                let name = expected
+                    .assertions
+                    .at
+                    .as_deref()
+                    .expect("validated location");
+                obj.symbols()
+                    .find(|s| s.name() == Ok(name))
+                    .with_context(|| format!("ExpectReloc symbol `{name}` not found"))?
+                    .address()
+            };
+            let mut actual = Vec::new();
+            let mut found = false;
+            for (offset, reloc) in section.relocations() {
+                let target_name = match reloc.target() {
+                    object::RelocationTarget::Symbol(sym_idx) => {
+                        let symbol = obj.symbol_by_index(sym_idx)?;
+                        if symbol.kind() == object::SymbolKind::Section {
+                            obj.section_by_index(
+                                symbol
+                                    .section_index()
+                                    .context("Section symbol has no section")?,
+                            )?
+                            .name()?
+                        } else {
+                            symbol.name()?
+                        }
+                    }
+                    _ => continue,
+                };
+
+                if target_name == expected.assertions.target {
+                    let r_type = match reloc.flags() {
+                        object::RelocationFlags::Elf { r_type } => Some(r_type.0),
+                        _ => None,
+                    };
+                    if offset == expected_offset
+                        && expected.assertions.r_type.is_none_or(|t| r_type == Some(t))
+                        && expected
+                            .assertions
+                            .addend
+                            .is_none_or(|a| reloc.addend() == a)
+                    {
+                        found = true;
+                        break;
+                    } else {
+                        actual.push(format!(
+                            "{offset:#x} -> {target_name}, type={r_type:?}, addend={}",
+                            reloc.addend()
+                        ));
+                    }
+                }
+            }
+
+            ensure!(
+                found,
+                "Expected relocation in `{}` at {expected_offset:#x} matching {:?}, got: {:?}",
+                expected.section_name,
+                expected.assertions,
+                actual,
+            );
         }
         Ok(())
     }
@@ -6878,17 +7155,32 @@ impl Assertions {
         };
         let data = section.data()?;
         let mut count: u64 = 0;
-        let mut i = 0;
-        while i + 8 <= data.len() {
-            let val = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
-            if val & 1 == 0 {
-                // Address entry — encodes 1 relocation.
-                count += 1;
-            } else {
-                // Bitmap entry — count set bits excluding LSB marker.
-                count += u64::from((val >> 1).count_ones());
+        if obj.is_64() {
+            let mut i = 0;
+            while i + 8 <= data.len() {
+                let val = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+                if val & 1 == 0 {
+                    // Address entry — encodes 1 relocation.
+                    count += 1;
+                } else {
+                    // Bitmap entry — count set bits excluding LSB marker.
+                    count += u64::from((val >> 1).count_ones());
+                }
+                i += 8;
             }
-            i += 8;
+        } else {
+            let mut i = 0;
+            while i + 4 <= data.len() {
+                let val = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+                if val & 1 == 0 {
+                    // Address entry — encodes 1 relocation.
+                    count += 1;
+                } else {
+                    // Bitmap entry — count set bits excluding LSB marker.
+                    count += u64::from((val >> 1).count_ones());
+                }
+                i += 4;
+            }
         }
         ensure!(
             count >= expected_count,
@@ -6983,10 +7275,6 @@ impl Assertions {
         obj: &impl object::Object<'data>,
         linker_used: &Linker,
     ) -> Result {
-        if obj.kind() == ObjectKind::Relocatable {
-            return Ok(());
-        }
-
         // Verify that the linker identity string is null-terminated.
         let comment_section = obj.section_by_name(".comment");
         if let Some(section) = comment_section {
@@ -6996,7 +7284,7 @@ impl Assertions {
             }
         }
 
-        if self.expected_comments.is_empty() {
+        if self.expected_comments.is_empty() && obj.kind() != ObjectKind::Relocatable {
             match linker_used {
                 Linker::Wild => {
                     if !was_linked_with_wild(obj) {
@@ -8855,6 +9143,8 @@ where
             continue;
         };
 
+        let address = symbol_address(obj, &sym)?;
+
         if let Some(exp_name) = exp.assertions.section_name.as_ref() {
             match sym.section() {
                 object::SymbolSection::Section(index) => {
@@ -8882,7 +9172,7 @@ where
                     }
 
                     if let Some(expected_offset) = exp.assertions.section_offset {
-                        let actual_offset = sym.address().wrapping_sub(section.address());
+                        let actual_offset = address.wrapping_sub(section.address());
                         if expected_offset != actual_offset {
                             bail!(
                                 "Expected symbol `{}` to be at offset {expected_offset} \
@@ -8901,18 +9191,19 @@ where
             }
         }
 
-        if exp.assertions.is_abs {
-            match sym.section() {
-                object::SymbolSection::Absolute => {}
-                other => bail!(
-                    "Expected symbol `{}` to be an absolute symbol, but it was {other:?}",
-                    exp.name
-                ),
-            }
+        if let Some(expected_is_abs) = exp.assertions.is_abs {
+            let section = sym.section();
+            let is_abs = section == object::SymbolSection::Absolute;
+
+            ensure!(
+                is_abs == expected_is_abs,
+                "Expected symbol `{}` to have is_abs={expected_is_abs}, but it was {section:?}",
+                exp.name
+            );
         }
 
         if let Some(expected_alignment) = exp.assertions.alignment {
-            let addr = sym.address();
+            let addr = address;
             if !addr.is_multiple_of(expected_alignment) {
                 bail!(
                     "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
@@ -8924,7 +9215,7 @@ where
 
         // Check assertions not related to sections.
         if let Some(expected_address) = exp.assertions.absolute_address {
-            let actual_address = sym.address();
+            let actual_address = address;
             if expected_address != actual_address {
                 bail!(
                     "Expected symbol `{}` to have address {expected_address:#x}, \
@@ -9004,8 +9295,6 @@ where
         }
 
         if let Some(expected_line) = exp.assertions.line {
-            let address = sym.address();
-
             let actual_line = lookup_line_for_symbol(obj, address)
                 .with_context(|| format!("Error reading line info for `{name}` (0x{address:x})"))?
                 .with_context(|| format!("Missing line info for `{name}` (0x{address:x})"))?;
@@ -9030,6 +9319,22 @@ where
     Ok(())
 }
 
+fn symbol_address<'data>(
+    obj: &object::File,
+    sym: &impl object::ObjectSymbol<'data>,
+) -> Result<u64> {
+    Ok(match (obj, sym.section()) {
+        // `object`'s COFF address accessor returns zero for symbols without a section.
+        (object::File::Pe64(pe), object::SymbolSection::Absolute) => u64::from(
+            pe.symbol_by_index(sym.index())?
+                .coff_symbol()
+                .value
+                .get(LittleEndian),
+        ),
+        _ => sym.address(),
+    })
+}
+
 /// Returns whether the supplied object indicates that it was linked with wild.
 fn was_linked_with_wild<'data>(obj: &impl object::Object<'data>) -> bool {
     let Ok(actual_comments) = read_comments(obj) else {
@@ -9043,9 +9348,13 @@ fn was_linked_with_wild<'data>(obj: &impl object::Object<'data>) -> bool {
 fn read_comments<'data>(
     obj: &impl object::Object<'data>,
 ) -> Result<Vec<std::borrow::Cow<'data, str>>> {
-    let comment_section = obj
-        .section_by_name(".comment")
-        .context("Missing .comment section")?;
+    let Some(comment_section) = obj.section_by_name(".comment") else {
+        if obj.kind() == ObjectKind::Relocatable {
+            return Ok(vec![]);
+        } else {
+            bail!("Missing .comment section");
+        }
+    };
     let data = comment_section.data()?;
     Ok(data
         .split(|b| *b == 0)
@@ -10154,6 +10463,22 @@ fn verify_platform_requirements(
         );
     }
 
+    if config.requires_llvm_lto == Some(true) {
+        let (compiler, _) = compiler_for_file(src_path, cross_arch, config)?
+            .context("LLVM LTO tests require a compiler")?;
+
+        verify_command_success(Command::new(compiler).args([
+            "-flto",
+            "-c",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            "/dev/null",
+        ]))
+        .context("Compiler cannot produce LLVM bitcode")?;
+    }
+
     if config.requires_linker_plugin {
         verify_linker_plugin_requirements(config, cross_arch, src_path)?;
     }
@@ -10722,6 +11047,8 @@ impl WineEnvironment {
             .env("WINEARCH", "win64")
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
             .env("WINEDEBUG", "-all")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null());
         command
     }

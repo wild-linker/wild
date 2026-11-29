@@ -20,12 +20,14 @@ use linker_utils::elf::RISCV_TLS_DTV_OFFSET;
 use linker_utils::elf::RelocationKind;
 use linker_utils::elf::RelocationKindInfo;
 use linker_utils::elf::RiscVInstruction;
-use linker_utils::elf::riscv64_rel_type_to_string;
+use linker_utils::elf::riscv_rel_type_to_string;
 use linker_utils::elf::shf;
+use linker_utils::relaxation::RelaxedRelocation;
 use linker_utils::relaxation::RelocationModifier;
 use linker_utils::relaxation::SectionRelaxDeltas;
 use linker_utils::riscv::JAL_RANGE;
 use linker_utils::riscv::RelaxationKind;
+use linker_utils::riscv::distance_fits_cjal;
 use linker_utils::riscv::distance_fits_jal;
 use linker_utils::riscv::relocation_type_from_raw;
 use object::elf::EF_RISCV_RV64ILP32;
@@ -76,10 +78,6 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
 
     #[inline(always)]
     fn relocation_from_raw(r_type: object::elf::RelocationType) -> Result<RelocationKindInfo> {
-        ensure!(
-            C::ADDRESS_SIZE == 8,
-            "relocations are not supported for riscv32 yet"
-        );
         linker_utils::riscv::relocation_type_from_raw(r_type).with_context(|| {
             format!(
                 "Unsupported relocation type {}",
@@ -89,17 +87,25 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     }
 
     fn is_disallowed_for_interposable_symbols(r_type: object::elf::RelocationType) -> bool {
-        matches!(r_type, object::elf::R_RISCV_32)
+        if C::ADDRESS_SIZE == 8 {
+            matches!(r_type, object::elf::R_RISCV_32)
+        } else {
+            false
+        }
     }
 
     fn get_dynamic_relocation_type(
         relocation: DynamicRelocationKind,
     ) -> object::elf::RelocationType {
-        relocation.riscv64_r_type()
+        if C::ADDRESS_SIZE == 8 {
+            relocation.riscv64_r_type()
+        } else {
+            relocation.riscv32_r_type()
+        }
     }
 
     fn rel_type_to_string(r_type: object::elf::RelocationType) -> std::borrow::Cow<'static, str> {
-        riscv64_rel_type_to_string(r_type)
+        riscv_rel_type_to_string(r_type)
     }
 
     fn write_plt_entry(
@@ -210,6 +216,32 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
             .is_ok_and(|sym| sym.st_other().contains(object::elf::STO_RISCV_VARIANT_CC))
     }
 
+    fn relaxed_relocation(
+        raw_type: object::elf::RelocationType,
+        input_offset: u64,
+        _section_bytes: &[u8],
+        relax_deltas: Option<&SectionRelaxDeltas>,
+        _can_relax: bool,
+        _addend: i64,
+    ) -> RelaxedRelocation<object::elf::RelocationType> {
+        if let Some(deltas) = relax_deltas
+            && matches!(
+                raw_type,
+                object::elf::R_RISCV_CALL | object::elf::R_RISCV_CALL_PLT
+            )
+        {
+            let new_type = if C::ADDRESS_SIZE == 4 && deltas.delta_bytes_at(input_offset + 2) == 6 {
+                object::elf::R_RISCV_RVC_JUMP
+            } else if deltas.delta_bytes_at(input_offset + 4) == 4 {
+                object::elf::R_RISCV_JAL
+            } else {
+                raw_type
+            };
+            return RelaxedRelocation::unchanged(new_type);
+        }
+        RelaxedRelocation::unchanged(raw_type)
+    }
+
     #[inline(always)]
     fn new_relaxation(
         relocation_kind: object::elf::RelocationType,
@@ -227,13 +259,13 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     where
         Self: std::marker::Sized,
     {
-        // TODO: Support relaxations for riscv32.
-        if C::ADDRESS_SIZE != 8 {
-            return None;
-        }
-
         let mut relocation = Self::relocation_from_raw(relocation_kind).unwrap();
         let interposable = flags.is_interposable();
+
+        // IFuncs cannot be referenced directly, they always need to go via the PLT.
+        if flags.is_ifunc() {
+            return None;
+        }
 
         // All relaxations below only apply to executable code, so we shouldn't attempt them if a
         // relocation is in a non-executable section.
@@ -241,26 +273,33 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
             return None;
         }
 
-        let offset = offset_in_section as usize;
-
         match relocation_kind {
             object::elf::R_RISCV_CALL | object::elf::R_RISCV_CALL_PLT if !interposable => {
                 return if sym_addr != 0 {
-                    if is_jalr_deleted(section_bytes, offset) {
-                        // Rewrite auipc into jal.
-                        Some(Relaxation {
-                            kind: RelaxationKind::CallToJal,
-                            rel_info: rel_info_from_type!(object::elf::R_RISCV_JAL),
-                            mandatory: output_kind.is_static_executable(),
-                        })
-                    } else {
-                        relocation.kind = RelocationKind::Relative;
-                        Some(Relaxation {
-                            kind: RelaxationKind::NoOp,
-                            rel_info: relocation,
-                            mandatory: output_kind.is_static_executable(),
-                        })
+                    if let Some(deltas) = relax_deltas {
+                        let input_offset = deltas.output_to_input_offset(offset_in_section);
+                        if C::ADDRESS_SIZE == 4 && deltas.delta_bytes_at(input_offset + 2) == 6 {
+                            // Rewrite auipc into c.jal.
+                            return Some(Relaxation {
+                                kind: RelaxationKind::CallToCJal,
+                                rel_info: rel_info_from_type!(object::elf::R_RISCV_RVC_JUMP),
+                                mandatory: output_kind.is_static_executable(),
+                            });
+                        } else if deltas.delta_bytes_at(input_offset + 4) == 4 {
+                            // Rewrite auipc into jal.
+                            return Some(Relaxation {
+                                kind: RelaxationKind::CallToJal,
+                                rel_info: rel_info_from_type!(object::elf::R_RISCV_JAL),
+                                mandatory: output_kind.is_static_executable(),
+                            });
+                        }
                     }
+                    relocation.kind = RelocationKind::Relative;
+                    Some(Relaxation {
+                        kind: RelaxationKind::NoOp,
+                        rel_info: relocation,
+                        mandatory: output_kind.is_static_executable(),
+                    })
                 } else {
                     // Target resolved to zero (e.g. weak undef) — replace with nop.
                     Some(Relaxation {
@@ -320,7 +359,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     }
 
     fn supports_size_reduction_relaxations() -> bool {
-        C::ADDRESS_SIZE == 8
+        true
     }
 
     fn collect_relaxation_deltas(
@@ -329,6 +368,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         relocations: RelocationList<C>,
         existing_deltas: Option<&SectionRelaxDeltas>,
         mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
+        emit_relocs: bool,
     ) -> (Vec<(u64, u32)>, Option<u64>) {
         match relocations {
             RelocationList::Rela(rela_list) => collect_relaxation_deltas::<C, _>(
@@ -337,6 +377,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 rela_list.iter().copied().map(ElfRela::new),
                 existing_deltas,
                 &mut resolve_symbol,
+                emit_relocs,
             ),
             RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, _>(
                 section_output_address,
@@ -344,6 +385,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 crel_iter.flatten().map(ElfCrel::new),
                 existing_deltas,
                 &mut resolve_symbol,
+                emit_relocs,
             ),
         }
     }
@@ -397,24 +439,9 @@ pub(crate) struct Relaxation {
     mandatory: bool,
 }
 
-/// Checks whether the paired `jalr` instruction following an `auipc` at `offset` has been removed
-/// by a size-changing relaxation.
-fn is_jalr_deleted(section_bytes: &[u8], offset: usize) -> bool {
-    if offset + 8 > section_bytes.len() {
-        return true;
-    }
-
-    let auipc_word = u32::from_le_bytes(section_bytes[offset..offset + 4].try_into().unwrap());
-    let auipc_rd = (auipc_word >> 7) & 0x1f;
-    let next_word = u32::from_le_bytes(section_bytes[offset + 4..offset + 8].try_into().unwrap());
-    // jalr opcode = 0x67; rs1 in bits [19:15]
-    let is_jalr_with_matching_rs1 =
-        (next_word & 0x7f) == 0x67 && ((next_word >> 15) & 0x1f) == auipc_rd;
-
-    !is_jalr_with_matching_rs1
-}
-
 impl crate::platform::Relaxation for Relaxation {
+    type RelocationKindInfo = RelocationKindInfo;
+
     fn apply(&self, section_bytes: &mut [u8], offset_in_section: &mut u64, addend: &mut i64) {
         self.kind.apply(section_bytes, offset_in_section, addend);
     }
@@ -447,6 +474,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     relocations: impl Iterator<Item = R>,
     existing_deltas: Option<&SectionRelaxDeltas>,
     mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
+    emit_relocs: bool,
 ) -> (Vec<(u64, u32)>, Option<u64>) {
     let mut raw_deltas = Vec::new();
     let mut min_unrelaxed_margin: Option<u64> = None;
@@ -506,17 +534,37 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
             object::elf::R_RISCV_RELAX => {
                 if let Some((call_offset, sym_idx)) = prev_call
                     && rel.offset() == call_offset
-                    && !existing_deltas.is_some_and(|d| d.has_delta_at(call_offset + 4))
+                    && !existing_deltas.is_some_and(|d| {
+                        d.has_delta_at(call_offset + 2) || d.has_delta_at(call_offset + 4)
+                    })
                 {
                     if let Some(info) = resolve_symbol(sym_idx)
                         && !info.is_interposable
+                        && !info.is_ifunc
                     {
                         let call_output_offset = existing_deltas.map_or(call_offset, |deltas| {
                             deltas.input_to_output_offset(call_offset)
                         });
                         let distance = info.output_address as i64
                             - (section_output_address + call_output_offset) as i64;
-                        if distance_fits_jal(distance) {
+                        let off = call_offset as usize;
+                        let rd = if off + 8 <= section_bytes.len() {
+                            let jalr_word = u32::from_le_bytes(
+                                section_bytes[off + 4..off + 8].try_into().unwrap(),
+                            );
+                            Some((jalr_word >> 7) & 0x1f)
+                        } else {
+                            None
+                        };
+                        if C::ADDRESS_SIZE == 4
+                            && let Some(rd) = rd
+                            && rd == 1
+                            && distance_fits_cjal(distance)
+                        {
+                            // Delete 6 bytes starting at call_offset + 2 (keeps 2 bytes for c.jal).
+                            raw_deltas.push((call_offset + 2, 6));
+                            new_cumulative_delta += 6;
+                        } else if distance_fits_jal(distance) {
                             // Delete the jalr instruction (4 bytes at call_offset + 4).
                             raw_deltas.push((call_offset + 4, 4));
                             new_cumulative_delta += 4;
@@ -537,6 +585,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                     })
                     && let Some(info) = resolve_symbol(sym_idx)
                     && !info.is_interposable
+                    && !info.is_ifunc
                 {
                     let output_address = info.output_address;
                     let off = hi20_offset as usize;
@@ -545,10 +594,10 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                             u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
                         let rd = (lui_word >> 7) & 0x1f;
                         let value = (output_address as i64 + addend) as u64;
-                        if RelaxationKind::hi20_is_zero(value) {
+                        if !emit_relocs && RelaxationKind::hi20_is_zero(value) {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
-                        } else if RelaxationKind::rd_valid_for_clui(rd) {
+                        } else if !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
                             if RelaxationKind::hi20_fits_clui(value) {
                                 raw_deltas.push((hi20_offset + 2, 2));
                                 new_cumulative_delta += 2;
@@ -610,7 +659,9 @@ fn collect_relaxation_referenced_symbols<C: ElfClass, R: Relocation<Platform = E
             object::elf::R_RISCV_RELAX => {
                 if let Some((call_offset, sym_idx)) = prev_call
                     && rel.offset() == call_offset
-                    && !existing_deltas.is_some_and(|d| d.has_delta_at(call_offset + 4))
+                    && !existing_deltas.is_some_and(|d| {
+                        d.has_delta_at(call_offset + 2) || d.has_delta_at(call_offset + 4)
+                    })
                 {
                     symbols.push(sym_idx);
                 } else if let Some((hi20_offset, sym_idx)) = prev_hi20

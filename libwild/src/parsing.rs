@@ -21,6 +21,7 @@ use crate::symbol_db::SymbolId;
 use crate::symbol_db::SymbolIdRange;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
+use bumpalo_herd::Member;
 
 pub(crate) fn process_linker_scripts<'data, P: Platform>(
     linker_scripts_in: &[InputLinkerScript<'data>],
@@ -89,6 +90,10 @@ pub(crate) enum SymbolPlacement<'data, P: Platform> {
 
     /// Defines a symbol that points to the start of a section.
     SectionStart(OutputSectionId),
+
+    /// Defines a symbol at a fixed offset from the start position. e.g RISC-V's __global_pointer$
+    /// at DATA + 0x800
+    SectionStartOffset(OutputSectionId, u64),
 
     /// Defines a symbol that points at the non-inclusive end of the section. i.e. 1 byte past the
     /// last byte of the section.
@@ -220,13 +225,17 @@ impl<'data, P: Platform> InternalSymDefInfo<'data, P> {
 }
 
 impl<'data, P: Platform> ParsedInputObject<'data, P> {
-    pub(crate) fn new(input: &InputBytes<'data>, args: &P::Args) -> Result<Box<Self>> {
+    pub(crate) fn new(
+        input: &InputBytes<'data>,
+        args: &P::Args,
+        allocator: &Member<'data>,
+    ) -> Result<&'data mut Self> {
         verbose_timing_phase!("Parse file");
 
         let object = P::File::parse(input, args)
             .with_context(|| format!("Failed to parse object file `{input}`"))?;
 
-        Ok(Box::new(Self {
+        Ok(allocator.alloc(Self {
             input: input.input,
             object,
             modifiers: input.modifiers,
@@ -247,6 +256,7 @@ impl<'data, P: Platform> Prelude<'data, P> {
         args: &'data P::Args,
         output_kind: OutputKind,
         should_emit_linker_symbols: bool,
+        linker_scripts: &[ProcessedLinkerScript<P>],
     ) -> Result<Self> {
         verbose_timing_phase!("Construct prelude");
 
@@ -257,6 +267,7 @@ impl<'data, P: Platform> Prelude<'data, P> {
             output_kind,
             args,
             should_emit_linker_symbols,
+            linker_scripts,
         );
 
         args.force_undefined_symbol_names().iter().for_each(|name| {
@@ -320,6 +331,18 @@ impl<'data, P: Platform> InternalSymbolsBuilder<'data, P> {
     ) -> &mut InternalSymDefInfo<'data, P> {
         self.add_symbol(InternalSymDefInfo::new(
             SymbolPlacement::SectionStart(section_id),
+            name.as_bytes(),
+        ))
+    }
+
+    pub(crate) fn section_start_offset(
+        &mut self,
+        section_id: OutputSectionId,
+        offset: u64,
+        name: &'static str,
+    ) -> &mut InternalSymDefInfo<'data, P> {
+        self.add_symbol(InternalSymDefInfo::new(
+            SymbolPlacement::SectionStartOffset(section_id, offset),
             name.as_bytes(),
         ))
     }

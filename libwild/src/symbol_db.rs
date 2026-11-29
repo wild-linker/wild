@@ -425,6 +425,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
                     self.args,
                     self.output_kind,
                     !has_section_table,
+                    &processed_linker_scripts,
                 )?));
         }
 
@@ -916,11 +917,6 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         is_mapping_symbol_name(name.bytes())
     }
 
-    pub(crate) fn is_linker_script_symbol(&self, symbol_id: SymbolId) -> bool {
-        let file_id = self.file_id_for_symbol(symbol_id);
-        matches!(self.file(file_id), SequencedInput::LinkerScript(_))
-    }
-
     pub(crate) fn get_unversioned(
         &self,
         prehashed: &PreHashed<UnversionedSymbolName>,
@@ -1080,7 +1076,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         for script in linker_scripts {
             // Check if the linker script contains a VERSION command
             if let Some(version_content) = script.script.get_version_script_content() {
-                if self.version_script != VersionScript::default() {
+                if !self.version_script.is_empty() {
                     bail!("Multiple version scripts provided");
                 }
 
@@ -1371,10 +1367,21 @@ fn process_alternatives<'data, P: Platform>(
                 }
 
                 if visibility != Visibility::Default {
-                    handle_non_default_visibility(per_symbol_flags, first, visibility);
+                    let is_partial_link = symbol_db.db.output_kind.is_partial_link();
+                    handle_non_default_visibility(
+                        per_symbol_flags,
+                        first,
+                        visibility,
+                        is_partial_link,
+                    );
 
                     for &alt in alternatives {
-                        handle_non_default_visibility(per_symbol_flags, alt, visibility);
+                        handle_non_default_visibility(
+                            per_symbol_flags,
+                            alt,
+                            visibility,
+                            is_partial_link,
+                        );
                     }
                 }
             }
@@ -1391,9 +1398,15 @@ fn handle_non_default_visibility(
     per_symbol_flags: &AtomicPerSymbolFlags,
     symbol_id: SymbolId,
     visibility: Visibility,
+    is_partial_link: bool,
 ) {
     let flags = per_symbol_flags.get_atomic(symbol_id);
     match visibility {
+        Visibility::Hidden if is_partial_link => {
+            // A partial link's output is an input to a later link, so the symbol must stay global
+            // for that link to resolve references to it. Record that it's hidden instead.
+            flags.or_assign(ValueFlags::HIDDEN);
+        }
         Visibility::Hidden => {
             // Hidden merged visibility must localize the symbol so it cannot leak into dynsym.
             // However, symbols from shared libraries must not be downgraded since that would remove
@@ -1417,8 +1430,14 @@ pub(crate) fn apply_visibility_to_definition(
     per_symbol_flags: &mut PerSymbolFlags,
     definition_id: SymbolId,
     visibility: Visibility,
+    is_partial_link: bool,
 ) {
     match visibility {
+        Visibility::Hidden if is_partial_link => {
+            // As in handle_non_default_visibility: keep the symbol global, but record that it's
+            // hidden.
+            per_symbol_flags.set_flag(definition_id, ValueFlags::HIDDEN);
+        }
         Visibility::Hidden => {
             per_symbol_flags.set_flag(
                 definition_id,
@@ -1789,6 +1808,8 @@ fn load_linker_script_symbols<'data, P: Platform>(
         } else {
             ValueFlags::NON_INTERPOSABLE
         };
+
+        flags |= ValueFlags::LINKER_SCRIPT;
 
         // PROVIDE_HIDDEN symbols have hidden visibility, which means they should be
         // non-interposable and not exported to dynamic symbol table.
@@ -2220,6 +2241,7 @@ impl<'data, P: Platform> Prelude<'data, P> {
                     ValueFlags::ABSOLUTE
                 }
                 SymbolPlacement::SectionStart(_)
+                | SymbolPlacement::SectionStartOffset(_, _)
                 | SymbolPlacement::SectionEnd(_)
                 | SymbolPlacement::TlsEnd(_)
                 | SymbolPlacement::SectionGroupEnd(_)
@@ -2262,6 +2284,7 @@ impl<P: Platform> InternalSymDefInfo<'_, P> {
             | SymbolPlacement::ForceUndefined
             | SymbolPlacement::PlatformSpecific(_) => None,
             SymbolPlacement::SectionStart(i) => Some(i),
+            SymbolPlacement::SectionStartOffset(i, _) => Some(i),
             SymbolPlacement::SectionEnd(i) => Some(i),
             SymbolPlacement::TlsEnd(i) => Some(i),
             SymbolPlacement::SectionGroupEnd(i) => Some(i),

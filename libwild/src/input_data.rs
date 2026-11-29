@@ -27,6 +27,8 @@ use crate::platform::Args;
 use crate::platform::Platform;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
+use bumpalo_herd::Herd;
+use bumpalo_herd::Member;
 use colosseum::sync::Arena;
 use crossbeam_queue::SegQueue;
 use hashbrown::HashMap;
@@ -42,6 +44,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use thread_local::ThreadLocal;
 
 pub(crate) struct FileLoader<'data, F: FileSystem> {
     /// The files that we've loaded so far.
@@ -71,7 +74,7 @@ pub(crate) struct LoadedInputs<'data, P: Platform> {
     /// The results of parsing all the input files and archive entries. We defer checking for
     /// success until later, since otherwise a parse error would mean that the save-dir mechanism
     /// wouldn't capture all the input files.
-    pub(crate) objects: Vec<Result<Box<ParsedInputObject<'data, P>>>>,
+    pub(crate) objects: Vec<Result<&'data mut ParsedInputObject<'data, P>>>,
 
     pub(crate) linker_scripts: Vec<InputLinkerScript<'data>>,
 
@@ -113,7 +116,15 @@ pub(crate) struct InputFile<D: InputFileData> {
 
     pub(crate) modifiers: Modifiers,
 
-    data: Option<D>,
+    data: InputStorage<D>,
+}
+
+#[derive(Debug)]
+enum InputStorage<D: InputFileData> {
+    Empty,
+    File(D),
+    #[cfg(feature = "llvm-lto")]
+    Llvm(crate::llvm_lto::Output),
 }
 
 // A type used for Type-erasure reasons.
@@ -137,11 +148,21 @@ impl InputFileRef<'_> {
 
 impl<I: InputFileData> InputFile<I> {
     fn data(&self) -> &[u8] {
-        self.data.as_ref().map_or(&[], InputFileData::bytes)
+        match &self.data {
+            InputStorage::Empty => &[],
+            InputStorage::File(data) => data.bytes(),
+            #[cfg(feature = "llvm-lto")]
+            InputStorage::Llvm(output) => output.bytes(),
+        }
     }
 
     pub(crate) fn storage(&self) -> Option<&I> {
-        self.data.as_ref()
+        match &self.data {
+            InputStorage::Empty => None,
+            InputStorage::File(data) => Some(data),
+            #[cfg(feature = "llvm-lto")]
+            InputStorage::Llvm(_) => None,
+        }
     }
 
     fn as_ref(&self) -> InputFileRef<'_> {
@@ -187,6 +208,8 @@ struct TemporaryState<'data, 'paths, P: Platform, F: FileSystem> {
     logical_sysroot: Option<&'paths Path>,
     physical_sysroot: Option<&'paths Path>,
     has_plugin: bool,
+    herd: &'data Herd,
+    allocators: ThreadLocal<Member<'data>>,
 
     inputs_by_path: Mutex<HashMap<PathBuf, InputLoadInfo>>,
 
@@ -220,7 +243,7 @@ enum LoadedFileState<'data, P: Platform, I: InputFileData> {
 }
 
 enum InputRecord<'data, P: Platform> {
-    Object(Result<Box<ParsedInputObject<'data, P>>>),
+    Object(Result<&'data mut ParsedInputObject<'data, P>>),
     LtoInput(Box<UnclaimedLtoInput<'data>>),
 }
 
@@ -343,11 +366,44 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         })
     }
 
+    #[cfg(feature = "llvm-lto")]
+    pub(crate) fn generated_input(
+        &self,
+        output: crate::llvm_lto::Output,
+        index: usize,
+        args: &impl Args,
+    ) -> Result<InputRef<'data>> {
+        let path = if args.common().write_layout {
+            let mut path = args.common().output.as_os_str().to_os_string();
+            path.push(format!(".lto.{index}.o"));
+            let path = self.file_system.absolute_path(Path::new(&path))?;
+            self.file_system.write_auxiliary(&path, output.bytes())?;
+
+            path
+        } else {
+            PathBuf::from(format!("<llvm-lto-{index}.o>"))
+        };
+
+        let file = self.inputs_arena.alloc(InputFile {
+            original_filename: path.clone(),
+            filename: path,
+            modifiers: Modifiers::default(),
+            data: InputStorage::Llvm(output),
+        });
+
+        Ok(InputRef {
+            file: file.as_ref(),
+            data: file.data(),
+            entry: None,
+        })
+    }
+
     pub(crate) fn load_inputs<P: Platform>(
         &mut self,
         inputs: &[Input],
         args: &'data P::Args,
         plugin: &mut Option<LtoBackend<'data>>,
+        herd: &'data Herd,
     ) -> Result<LoadedInputs<'data, P>> {
         timing_phase!("Open input files");
 
@@ -424,6 +480,8 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             logical_sysroot: self.logical_sysroot.as_deref(),
             physical_sysroot: self.physical_sysroot.as_deref(),
             has_plugin: plugin.as_ref().is_some_and(LtoBackend::uses_embedded_ir),
+            herd,
+            allocators: ThreadLocal::new(),
             inputs_by_path: Mutex::new(inputs_by_path),
             next_file_load_index: AtomicUsize::new(initial_work.len()),
             files: SegQueue::new(),
@@ -461,7 +519,9 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             );
             *entry = Some(file.state);
         }
-        self.extract_all(&mut files_by_index, plugin)
+        let mut loaded = self.extract_all(&mut files_by_index, plugin)?;
+        self.include_synthetic_objects(args, &mut loaded, plugin, herd)?;
+        Ok(loaded)
     }
 
     /// Checks that the modification timestamp on all our input files hasn't changed since we opened
@@ -472,7 +532,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         timing_phase!("Verify inputs unchanged");
 
         self.loaded_files.par_iter().try_for_each(|file| {
-            let Some(data) = &file.data else {
+            let Some(data) = file.storage() else {
                 return Ok(());
             };
             if !data
@@ -512,6 +572,47 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         }
 
         Ok(loaded)
+    }
+
+    fn include_synthetic_objects<P: Platform>(
+        &mut self,
+        args: &'data P::Args,
+        loaded: &mut LoadedInputs<'data, P>,
+        plugin: &mut Option<LtoBackend<'data>>,
+        herd: &'data Herd,
+    ) -> Result {
+        let allocator = herd.get();
+        for (path, bytes) in args.synthetic_objects() {
+            let input_file = &*self.inputs_arena.alloc(InputFile {
+                filename: path.to_owned(),
+                original_filename: path.to_owned(),
+                // Mark it as temporary so linker-diff doesn't try to parse the payload
+                // as an object file.
+                modifiers: Modifiers {
+                    temporary: true,
+                    ..Default::default()
+                },
+                data: InputStorage::Empty,
+            });
+            let input_ref = InputRef {
+                file: input_file.as_ref(),
+                data: bytes,
+                entry: None,
+            };
+            let kind = FileKind::identify_bytes(bytes, false)
+                .with_context(|| format!("Failed to identify {input_ref}"))?;
+            let input_bytes = InputBytes {
+                kind,
+                input: input_ref,
+                data: bytes,
+                modifiers: input_ref.file.modifiers,
+            };
+            let record =
+                InputRecord::Object(ParsedInputObject::new(&input_bytes, args, &allocator));
+            loaded.add_record(record, plugin);
+            self.loaded_files.push(input_file);
+        }
+        Ok(())
     }
 
     fn extract_file<P: Platform>(
@@ -710,7 +811,7 @@ fn process_thin_archive<'data, P: Platform, F: FileSystem>(
                     archive_semantics: true,
                     ..modifiers
                 },
-                data: Some(input),
+                data: InputStorage::File(input),
             };
 
             let member_file = &*state.inputs_arena.alloc(member_file);
@@ -805,7 +906,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
             filename: input_path.to_owned(),
             original_filename: request.paths.original,
             modifiers: request.modifiers,
-            data: Some(data),
+            data: InputStorage::File(data),
         });
 
         let input_ref = InputRef {
@@ -959,7 +1060,9 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
             modifiers: input_ref.file.modifiers,
         };
 
-        let object = InputRecord::Object(ParsedInputObject::new(&input_bytes, self.args));
+        let allocator = self.allocators.get_or(|| self.herd.get());
+        let object =
+            InputRecord::Object(ParsedInputObject::new(&input_bytes, self.args, allocator));
 
         if object.is_dynamic_object() && !input_ref.file.modifiers.allow_shared {
             bail!(
@@ -1022,7 +1125,7 @@ fn read_auxiliary_data<'data, F: FileSystem>(
         filename: path.to_owned(),
         original_filename: path.to_owned(),
         modifiers: Default::default(),
-        data: Some(input),
+        data: InputStorage::File(input),
     });
 
     Ok(ScriptData { raw: file.data() })
@@ -1327,6 +1430,7 @@ mod tests {
     use crate::fs::OsOutputFile;
     use crate::fs::OutputOptions;
     use crate::platform::Args as _;
+    use bumpalo_herd::Herd;
     use colosseum::sync::Arena;
     use hashbrown::HashMap;
     use std::path::Path;
@@ -1498,8 +1602,13 @@ mod tests {
             .unwrap();
             let arena = Arena::new();
             let mut loader = FileLoader::new(&arena, Arc::new(file_system));
-            let result =
-                loader.load_inputs::<crate::macho::MachO>(&args.common.inputs, &args, &mut None);
+            let herd = Herd::new();
+            let result = loader.load_inputs::<crate::macho::MachO>(
+                &args.common.inputs,
+                &args,
+                &mut None,
+                &herd,
+            );
             assert!(
                 result
                     .err()

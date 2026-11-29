@@ -77,8 +77,9 @@ pub struct WasmArgs {
     // Export all defined, non-hidden symbols (`--export-dynamic`).
     pub(crate) export_dynamic: bool,
     pub(crate) gc_sections: bool,
-    pub(crate) allow_undefined: bool,
+    pub(crate) merge_data_segments: bool,
     pub(crate) import_undefined: bool,
+    pub(crate) unresolved_symbols: UnresolvedSymbols,
     pub(crate) allow_multiple_definition: bool,
     pub(crate) strip_debug: bool,
     pub(crate) strip_all: bool,
@@ -120,9 +121,15 @@ impl WasmArgs {
         self.common
             .output
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnresolvedSymbols {
+    Error,
+    Warn,
+    Ignore,
 }
 
 impl Default for WasmArgs {
@@ -153,8 +160,9 @@ impl Default for WasmArgs {
             import_table: false,
             export_dynamic: false,
             gc_sections: true,
-            allow_undefined: false,
+            merge_data_segments: true,
             import_undefined: false,
+            unresolved_symbols: UnresolvedSymbols::Error,
             allow_multiple_definition: false,
             strip_debug: false,
             strip_all: false,
@@ -229,8 +237,7 @@ impl platform::Args for WasmArgs {
     }
 
     fn should_merge_sections(&self) -> bool {
-        // TODO
-        true
+        self.merge_data_segments
     }
 
     fn should_output_executable(&self) -> bool {
@@ -604,8 +611,8 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("allow-undefined")
         .help("Allow undefined symbols in the output")
         .execute(|args, _modifier_stack| {
-            args.allow_undefined = true;
             args.import_undefined = true;
+            args.unresolved_symbols = UnresolvedSymbols::Ignore;
             Ok(())
         });
 
@@ -615,6 +622,28 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .help("Turn undefined symbols into imports where possible")
         .execute(|args, _modifier_stack| {
             args.import_undefined = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("error-unresolved-symbols")
+        .help("Report unresolved symbols as errors")
+        .execute(|args, _modifier_stack| {
+            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
+                args.unresolved_symbols = UnresolvedSymbols::Error;
+            }
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("warn-unresolved-symbols")
+        .help("Report unresolved symbols as warnings")
+        .execute(|args, _modifier_stack| {
+            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
+                args.unresolved_symbols = UnresolvedSymbols::Warn;
+            }
             Ok(())
         });
 
@@ -780,18 +809,20 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
     parser
         .declare()
         .long("merge-data-segments")
-        .help("Merge data segments")
+        .help("Merge data segments (default)")
         .execute(|args, _modifier_stack| {
-            // TODO: implement and make it default.
-            args.warn_unsupported("--merge-data-segments")?;
+            args.merge_data_segments = true;
             Ok(())
         });
 
     parser
         .declare()
         .long("no-merge-data-segments")
-        .help("Disable data segment merging (default)")
-        .execute(|_args, _modifier_stack| Ok(()));
+        .help("Disable data segment merging")
+        .execute(|args, _modifier_stack| {
+            args.merge_data_segments = false;
+            Ok(())
+        });
 
     super::declare_common_args(&mut parser);
 

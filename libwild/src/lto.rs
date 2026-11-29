@@ -8,6 +8,8 @@ use crate::elf::ElfClass;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::file_kind::FileKind;
+use crate::grouping::Group;
+use crate::grouping::SequencedInput;
 use crate::input_data::FileId;
 use crate::input_data::FileLoader;
 use crate::input_data::InputRef;
@@ -41,6 +43,8 @@ use rayon::iter::ParallelIterator as _;
 
 pub(crate) enum LtoBackend<'data> {
     Plugin(LinkerPlugin<'data>),
+    #[cfg(feature = "llvm-lto")]
+    Llvm(crate::llvm_lto::LlvmLto<'data>),
 }
 
 impl<'data> LtoBackend<'data> {
@@ -49,12 +53,22 @@ impl<'data> LtoBackend<'data> {
         arena: &'data Arena<LoadedPlugin>,
         herd: &'data Herd,
     ) -> Result<Option<Self>> {
-        Ok(LinkerPlugin::from_args::<C>(args, arena, herd)?.map(Self::Plugin))
+        if args.plugin_path.is_some() {
+            return Ok(LinkerPlugin::from_args::<C>(args, arena, herd)?.map(Self::Plugin));
+        }
+
+        #[cfg(feature = "llvm-lto")]
+        return Ok(Some(Self::Llvm(crate::llvm_lto::LlvmLto::new(args, herd)?)));
+
+        #[cfg(not(feature = "llvm-lto"))]
+        Ok(None)
     }
 
     pub(crate) fn uses_embedded_ir(&self) -> bool {
         match self {
             Self::Plugin(_) => true,
+            #[cfg(feature = "llvm-lto")]
+            Self::Llvm(_) => false,
         }
     }
 
@@ -70,12 +84,16 @@ impl<'data> LtoBackend<'data> {
                 file.context("Linker plugins require a native filesystem input")?,
                 kind,
             ),
+            #[cfg(feature = "llvm-lto")]
+            Self::Llvm(llvm) => llvm.process_input(input, kind).map(Some),
         }
     }
 
     pub(crate) fn is_initialised(&self) -> bool {
         match self {
             Self::Plugin(plugin) => plugin.is_initialised(),
+            #[cfg(feature = "llvm-lto")]
+            Self::Llvm(llvm) => llvm.is_initialised(),
         }
     }
 
@@ -90,6 +108,15 @@ impl<'data> LtoBackend<'data> {
     ) -> Result {
         match self {
             Self::Plugin(plugin) => plugin.all_symbols_read(
+                symbol_db,
+                resolver,
+                file_loader,
+                per_symbol_flags,
+                output_sections,
+                layout_rules_builder,
+            ),
+            #[cfg(feature = "llvm-lto")]
+            Self::Llvm(llvm) => llvm.all_symbols_read(
                 symbol_db,
                 resolver,
                 file_loader,
@@ -112,6 +139,8 @@ pub(crate) struct LtoInput<'data> {
     /// Set to false once symbols from this object should be ignored. This is done once LTO has
     /// been performed.
     pub(crate) enabled: bool,
+    #[cfg(feature = "llvm-lto")]
+    pub(crate) backend_index: usize,
 }
 
 #[derive(Debug)]
@@ -119,6 +148,8 @@ pub(crate) struct LtoInputInfo<'data> {
     pub(crate) input_ref: InputRef<'data>,
     pub(crate) symbols: Vec<LtoSymbol<'data>>,
     pub(crate) handle: Option<&'data AtomicCell<Option<FileId>>>,
+    #[cfg(feature = "llvm-lto")]
+    pub(crate) backend_index: usize,
 }
 
 impl<'data> LtoInputInfo<'data> {
@@ -142,6 +173,8 @@ impl<'data> LtoInputInfo<'data> {
             input_ref: self.input_ref,
             symbols: self.symbols,
             enabled: true,
+            #[cfg(feature = "llvm-lto")]
+            backend_index: self.backend_index,
         }
     }
 }
@@ -275,11 +308,53 @@ pub(crate) fn resolve_lto_symbols<'data, 'scope, C: ElfClass>(
         )
 }
 
+#[cfg(feature = "llvm-lto")]
+pub(crate) fn resolve_roots<'data, 'names, C: ElfClass>(
+    symbol_db: &mut SymbolDb<'data, Elf<C>>,
+    resolver: &mut Resolver<'data, Elf<C>>,
+    flags: &mut PerSymbolFlags,
+    names: impl IntoIterator<Item = &'names [u8]>,
+) -> Result {
+    let mut roots = Vec::new();
+
+    for name in names {
+        if let Some(id) = symbol_db.get_unversioned(&UnversionedSymbolName::prehashed(name)) {
+            let selected = symbol_db.definition(id);
+
+            if !selected.is_undefined()
+                && matches!(
+                    symbol_db.file(symbol_db.file_id_for_symbol(selected)),
+                    SequencedInput::LtoInput(_)
+                )
+            {
+                roots.push(selected);
+            }
+        }
+    }
+
+    if !roots.is_empty() {
+        roots.sort_unstable();
+        roots.dedup();
+
+        resolver.resolve_symbols_and_select_archive_entries(symbol_db, flags, &roots)?;
+
+        crate::symbol_db::resolve_alternative_symbol_definitions(
+            symbol_db,
+            flags,
+            &resolver.resolved_groups,
+        )?;
+    }
+
+    Ok(())
+}
+
 pub(crate) fn prepare_symbols_for_lto<C: ElfClass>(
-    symbol_db: &SymbolDb<Elf<C>>,
+    symbol_db: &mut SymbolDb<Elf<C>>,
     per_symbol_flags: &mut PerSymbolFlags,
     resolved_groups: &[ResolvedGroup<Elf<C>>],
 ) {
+    hide_excluded_symbols(symbol_db, resolved_groups);
+
     mark_native_symbols_as_non_ir_ref(symbol_db, per_symbol_flags, resolved_groups);
 
     // Mark wrapped symbol names and their __wrap_/__real_ variants as referenced by non-IR
@@ -291,7 +366,51 @@ pub(crate) fn prepare_symbols_for_lto<C: ElfClass>(
     // refer to.
     mark_init_fini_symbols_as_non_ir_ref(symbol_db, per_symbol_flags);
 
+    mark_forced_symbols_as_non_ir_ref(symbol_db, per_symbol_flags);
+
     mark_lto_symbols_for_dynamic_export(symbol_db, per_symbol_flags, resolved_groups);
+}
+
+fn hide_excluded_symbols<C: ElfClass>(
+    symbol_db: &mut SymbolDb<Elf<C>>,
+    resolved_groups: &[ResolvedGroup<Elf<C>>],
+) {
+    let mut excluded = Vec::new();
+
+    for group in resolved_groups {
+        for file in &group.files {
+            let ResolvedFile::LtoInput(file) = file else {
+                continue;
+            };
+
+            let SequencedInput::LtoInput(object) = symbol_db.file(file.file_id) else {
+                unreachable!();
+            };
+
+            if object.input_ref.has_archive_semantics()
+                && !symbol_db
+                    .args
+                    .should_export_dynamic(object.input_ref.lib_name())
+            {
+                excluded.extend(object.symbols_iter().filter_map(|(id, symbol)| {
+                    (symbol.is_definition() && symbol_db.is_canonical(id)).then_some(id)
+                }));
+            }
+        }
+    }
+
+    // Generated objects have no archive identity. Merge hidden visibility from the
+    // selected LTO definitions into their generated replacements instead.
+    for id in excluded {
+        let file_id = symbol_db.file_id_for_symbol(id);
+        let Group::LtoInputs(objects) = &mut symbol_db.groups[file_id.group()] else {
+            unreachable!();
+        };
+
+        let object = &mut objects[file_id.file()];
+        let index = object.symbol_id_range.id_to_offset(id);
+        object.symbols[index].visibility = object::elf::STV_HIDDEN.0;
+    }
 }
 
 fn mark_native_symbols_as_non_ir_ref<C: ElfClass>(
@@ -363,6 +482,23 @@ fn mark_init_fini_symbols_as_non_ir_ref<'data, C: ElfClass>(
             // Mark the selected definition, which isn't necessarily the first symbol with this
             // name, e.g. a weak definition may precede the strong one.
             per_symbol_flags.set_flag(symbol_db.definition(symbol_id), ValueFlags::HAS_NON_IR_REF);
+        }
+    }
+}
+
+fn mark_forced_symbols_as_non_ir_ref<C: ElfClass>(
+    symbol_db: &SymbolDb<Elf<C>>,
+    per_symbol_flags: &mut PerSymbolFlags,
+) {
+    for name in symbol_db.args.force_undefined_symbol_names() {
+        if let Some(symbol_id) =
+            symbol_db.get_unversioned(&UnversionedSymbolName::prehashed(name.as_bytes()))
+        {
+            let definition = symbol_db.definition(symbol_id);
+
+            if !definition.is_undefined() {
+                per_symbol_flags.set_flag(definition, ValueFlags::HAS_NON_IR_REF);
+            }
         }
     }
 }
@@ -441,7 +577,7 @@ pub(crate) fn ingest_generated_inputs<'data, C: ElfClass>(
     // output rather than the LTO input objects.
     symbol_db.apply_wrapped_symbol_overrides();
 
-    resolver.resolve_symbols_and_select_archive_entries(symbol_db, per_symbol_flags)?;
+    resolver.resolve_symbols_and_select_archive_entries(symbol_db, per_symbol_flags, &[])?;
 
     symbol_db.disable_lto_inputs();
 
