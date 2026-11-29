@@ -1415,6 +1415,14 @@ fn process_alternatives<'data, P: Platform>(
                 if let Some(selected_common) = symbol_db.db.input_common_symbol(selected) {
                     let max_alignment = std::iter::once(first)
                         .chain(alternatives.iter().copied())
+                        // Only common declarations that are part of the link count. For example, an
+                        // archive member that isn't loaded doesn't constrain the symbol.
+                        .filter(|&id| {
+                            matches!(
+                                symbol_db.resolved_symbol_strength(id, resolved),
+                                SymbolStrength::Common(_)
+                            )
+                        })
                         .filter_map(|id| symbol_db.db.input_common_symbol(id))
                         .map(|common| common.alignment)
                         .max()
