@@ -266,7 +266,10 @@ pub(crate) fn sort_sframe_section(
 
     entries.sort_by_key(|a| a.func_addr);
     entries.dedup_by_key(|a| a.func_addr);
-    let total_num_fres: usize = entries.iter().map(|e| read_u32(&e.bytes, 12) as usize).sum();
+    let total_num_fres: usize = entries
+        .iter()
+        .map(|e| read_u32(&e.bytes, 12) as usize)
+        .sum();
 
     let num_fdes = entries.len();
     let header_end_offset = HEADER_SIZE + output_aux_len;

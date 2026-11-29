@@ -247,13 +247,15 @@ impl ThunkLayoutBuilder {
             }
 
             let fid = symbol_db.file_id_for_symbol(definition_id);
-            if let Some(FileLayoutState::Object(obj)) =
-                group_states.get(fid.group()).and_then(|g| g.files.get(fid.file()))
+            if let Some(FileLayoutState::Object(obj)) = group_states
+                .get(fid.group())
+                .and_then(|g| g.files.get(fid.file()))
             {
                 let local_idx = obj.symbol_id_range.id_to_input(definition_id);
                 if let Ok(sym) = obj.object.symbol(local_idx)
                     && let Ok(Some(sec_idx)) = obj.object.symbol_section(sym, local_idx)
-                    && let crate::resolution::SectionSlot::IcfFolded(leader) = obj.sections[sec_idx.0]
+                    && let crate::resolution::SectionSlot::IcfFolded(leader) =
+                        obj.sections[sec_idx.0]
                 {
                     if let FileLayoutState::Object(leader_obj) =
                         &group_states[leader.file_id.group()].files[leader.file_id.file()]

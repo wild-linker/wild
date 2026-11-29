@@ -144,10 +144,7 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
 
         // Interposable symbols may be preempted at runtime, so references to distinct
         // interposable symbols must remain distinct.
-        if flags.is_interposable()
-            || flags.is_dynamic()
-            || flags.is_ifunc()
-            || flags.is_absolute()
+        if flags.is_interposable() || flags.is_dynamic() || flags.is_ifunc() || flags.is_absolute()
         {
             return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
         }
@@ -191,16 +188,16 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
         let offset_plus_addend = (sym_offset as i64).wrapping_add(addend);
         let target_sec_id = target_obj.section_id_range.input_to_id(target_sec_idx);
         let target_icf_idx = self.section_id_to_icf_idx[target_sec_id.as_usize()];
-        if target_icf_idx != NOT_ELIGIBLE {
-            Ok(RelocTargetKey::Eligible {
-                target_icf_idx,
-                offset_plus_addend,
-            })
-        } else {
+        if target_icf_idx == NOT_ELIGIBLE {
             Ok(RelocTargetKey::FixedSection(
                 target_sec_id,
                 offset_plus_addend,
             ))
+        } else {
+            Ok(RelocTargetKey::Eligible {
+                target_icf_idx,
+                offset_plus_addend,
+            })
         }
     }
 
@@ -303,8 +300,12 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
                 for (ra, rb) in fa.relocations.iter().zip(fb.relocations.iter()) {
                     if ra.offset_in_entry != rb.offset_in_entry
                         || ra.r_type != rb.r_type
-                        || self.classify_target(obj_a, ra.symbol, ra.addend)?.to_round0()
-                            != self.classify_target(obj_b, rb.symbol, rb.addend)?.to_round0()
+                        || self
+                            .classify_target(obj_a, ra.symbol, ra.addend)?
+                            .to_round0()
+                            != self
+                                .classify_target(obj_b, rb.symbol, rb.addend)?
+                                .to_round0()
                     {
                         return Ok(false);
                     }
@@ -367,14 +368,16 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     timing_phase!("Identical code folding");
 
     let cie_icf_ids = uniquify_cies(groups, symbol_db);
-    let (sections, section_id_to_icf_idx, fdes_by_section) =
-        gather_eligible_sections(groups, symbol_db, output_sections)?;
+    let gathered = gather_eligible_sections(groups, symbol_db, output_sections)?;
+    let sections = gathered.sections;
+    let section_id_to_icf_idx = gathered.section_id_to_icf_idx;
+    let fdes_by_section = gathered.fdes_by_section;
 
     if sections.len() < 2 {
         return Ok(false);
     }
 
-    let (mut class_id, mut candidate_classes, mut next_class_id) = {
+    let (mut class_id, candidate_classes, mut next_class_id) = {
         let ctx = IcfContext {
             groups,
             symbol_db,
@@ -392,7 +395,7 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         return Ok(false);
     }
 
-    let (edges, edge_indices, active_classes) = {
+    let active_graph = {
         let ctx = IcfContext {
             groups,
             symbol_db,
@@ -403,23 +406,23 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
             fdes_by_section: &fdes_by_section,
             cie_icf_ids: &cie_icf_ids,
         };
-        gather_active_edges(&ctx, &mut candidate_classes)?
+        gather_active_edges(&ctx, &candidate_classes)?
     };
 
-    if !active_classes.is_empty() {
+    if !active_graph.active_classes.is_empty() {
         verbose_timing_phase!("Refine ICF partitions");
         refine_partitions(
             &mut class_id,
-            active_classes,
-            &edges,
-            &edge_indices,
+            active_graph.active_classes,
+            &active_graph.edges,
+            &active_graph.edge_indices,
             &mut next_class_id,
         );
     }
 
     // Group surviving multi-member equivalence classes by final class ID. Only vertices that were
     // in a Round 0 candidate class can belong to a multi-member final class.
-    let mut final_classes: Vec<Vec<u32>> = {
+    let final_classes: Vec<Vec<u32>> = {
         verbose_timing_phase!("Group final ICF classes");
         let mut by_class: HashMap<u32, Vec<u32>> = HashMap::new();
         for members in &candidate_classes {
@@ -454,7 +457,7 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         thunk_layout_builder,
         &sections,
         &fdes_by_section,
-        &mut final_classes,
+        &final_classes,
     )?;
 
     Ok(true)
@@ -506,9 +509,7 @@ fn is_c_identifier(name: &[u8]) -> bool {
         return false;
     };
     (first.is_ascii_alphabetic() || first == b'_')
-        && rest
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_eligible_section<C: ElfClass>(
@@ -540,56 +541,70 @@ fn is_eligible_section<C: ElfClass>(
     Ok(name == b".gcc_except_table" || name.starts_with(b".gcc_except_table."))
 }
 
+struct GatheredSections {
+    sections: Vec<EligibleSection>,
+    section_id_to_icf_idx: Vec<u32>,
+    fdes_by_section: Vec<SmallVec<[u32; 1]>>,
+}
+
+struct ActiveGraph {
+    edges: Vec<u32>,
+    edge_indices: Vec<u32>,
+    active_classes: Vec<Vec<u32>>,
+}
+
 fn gather_eligible_sections<'data, C: ElfClass>(
     groups: &[GroupState<'data, Elf<C>>],
     symbol_db: &SymbolDb<'data, Elf<C>>,
     output_sections: &OutputSections<'data, Elf<C>>,
-) -> Result<(Vec<EligibleSection>, Vec<u32>, Vec<SmallVec<[u32; 1]>>)> {
+) -> Result<GatheredSections> {
     verbose_timing_phase!("Gather ICF sections");
 
     let per_group: Vec<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> = groups
         .par_iter()
-        .map(|group| -> Result<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> {
-            let mut out = Vec::new();
-            for file in &group.files {
-                let FileLayoutState::Object(obj) = file else {
-                    continue;
-                };
-                let mut fdes_for_obj: HashMap<InputSectionIndex, SmallVec<[u32; 1]>> =
-                    HashMap::new();
-                for (fde_idx, fde) in obj.format_specific.icf_fdes.iter().enumerate() {
-                    fdes_for_obj
-                        .entry(fde.target_section)
-                        .or_default()
-                        .push(fde_idx as u32);
-                }
-
-                for (idx, slot) in obj.sections.iter().enumerate() {
-                    let sec_idx = object::SectionIndex(idx);
-                    if !is_eligible_section(obj, sec_idx, slot)? {
+        .map(
+            |group| -> Result<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> {
+                let mut out = Vec::new();
+                for file in &group.files {
+                    let FileLayoutState::Object(obj) = file else {
                         continue;
+                    };
+                    let mut fdes_for_obj: HashMap<InputSectionIndex, SmallVec<[u32; 1]>> =
+                        HashMap::new();
+                    for (fde_idx, fde) in obj.format_specific.icf_fdes.iter().enumerate() {
+                        fdes_for_obj
+                            .entry(fde.target_section)
+                            .or_default()
+                            .push(fde_idx as u32);
                     }
-                    let input_section_id = obj.section_id_range.input_to_id(sec_idx);
-                    let part_id = symbol_db.section_part_ids[input_section_id.as_usize()];
-                    let output_section_id = part_id.output_section_id::<Elf<C>>();
-                    let alignment = part_id.alignment(output_sections);
-                    let sec_fdes = fdes_for_obj
-                        .remove(&InputSectionIndex::from(sec_idx))
-                        .unwrap_or_default();
-                    out.push((
-                        EligibleSection {
-                            file_id: obj.file_id,
-                            section_index: sec_idx.into(),
-                            input_section_id,
-                            output_section_id,
-                            alignment,
-                        },
-                        sec_fdes,
-                    ));
+
+                    for (idx, slot) in obj.sections.iter().enumerate() {
+                        let sec_idx = object::SectionIndex(idx);
+                        if !is_eligible_section(obj, sec_idx, slot)? {
+                            continue;
+                        }
+                        let input_section_id = obj.section_id_range.input_to_id(sec_idx);
+                        let part_id = symbol_db.section_part_ids[input_section_id.as_usize()];
+                        let output_section_id = part_id.output_section_id::<Elf<C>>();
+                        let alignment = part_id.alignment(output_sections);
+                        let sec_fdes = fdes_for_obj
+                            .remove(&InputSectionIndex::from(sec_idx))
+                            .unwrap_or_default();
+                        out.push((
+                            EligibleSection {
+                                file_id: obj.file_id,
+                                section_index: sec_idx.into(),
+                                input_section_id,
+                                output_section_id,
+                                alignment,
+                            },
+                            sec_fdes,
+                        ));
+                    }
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
 
     let total: usize = per_group.iter().map(Vec::len).sum();
@@ -606,7 +621,11 @@ fn gather_eligible_sections<'data, C: ElfClass>(
         }
     }
 
-    Ok((sections, section_id_to_icf_idx, fdes_by_section))
+    Ok(GatheredSections {
+        sections,
+        section_id_to_icf_idx,
+        fdes_by_section,
+    })
 }
 
 fn partition_round0<C: ElfClass>(
@@ -692,8 +711,8 @@ fn partition_round0<C: ElfClass>(
 
 fn gather_active_edges<C: ElfClass>(
     ctx: &IcfContext<'_, '_, C>,
-    candidate_classes: &mut [Vec<u32>],
-) -> Result<(Vec<u32>, Vec<u32>, Vec<Vec<u32>>)> {
+    candidate_classes: &[Vec<u32>],
+) -> Result<ActiveGraph> {
     verbose_timing_phase!("Gather ICF active edges");
     let n = ctx.sections.len();
 
@@ -762,7 +781,11 @@ fn gather_active_edges<C: ElfClass>(
         edges[start..start + targets.len()].copy_from_slice(&targets);
     }
 
-    Ok((edges, edge_counts, active_classes))
+    Ok(ActiveGraph {
+        edges,
+        edge_indices: edge_counts,
+        active_classes,
+    })
 }
 
 fn print_icf_sections<C: ElfClass>(
@@ -815,12 +838,12 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     thunk_layout_builder: Option<&ThunkLayoutBuilder>,
     sections: &[EligibleSection],
     fdes_by_section: &[SmallVec<[u32; 1]>],
-    classes: &mut [Vec<u32>],
+    classes: &[Vec<u32>],
 ) -> Result {
     verbose_timing_phase!("Apply ICF folding");
 
     // Promote each leader's alignment to the maximum alignment of its class.
-    for members in classes.iter() {
+    for members in classes {
         let leader = sections[members[0] as usize];
         let max_align = members
             .iter()
@@ -861,9 +884,8 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     }
 
     // Group folded sections by owning group so each group can be updated in parallel.
-    let mut folded_by_group: Vec<Vec<(usize, IcfLeader, PartId)>> =
-        vec![Vec::new(); groups.len()];
-    for members in classes.iter() {
+    let mut folded_by_group: Vec<Vec<(usize, IcfLeader, PartId)>> = vec![Vec::new(); groups.len()];
+    for members in classes {
         let leader_sec = sections[members[0] as usize];
         let leader = IcfLeader {
             file_id: leader_sec.file_id,
@@ -935,9 +957,10 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                     && let SectionSlot::Loaded(rela_sec) = obj.sections[rela_sec_idx.0]
                 {
                     let rela_part_id = obj.section_part_id(rela_sec_idx, section_part_ids);
-                    group
-                        .common
-                        .deallocate(rela_part_id, rela_sec.capacity(rela_part_id, output_sections));
+                    group.common.deallocate(
+                        rela_part_id,
+                        rela_sec.capacity(rela_part_id, output_sections),
+                    );
                     obj.sections[rela_sec_idx.0] = SectionSlot::Discard;
                 }
 
@@ -1080,13 +1103,8 @@ fn refine_partitions_with_limit(
         if active_classes.is_empty() {
             return;
         }
-        let changed = refine_parallel_round(
-            class_id,
-            active_classes,
-            edges,
-            edge_indices,
-            next_class_id,
-        );
+        let changed =
+            refine_parallel_round(class_id, active_classes, edges, edge_indices, next_class_id);
         if !changed {
             return;
         }
@@ -1105,7 +1123,13 @@ fn vertex_edges<'a>(v: u32, edges: &'a [u32], edge_indices: &[u32]) -> &'a [u32]
 }
 
 #[inline(always)]
-fn same_edge_classes(a: u32, b: u32, class_id: &[u32], edges: &[u32], edge_indices: &[u32]) -> bool {
+fn same_edge_classes(
+    a: u32,
+    b: u32,
+    class_id: &[u32],
+    edges: &[u32],
+    edge_indices: &[u32],
+) -> bool {
     let ea = vertex_edges(a, edges, edge_indices);
     let eb = vertex_edges(b, edges, edge_indices);
     debug_assert_eq!(ea.len(), eb.len());
@@ -1307,29 +1331,29 @@ impl RefinablePartition {
     fn split(&mut self) {
         let touched_len = self.touched.len();
         for idx in 0..touched_len {
-            let s = self.touched[idx] as usize;
-            let m = self.marked[s];
-            self.marked[s] = 0;
+            let set = self.touched[idx] as usize;
+            let marked_count = self.marked[set];
+            self.marked[set] = 0;
 
-            let f = self.first[s];
-            let p = self.past[s];
-            let size = p - f;
-            if m == 0 || m == size {
+            let first = self.first[set];
+            let past = self.past[set];
+            let size = past - first;
+            if marked_count == 0 || marked_count == size {
                 continue;
             }
 
-            let split_point = f + m;
+            let split_point = first + marked_count;
             let new_set = self.num_sets as u32;
             self.num_sets += 1;
 
-            // Keep the larger half in `s` and assign the smaller half to `new_set` so every
+            // Keep the larger half in `set` and assign the smaller half to `new_set` so every
             // element moves into a new set at most log2(n) times.
-            let (new_first, new_past) = if m <= size - m {
-                self.first[s] = split_point;
-                (f, split_point)
+            let (new_first, new_past) = if marked_count <= size - marked_count {
+                self.first[set] = split_point;
+                (first, split_point)
             } else {
-                self.past[s] = split_point;
-                (split_point, p)
+                self.past[set] = split_point;
+                (split_point, past)
             };
 
             self.first.push(new_first);
@@ -1337,8 +1361,8 @@ impl RefinablePartition {
             self.marked.push(0);
 
             for pos in new_first..new_past {
-                let e = self.elems[pos as usize];
-                self.sidx[e as usize] = new_set;
+                let elem = self.elems[pos as usize];
+                self.sidx[elem as usize] = new_set;
             }
         }
         self.touched.clear();
@@ -1369,12 +1393,12 @@ fn refine_valmari(
         local_groups.push(group);
     }
 
-    let n = local_to_global.len();
-    if n == 0 {
+    let num_states = local_to_global.len();
+    if num_states == 0 {
         return;
     }
 
-    let mut blocks = RefinablePartition::from_groups(n, &local_groups);
+    let mut blocks = RefinablePartition::from_groups(num_states, &local_groups);
 
     // Collect transitions out of active vertices. Edges targeting finalized (non-active) vertices
     // still participate in initial cord partitioning so vertices split in the last parallel round
@@ -1384,84 +1408,95 @@ fn refine_valmari(
     let mut head: Vec<u32> = Vec::new();
     let mut cord_keys: Vec<(u32, bool, u32, u32)> = Vec::new();
 
-    for local_u in 0..n {
-        let u = local_to_global[local_u];
-        for (edge_pos, &v) in vertex_edges(u, edges, edge_indices).iter().enumerate() {
-            let local_v = global_to_local[v as usize];
-            let t = tail.len() as u32;
+    for (local_u, &global_u) in local_to_global.iter().enumerate() {
+        for (edge_pos, &global_v) in vertex_edges(global_u, edges, edge_indices)
+            .iter()
+            .enumerate()
+        {
+            let local_v = global_to_local[global_v as usize];
+            let trans = tail.len() as u32;
             tail.push(local_u as u32);
             head.push(local_v);
             if local_v == u32::MAX {
-                cord_keys.push((edge_pos as u32, false, class_id[v as usize], t));
+                cord_keys.push((edge_pos as u32, false, class_id[global_v as usize], trans));
             } else {
-                cord_keys.push((edge_pos as u32, true, blocks.sidx[local_v as usize], t));
+                cord_keys.push((edge_pos as u32, true, blocks.sidx[local_v as usize], trans));
             }
         }
     }
 
-    let m = tail.len();
-    if m == 0 {
+    let num_edges = tail.len();
+    if num_edges == 0 {
         return;
     }
 
     // Build incoming transition CSR indexed by active head state.
-    let mut in_first = vec![0u32; n + 1];
+    let mut in_first = vec![0u32; num_states + 1];
     let mut active_edge_count = 0usize;
-    for &h in &head {
-        if h != u32::MAX {
-            in_first[h as usize + 1] += 1;
+    for &target_state in &head {
+        if target_state != u32::MAX {
+            in_first[target_state as usize + 1] += 1;
             active_edge_count += 1;
         }
     }
-    for i in 1..=n {
-        in_first[i] += in_first[i - 1];
+    for idx in 1..=num_states {
+        in_first[idx] += in_first[idx - 1];
     }
     let mut in_trans = vec![0u32; active_edge_count];
-    let mut in_cursor = in_first[..n].to_vec();
-    for (t, &h) in head.iter().enumerate() {
-        if h != u32::MAX {
-            let pos = in_cursor[h as usize] as usize;
-            in_trans[pos] = t as u32;
-            in_cursor[h as usize] += 1;
+    let mut in_cursor = in_first[..num_states].to_vec();
+    for (trans, &target_state) in head.iter().enumerate() {
+        if target_state != u32::MAX {
+            let pos = in_cursor[target_state as usize] as usize;
+            in_trans[pos] = trans as u32;
+            in_cursor[target_state as usize] += 1;
         }
     }
 
     // Partition transitions into initial cords by (edge_pos, target class).
-    cord_keys.sort_unstable_by_key(|&(label, is_active, target_cls, _)| {
-        (label, is_active, target_cls)
-    });
+    cord_keys
+        .sort_unstable_by_key(|&(label, is_active, target_cls, _)| (label, is_active, target_cls));
     let mut cord_groups: Vec<Vec<u32>> = Vec::new();
-    let mut i = 0;
-    while i < cord_keys.len() {
-        let key = (cord_keys[i].0, cord_keys[i].1, cord_keys[i].2);
+    let mut key_idx = 0;
+    while key_idx < cord_keys.len() {
+        let key = (
+            cord_keys[key_idx].0,
+            cord_keys[key_idx].1,
+            cord_keys[key_idx].2,
+        );
         let mut group = Vec::new();
-        while i < cord_keys.len() && (cord_keys[i].0, cord_keys[i].1, cord_keys[i].2) == key {
-            group.push(cord_keys[i].3);
-            i += 1;
+        while key_idx < cord_keys.len()
+            && (
+                cord_keys[key_idx].0,
+                cord_keys[key_idx].1,
+                cord_keys[key_idx].2,
+            ) == key
+        {
+            group.push(cord_keys[key_idx].3);
+            key_idx += 1;
         }
         cord_groups.push(group);
     }
 
-    let mut cords = RefinablePartition::from_groups(m, &cord_groups);
+    let mut cords = RefinablePartition::from_groups(num_edges, &cord_groups);
     let mut b_cursor = blocks.num_sets;
     let mut c_cursor = 0;
 
     while c_cursor < cords.num_sets {
-        let c = c_cursor;
+        let cord = c_cursor;
         c_cursor += 1;
-        for pos in cords.first[c]..cords.past[c] {
-            let t = cords.elems[pos as usize] as usize;
-            blocks.mark(tail[t]);
+        for pos in cords.first[cord]..cords.past[cord] {
+            let trans = cords.elems[pos as usize] as usize;
+            blocks.mark(tail[trans]);
         }
         blocks.split();
 
         while b_cursor < blocks.num_sets {
-            let b = b_cursor;
+            let block = b_cursor;
             b_cursor += 1;
-            for pos in blocks.first[b]..blocks.past[b] {
-                let q = blocks.elems[pos as usize] as usize;
-                for k in in_first[q]..in_first[q + 1] {
-                    cords.mark(in_trans[k as usize]);
+            for pos in blocks.first[block]..blocks.past[block] {
+                let state = blocks.elems[pos as usize] as usize;
+                for edge_idx in in_first[state]..in_first[state + 1] {
+                    cords.mark(in_trans[edge_idx as usize]);
                 }
             }
             cords.split();
@@ -1471,10 +1506,10 @@ fn refine_valmari(
     // Write refined block IDs back into `class_id`. Initial block indices keep their existing ID,
     // while newly created blocks receive fresh IDs.
     let initial_num_blocks = active_classes.len();
-    for b in initial_num_blocks..blocks.num_sets {
+    for block in initial_num_blocks..blocks.num_sets {
         let new_id = *next_class_id;
         *next_class_id += 1;
-        for pos in blocks.first[b]..blocks.past[b] {
+        for pos in blocks.first[block]..blocks.past[block] {
             let local_q = blocks.elems[pos as usize] as usize;
             class_id[local_to_global[local_q] as usize] = new_id;
         }
@@ -1527,7 +1562,14 @@ mod tests {
                 .collect::<Vec<_>>(),
         ];
         let mut next_id = 3;
-        refine_partitions_with_limit(&mut class_id, &mut active, &edges, &edge_indices, &mut next_id, 4);
+        refine_partitions_with_limit(
+            &mut class_id,
+            &mut active,
+            &edges,
+            &edge_indices,
+            &mut next_id,
+            4,
+        );
 
         // Every vertex in the two chains must end up in its own singleton class.
         let groups = canonical_partition(&class_id);
@@ -1568,10 +1610,8 @@ mod tests {
                 edge_indices.push(edges.len() as u32);
             }
 
-            let active_init: Vec<Vec<u32>> = groups_by_cls
-                .into_iter()
-                .filter(|g| g.len() >= 2)
-                .collect();
+            let active_init: Vec<Vec<u32>> =
+                groups_by_cls.into_iter().filter(|g| g.len() >= 2).collect();
 
             // Pure parallel refinement (high round limit).
             let mut class_par = init_class.clone();

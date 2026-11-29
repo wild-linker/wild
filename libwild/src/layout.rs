@@ -730,14 +730,13 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
                     let leader_addr = obj.section_resolutions[section_index.0]
                         .address()
                         .context("ICF leader section missing address")?;
-                    let leader_deltas = match &group_layouts[leader.file_id.group()].files
-                        [leader.file_id.file()]
-                    {
-                        FileLayout::Object(leader_obj) => leader_obj
-                            .section_relax_deltas
-                            .get(leader.section_index.as_usize()),
-                        _ => None,
-                    };
+                    let leader_deltas =
+                        match &group_layouts[leader.file_id.group()].files[leader.file_id.file()] {
+                            FileLayout::Object(leader_obj) => leader_obj
+                                .section_relax_deltas
+                                .get(leader.section_index.as_usize()),
+                            _ => None,
+                        };
                     let input_offset = obj.object.symbol_offset_in_section(sym, section_index)?;
                     res.raw_value = leader_addr + opt_input_to_output(leader_deltas, input_offset);
                 }
@@ -6106,7 +6105,7 @@ fn propagate_icf_folded_positions<P: Platform>(
     group_states: &[GroupState<P>],
     section_positions: &mut InputSectionPositions,
 ) {
-    let updates: Vec<Vec<Vec<(usize, Option<InputSectionPosition>)>>> = group_states
+    let updates: Vec<Vec<_>> = group_states
         .par_iter()
         .map(|group| {
             group
@@ -6127,7 +6126,7 @@ fn propagate_icf_folded_positions<P: Platform>(
                                 [leader.file_id.file()][leader.section_index.as_usize()];
                             Some((sec_idx, leader_pos))
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 })
                 .collect()
         })

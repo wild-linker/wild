@@ -4650,14 +4650,15 @@ fn process_eh_frame_relocations<
 
                 if icf_enabled {
                     let cie_pointer_pos = offset as u32 + 4;
-                    let input_cie_pos = cie_pointer_pos.checked_sub(prefix.cie_id).with_context(
-                        || {
-                            format!(
-                                "CIE pointer is {}, but we're at offset {}",
-                                prefix.cie_id, cie_pointer_pos
-                            )
-                        },
-                    )?;
+                    let input_cie_pos =
+                        cie_pointer_pos
+                            .checked_sub(prefix.cie_id)
+                            .with_context(|| {
+                                format!(
+                                    "CIE pointer is {}, but we're at offset {}",
+                                    prefix.cie_id, cie_pointer_pos
+                                )
+                            })?;
                     let cie_index = cie_offset_to_index
                         .iter()
                         .find_map(|&(pos, idx)| (pos == input_cie_pos).then_some(idx))
