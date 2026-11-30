@@ -2869,10 +2869,8 @@ impl ArgumentSet {
         }
     }
 
-    fn default_for_compiling(platform: PlatformKind, arch: Architecture) -> Self {
-        match (platform, arch) {
-            _ => Self { args: Vec::new() },
-        }
+    fn default_for_compiling() -> Self {
+        Self { args: Vec::new() }
     }
 
     fn empty() -> Self {
@@ -2902,8 +2900,8 @@ impl Config {
             linker_args: platform.default_args_for_linking(),
             post_linker_args: ArgumentSet::empty(),
             linker_so_args: ArgumentSet::empty(),
-            compiler_args: ArgumentSet::default_for_compiling(platform, arch),
-            compiler_so_args: ArgumentSet::default_for_compiling(platform, arch),
+            compiler_args: ArgumentSet::default_for_compiling(),
+            compiler_so_args: ArgumentSet::default_for_compiling(),
             wild_extra_linker_args: ArgumentSet::empty(),
             linker_env: Default::default(),
             linker_working_directory: None,
