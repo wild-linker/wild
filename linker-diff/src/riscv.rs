@@ -114,6 +114,12 @@ impl<C: Class> Arch for RiscV<C> {
 
         let mut instructions = Vec::new();
 
+        let arch_kind = if C::ADDRESS_SIZE == 8 {
+            ArchKind::RiscV64
+        } else {
+            ArchKind::RiscV32
+        };
+
         while offset < range.end {
             if offset as usize + 4 > section_bytes.len() {
                 break;
@@ -121,7 +127,7 @@ impl<C: Class> Arch for RiscV<C> {
             let bytes = &section_bytes[offset as usize..offset as usize + 4];
             let address = section_address + offset;
 
-            let raw_instruction = decode_insn_with_objdump(bytes, address, ArchKind::RiscV64).ok();
+            let raw_instruction = decode_insn_with_objdump(bytes, address, arch_kind).ok();
 
             instructions.push(crate::arch::Instruction {
                 raw_instruction,
