@@ -1052,8 +1052,7 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
     }
 
     // An offset outside the input section can't refer to any string in it, so reject it rather than
-    // letting `find_string` search backwards from an offset for which no string can exist. Both GNU
-    // ld and LLD reject these.
+    // letting `find_string` search backwards from an offset for which no string can exist.
     let section_size = object.section_size(object.section(section_index)?)?;
 
     if !symbol_has_name {
