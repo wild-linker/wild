@@ -54,6 +54,7 @@ mod sysv_hash;
 mod trace;
 mod utils;
 mod version_diff;
+mod wasm;
 mod x86_64;
 
 type Result<T = (), E = anyhow::Error> = core::result::Result<T, E>;
@@ -375,6 +376,23 @@ impl Config {
         ));
     }
 
+    fn apply_wild_defaults_wasm(&mut self) {
+        self.ignore.extend(
+            [
+                // `--stack-first` defaults to true in Wild (LLVM 22+), unlike older wasm-ld.
+                "wasm.memory.0.initial",
+                // Wild exports `__stack_pointer` under `--export-dynamic` (LLVM 22+).
+                "wasm.export.__stack_pointer",
+                // Wild automatically exports shared-memory TLS symbols.
+                "wasm.export.__tls_size",
+                "wasm.export.__tls_align",
+                "wasm.export.__wasm_init_tls",
+            ]
+            .into_iter()
+            .map(ToOwned::to_owned),
+        );
+    }
+
     #[must_use]
     pub fn to_arg_string(&self) -> String {
         let mut out = String::new();
@@ -618,6 +636,33 @@ impl Report {
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
 
+        if file_bytes.len() < 2 {
+            bail!("At least two files must be provided for comparison");
+        }
+
+        if file_bytes.iter().any(|bytes| wasm::is_wasm(bytes)) {
+            if !file_bytes.iter().all(|bytes| wasm::is_wasm(bytes)) {
+                bail!("Cannot compare Wasm and non-Wasm files");
+            }
+            if config.wild_defaults {
+                config.apply_wild_defaults_wasm();
+            }
+            let wasm_binaries = file_bytes
+                .iter()
+                .map(|bytes| wasm::WasmBinary::parse(bytes))
+                .collect_vec();
+            let paths = config.filenames().cloned().collect();
+            let mut report = Report {
+                names: display_names,
+                paths,
+                diffs: Default::default(),
+                coverage: None,
+                config,
+            };
+            wasm::report_diffs(&mut report, &wasm_binaries);
+            return Ok(report);
+        }
+
         let files = file_bytes
             .iter()
             .map(|bytes| -> Result<object::File> { Ok(object::File::parse(bytes.as_slice())?) })
@@ -637,10 +682,6 @@ impl Report {
                 Binary::new(file, name, path.clone(), layout.as_ref())
             })
             .collect::<Result<Vec<_>>>()?;
-
-        if objects.len() < 2 {
-            bail!("At least two files must be provided for comparison");
-        }
 
         let arch = ArchKind::from_objects(&objects)?;
 
