@@ -130,6 +130,12 @@ jobs:
             platform: linux/arm64
             base_image: ghcr.io/${{ github.repository }}/ci-ubuntu-base-arm64:sha-${{ github.sha }}
             base_image_container: ci-ubuntu-base-arm64
+          - file: docker/ci/ubuntu-llvms.Dockerfile
+            container: ci-ubuntu-llvms-amd64
+            platform: linux/amd64
+            runs-on: ubuntu-24.04
+            base_image: ghcr.io/${{ github.repository }}/ci-ubuntu-base-amd64:sha-${{ github.sha }}
+            base_image_container: ci-ubuntu-base-amd64
           - file: docker/ci/ubuntu-cross.Dockerfile
             container: ci-ubuntu-cross-amd64
             platform: linux/amd64
