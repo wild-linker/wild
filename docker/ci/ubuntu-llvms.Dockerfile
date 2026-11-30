@@ -3,8 +3,8 @@ FROM ${BASE_IMAGE}
 
 # Ubuntu 26.04 provides LLVM 19–22; apt.llvm.org provides LLVM 23.
 RUN eatmydata apt-get update \
-    && wget https://apt.llvm.org/llvm.sh
-    && chmod +x llvm.sh
+    && wget https://apt.llvm.org/llvm.sh \
+    && chmod +x llvm.sh \
     && ./llvm.sh 23 \
     && apt-get update \
     && eatmydata apt-get install -y --no-install-recommends \
