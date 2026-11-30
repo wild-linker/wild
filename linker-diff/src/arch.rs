@@ -24,8 +24,26 @@ pub(crate) enum ArchKind {
     RiscV32,
 }
 
+pub(crate) trait Class: Clone + Copy + Eq + PartialEq + Debug {
+    const ADDRESS_SIZE: u64;
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Class64;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Class32;
+
+impl Class for Class64 {
+    const ADDRESS_SIZE: u64 = 8;
+}
+impl Class for Class32 {
+    const ADDRESS_SIZE: u64 = 4;
+}
+
 /// Provides architecture-specific functionality needed by linker-diff.
 pub(crate) trait Arch: Clone + Copy + Eq + PartialEq + Debug {
+    /// The class of this architecture.
+    type Class: Class;
+
     /// The type of relocations on this architecture.
     type RType: RType;
 

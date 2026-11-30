@@ -22,7 +22,7 @@ pub fn decode_insn_with_objdump(insn: &[u8], address: u64, arch: ArchKind) -> Re
             "powerpc:common64",
             ["powerpc64le-linux-gnu-objdump", "objdump"],
         ),
-        ArchKind::RiscV32 => ("riscv:rv32", ["riscv64-linux-gnu-objdump", "objdump"]),
+        ArchKind::RiscV32 => ("riscv:rv32", ["riscv32-linux-gnu-objdump", "objdump"]),
     };
 
     let objdump = objdump_bin_candidates
@@ -78,6 +78,16 @@ fn test_align_up() {
     {
         assert_eq!(
             decode_insn_with_objdump(&[0x00, 0x20, 0xb0, 0x23], 0x1000, ArchKind::RiscV64).unwrap(),
+            "fld fa2,64(a5)"
+        );
+    }
+
+    if cfg!(target_arch = "riscv32")
+        || std::env::var("WILD_TEST_CROSS")
+            .is_ok_and(|v| v == "all" || v.split(',').any(|a| a == "riscv32"))
+    {
+        assert_eq!(
+            decode_insn_with_objdump(&[0x00, 0x20, 0xb0, 0x23], 0x1000, ArchKind::RiscV32).unwrap(),
             "fld fa2,64(a5)"
         );
     }
