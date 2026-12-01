@@ -45,6 +45,12 @@
 //#LinkArgs:-shared -z now -T ./linker-script-phdrs-single-load-with-flag.ld
 //#ExpectProgramHeader:LOAD flags=RX,sections=[.text,.rodata,.dynamic,*]
 
+//#Config:ro-rwx:default
+//#LinkArgs:-shared -z now -T ./linker-script-phdrs-ro-rwx.ld
+//#ExpectProgramHeader:LOAD flags=R,sections=[.rodata,*]
+//#ExpectProgramHeader:LOAD flags=RWX,sections=[.text,.bss,*]
+//#ExpectWarningWild:has a LOAD segment with RWX permissions
+
 //#Config:non-alloc:default
 //#ReferenceLinkers:bfd
 //#LinkArgs:-shared -z now -T ./linker-script-phdrs-non-alloc.ld
