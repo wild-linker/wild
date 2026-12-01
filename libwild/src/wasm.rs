@@ -417,12 +417,13 @@ pub(crate) struct DebugSectionInput<'data> {
     /// The section name, e.g. `.debug_info`.
     pub(crate) name: &'data [u8],
     /// Index of this section within the input object's section list.
-    #[expect(dead_code)]
     pub(crate) section_index: u32,
     /// Index of the owning object within the object layout inputs.
     pub(crate) object_index: usize,
     /// The raw DWARF payload, excluding the custom section's name.
     pub(crate) data: &'data [u8],
+    /// Relocations targeting this section, as read from the input object.
+    pub(crate) relocations: &'data [object::wasm::Relocation],
 }
 
 macro_rules! wasm_section_reader {
@@ -438,7 +439,7 @@ macro_rules! wasm_section_reader {
 }
 
 impl<'data> File<'data> {
-    fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
+    fn debug_sections(&'data self) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
         self.sections
             .iter()
             .enumerate()
@@ -458,6 +459,7 @@ impl<'data> File<'data> {
                     section_index: index as u32,
                     object_index: 0,
                     data,
+                    relocations: &header.relocations,
                 })
             })
     }

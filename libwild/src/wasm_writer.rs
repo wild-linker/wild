@@ -1312,42 +1312,162 @@ pub(crate) fn encode_metadata_sections(
         }));
     }
 
-    // TODO(wasm): Enable this when full debug info lands
-    if false {
-        encoded.debug = build_debug_section(&layout.debug_sections)?;
-    }
+    encoded.debug = build_debug_sections(layout)?;
 
     Ok(encoded)
 }
 
-fn build_debug_section(sections: &[DebugSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
+/// Base offsets of input debug sections within the concatenated payload for their name.
+type DebugSectionBases = hashbrown::HashMap<(usize, u32), u32>;
+
+fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
     use wasm_encoder::Section as _;
 
-    let mut by_name: indexmap::IndexMap<&[u8], Vec<u8>> = indexmap::IndexMap::new();
-    for section in sections {
-        if section.data.is_empty() {
-            continue;
-        }
-        by_name
-            .entry(section.name)
-            .or_default()
-            .extend_from_slice(section.data);
+    let mut by_name: indexmap::IndexMap<&[u8], Vec<DebugSectionInput<'_>>> =
+        indexmap::IndexMap::new();
+    for section in &layout.debug_sections {
+        by_name.entry(section.name).or_default().push(*section);
     }
 
     if by_name.is_empty() {
         return Ok(None);
     }
 
+    // Assign each input section a base offset within the concatenated payload for its name.
+    // Empty sections still get an offset; they just don't contribute any bytes.
+    let mut bases = DebugSectionBases::new();
+    for group in by_name.values() {
+        let mut offset = 0u32;
+        for section in group {
+            let len = u32::try_from(section.data.len()).context("Wasm debug section too large")?;
+            bases.insert((section.object_index, section.section_index), offset);
+            offset = offset
+                .checked_add(len)
+                .context("Wasm debug section size overflow")?;
+        }
+    }
+
     let mut out = Vec::new();
-    for (name, data) in &by_name {
+    for (name, group) in &by_name {
+        let total_len = group.iter().try_fold(0u32, |total, section| {
+            total
+                .checked_add(
+                    u32::try_from(section.data.len()).context("Wasm debug section too large")?,
+                )
+                .context("Wasm debug section size overflow")
+        })?;
+        if total_len == 0 {
+            continue;
+        }
+
+        let mut payload = vec![0u8; total_len as usize];
+        for section in group {
+            let base = debug_section_base(&bases, section.object_index, section.section_index)?;
+            let start = base as usize;
+            let end = start + section.data.len();
+            payload[start..end].copy_from_slice(section.data);
+        }
+        for section in group {
+            let base = debug_section_base(&bases, section.object_index, section.section_index)?;
+            for reloc in section.relocations {
+                apply_debug_reloc(
+                    layout,
+                    &bases,
+                    section.object_index,
+                    base,
+                    reloc,
+                    &mut payload,
+                )?;
+            }
+        }
+
         let name = std::str::from_utf8(name).context("debug section name is not valid UTF-8")?;
         let section = wasm_encoder::CustomSection {
             name: name.into(),
-            data: data.as_slice().into(),
+            data: payload.as_slice().into(),
         };
         section.append_to(&mut out);
     }
-    Ok(Some(out))
+
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn debug_section_base(
+    bases: &DebugSectionBases,
+    object_index: usize,
+    section_index: u32,
+) -> Result<u32> {
+    bases
+        .get(&(object_index, section_index))
+        .copied()
+        .with_context(|| {
+            format!(
+                "Wasm debug section {section_index} of object {object_index} is not in the output"
+            )
+        })
+}
+
+/// Apply one relocation to a debug section that has already been copied into its merged payload.
+///
+/// `input_base` is the offset of the input section within `buf`. Custom-section relocation offsets
+/// are already relative to the start of that input section's payload, so the patch location is
+/// `input_base + r_offset`.
+fn apply_debug_reloc(
+    layout: &WasmLayout<'_>,
+    bases: &DebugSectionBases,
+    object_index: usize,
+    input_base: u32,
+    reloc: &object::wasm::Relocation,
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut reloc = *reloc;
+    reloc.r_offset = reloc
+        .r_offset
+        .checked_add(input_base)
+        .context("Wasm debug relocation offset overflow")?;
+
+    let index_map = layout
+        .object_index_maps
+        .get(object_index)
+        .with_context(|| format!("missing Wasm index map for object {object_index}"))?;
+    let symbols = layout
+        .per_object_symbols
+        .get(object_index)
+        .with_context(|| format!("missing Wasm symbols for object {object_index}"))?;
+
+    match reloc.r_type {
+        object::wasm::R_WASM_SECTION_OFFSET_I32 => {
+            let sym = symbols
+                .get(reloc.r_index as usize)
+                .context("Wasm debug relocation symbol index out of range")?;
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_SECTION,
+                "R_WASM_SECTION_OFFSET_I32 references a non-section symbol"
+            );
+            let target_base = debug_section_base(bases, object_index, sym.index)?;
+            let value = reloc_value_with_addend(target_base, reloc.r_addend)?;
+            apply_relocation(buf, &reloc, value)
+        }
+        // TODO(wasm): Resolve function offsets. Leave the value from the input object in place for
+        // now. It is only correct when the function's code offset doesn't change during linking.
+        object::wasm::R_WASM_FUNCTION_OFFSET_I32 | object::wasm::R_WASM_FUNCTION_OFFSET_I64 => {
+            Ok(())
+        }
+        _ => apply_resolved_reloc(
+            index_map,
+            &reloc,
+            symbols,
+            &layout.function_table_slots,
+            layout.memory_base,
+            layout.table_base,
+            layout.tls_base,
+            buf,
+        ),
+    }
 }
 
 fn encode_wasm_section(section: &impl wasm_encoder::Section) -> Vec<u8> {
@@ -1789,4 +1909,80 @@ pub(crate) fn build_target_features_section<'a>(
         name: Cow::Borrowed(object::wasm::TARGET_FEATURES_SECTION_NAME),
         data: Cow::Owned(payload),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm::WasmSymbol;
+
+    #[test]
+    fn debug_sections_are_concatenated_and_section_offsets_applied() {
+        let relocs_b = [object::wasm::Relocation {
+            r_type: object::wasm::R_WASM_SECTION_OFFSET_I32,
+            r_offset: 0,
+            r_index: 0,
+            r_addend: 3,
+        }];
+
+        let symbols_a: [WasmSymbol; 0] = [];
+        let symbols_b = [WasmSymbol {
+            kind: object::wasm::SYM_TYPE_SECTION,
+            index: 7,
+            ..Default::default()
+        }];
+
+        let sections = [
+            DebugSectionInput {
+                name: b".debug_str",
+                section_index: 6,
+                object_index: 0,
+                data: b"AAAA\0",
+                relocations: &[],
+            },
+            DebugSectionInput {
+                name: b".debug_str",
+                section_index: 7,
+                object_index: 1,
+                data: b"BBBBBBBB\0",
+                relocations: &[],
+            },
+            DebugSectionInput {
+                name: b".debug_info",
+                section_index: 8,
+                object_index: 0,
+                data: &[0u8; 4],
+                relocations: &[],
+            },
+            DebugSectionInput {
+                name: b".debug_info",
+                section_index: 9,
+                object_index: 1,
+                data: &[0u8; 4],
+                relocations: &relocs_b,
+            },
+        ];
+
+        let layout = WasmLayout {
+            debug_sections: sections.to_vec(),
+            per_object_symbols: vec![&symbols_a, &symbols_b],
+            object_index_maps: vec![WasmObjectIndexMap::default(), WasmObjectIndexMap::default()],
+            ..Default::default()
+        };
+
+        let encoded = build_debug_sections(&layout).unwrap().unwrap();
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        module.extend_from_slice(&encoded);
+        let mut debug_sections = std::collections::HashMap::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&module) {
+            if let wasmparser::Payload::CustomSection(section) = payload.unwrap() {
+                debug_sections.insert(section.name().to_owned(), section.data().to_vec());
+            }
+        }
+
+        assert_eq!(debug_sections[".debug_str"], b"AAAA\0BBBBBBBB\0".as_slice());
+        // A's .debug_info stays zero; B's reference is rebased to A's .debug_str length (5)
+        // plus its addend (3).
+        assert_eq!(debug_sections[".debug_info"], [0, 0, 0, 0, 8, 0, 0, 0]);
+    }
 }
