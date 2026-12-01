@@ -317,7 +317,7 @@ pub(crate) trait Arch: Send + Sync + 'static {
         _format_specific: &mut <Self::Platform as Platform>::ObjectLayoutStateExt<'data>,
         _riscv_attributes_section_index: object::SectionIndex,
     ) -> Result {
-        bail!(".riscv.attribute section is supported only for riscv64 target");
+        bail!(".riscv.attribute section is supported only for riscv targets");
     }
 
     fn process_aarch64_build_attributes<'data>(

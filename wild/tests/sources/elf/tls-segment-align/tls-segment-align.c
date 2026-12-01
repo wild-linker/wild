@@ -52,11 +52,11 @@
 
 #include "../common/ptr_black_box.h"
 
-__thread unsigned long tls_var_a = 0x1122334455667788UL;
+__thread unsigned long long tls_var_a = 0x1122334455667788ULL;
 __thread char tls_var_b[8] __attribute__((aligned(256)));
 
 int main(void) {
-  if (tls_var_a != 0x1122334455667788UL) {
+  if (tls_var_a != 0x1122334455667788ULL) {
     return 1;
   }
   if (tls_var_b[0] != 0) {

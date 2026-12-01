@@ -1674,7 +1674,6 @@ impl Architecture {
     fn triple_arch(self) -> String {
         match self {
             Architecture::Ppc64 => "powerpc64le".to_owned(),
-            Architecture::RiscV32 => "riscv64".to_owned(),
             _ => self.to_string(),
         }
     }
@@ -1747,6 +1746,18 @@ impl Architecture {
                 }
             })
             .collect()
+    }
+
+    fn requires_gcc_install_dir(self) -> Option<PathBuf> {
+        if self != Architecture::RiscV32 {
+            return None;
+        }
+        std::fs::read_dir(format!("/usr/lib/gcc/{}", self.cross_triplet()))
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .max()
     }
 
     fn parse(name: &str) -> Result<Architecture> {
@@ -2858,15 +2869,8 @@ impl ArgumentSet {
         }
     }
 
-    fn default_for_compiling(platform: PlatformKind, arch: Architecture) -> Self {
-        match (platform, arch) {
-            // We use the riscv64 compiler to compile for riscv32 as well, so explicitly set the
-            // architecture/abi.
-            (PlatformKind::Elf, Architecture::RiscV32) => Self {
-                args: vec!["-march=rv32gc".to_owned(), "-mabi=ilp32d".to_owned()],
-            },
-            _ => Self { args: Vec::new() },
-        }
+    fn default_for_compiling() -> Self {
+        Self { args: Vec::new() }
     }
 
     fn empty() -> Self {
@@ -2896,8 +2900,8 @@ impl Config {
             linker_args: platform.default_args_for_linking(),
             post_linker_args: ArgumentSet::empty(),
             linker_so_args: ArgumentSet::empty(),
-            compiler_args: ArgumentSet::default_for_compiling(platform, arch),
-            compiler_so_args: ArgumentSet::default_for_compiling(platform, arch),
+            compiler_args: ArgumentSet::default_for_compiling(),
+            compiler_so_args: ArgumentSet::default_for_compiling(),
             wild_extra_linker_args: ArgumentSet::empty(),
             linker_env: Default::default(),
             linker_working_directory: None,
@@ -5161,9 +5165,14 @@ fn add_cross_args(
         command.arg(format!("--target={target}"));
 
         // Debian sets sysroot to `/` and uses real paths for libraries in linker scripts.
-        // So using real sysroot path breaks linking.
-        if !is_host_debian_based() {
+        // So using real sysroot path breaks linking. Bootlin's riscv32 sysroot uses
+        // sysroot-relative paths, so it requires `--sysroot`.
+        if !is_host_debian_based() || arch == Architecture::RiscV32 {
             command.arg(format!("--sysroot={}", arch.get_cross_sysroot_path()));
+        }
+
+        if let Some(gcc_dir) = arch.requires_gcc_install_dir() {
+            command.arg(format!("--gcc-install-dir={}", gcc_dir.display()));
         }
     }
 }
@@ -9211,7 +9220,10 @@ where
         }
 
         // Check assertions not related to sections.
-        if let Some(expected_address) = exp.assertions.absolute_address {
+        if let Some(mut expected_address) = exp.assertions.absolute_address {
+            if !obj.is_64() {
+                expected_address &= u64::from(u32::MAX);
+            }
             let actual_address = address;
             if expected_address != actual_address {
                 bail!(
@@ -10785,15 +10797,6 @@ impl PlatformKind {
     }
 
     fn default_architectures(self) -> Vec<Architecture> {
-        if self == PlatformKind::Elf {
-            // TODO: disable running tests on riscv32 by default for now, until sufficient support
-            // for it exists.
-            return ALL_ARCHITECTURES
-                .iter()
-                .copied()
-                .filter(|&arch| arch != Architecture::RiscV32)
-                .collect();
-        }
         self.supported_architectures().to_owned()
     }
 
