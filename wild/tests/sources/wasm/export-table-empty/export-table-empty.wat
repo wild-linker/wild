@@ -12,5 +12,5 @@
 ;;#ExpectSym:memory
 
 (module
-  (func (export "_start"))
+  (func $start (export "_start"))
 )

@@ -26,6 +26,7 @@ tabled.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+wasmparser.workspace = true
 which.workspace = true
 zerocopy.workspace = true
 

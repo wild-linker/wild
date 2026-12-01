@@ -9730,6 +9730,15 @@ fn create_diff_config(config: &Config, files: Vec<PathBuf>) -> Result<linker_dif
     diff_config
         .ignore
         .extend(config.test_config.diff_ignore.iter().cloned());
+    if config.platform == PlatformKind::Wasm
+        && config
+            .test_src_dir
+            .join(format!("{}.wat", config.test_name))
+            .exists()
+    {
+        // `.wat` tests pass `--export-all` to `wasm-ld` but not Wild.
+        diff_config.ignore.push("wasm.export.missing.*".to_owned());
+    }
     diff_config
         .equiv
         .extend(config.section_equiv.iter().cloned());
@@ -10745,7 +10754,7 @@ impl PlatformKind {
     }
 
     fn diff_supported(self) -> bool {
-        [PlatformKind::Elf, PlatformKind::MachO].contains(&self)
+        [PlatformKind::Elf, PlatformKind::MachO, PlatformKind::Wasm].contains(&self)
     }
 
     fn linker_catalog(self) -> Result<LinkerCatalog> {
