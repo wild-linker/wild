@@ -41,9 +41,6 @@ impl Class for Class32 {
 
 /// Provides architecture-specific functionality needed by linker-diff.
 pub(crate) trait Arch: Clone + Copy + Eq + PartialEq + Debug {
-    /// The class of this architecture.
-    type Class: Class;
-
     /// The type of relocations on this architecture.
     type RType: RType;
 

@@ -1,7 +1,6 @@
 use crate::ArchKind;
 use crate::Result;
 use crate::arch::Arch;
-use crate::arch::Class64;
 use crate::arch::Instruction;
 use crate::arch::Relaxation;
 use crate::arch::RelaxationByteRange;
@@ -18,7 +17,6 @@ use std::fmt::Display;
 pub(crate) struct Ppc64;
 
 impl Arch for Ppc64 {
-    type Class = Class64;
     type RType = RType;
     type RelaxationKind = RelaxationKind;
     type RawInstruction = Option<String>;

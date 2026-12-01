@@ -1,6 +1,5 @@
 use crate::Result;
 use crate::arch::Arch;
-use crate::arch::Class64;
 use crate::arch::Instruction;
 use crate::arch::PltEntry;
 use crate::arch::RType as _;
@@ -22,8 +21,6 @@ const BIT_CLASS: u32 = 64;
 pub(crate) struct X86_64;
 
 impl Arch for X86_64 {
-    type Class = Class64;
-
     type RType = RType;
 
     type RelaxationKind = linker_utils::x86_64::RelaxationKind;

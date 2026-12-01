@@ -26,8 +26,6 @@ pub(crate) type RiscV32 = RiscV<Class32>;
 pub(crate) struct RiscV<C: Class>(PhantomData<C>);
 
 impl<C: Class> Arch for RiscV<C> {
-    type Class = C;
-
     type RType = RType<C>;
 
     type RelaxationKind = RelaxationKind;
