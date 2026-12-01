@@ -9737,7 +9737,7 @@ fn create_diff_config(config: &Config, files: Vec<PathBuf>) -> Result<linker_dif
             .exists()
     {
         // `.wat` tests pass `--export-all` to `wasm-ld` but not Wild.
-        diff_config.ignore.push("wasm.export.*".to_owned());
+        diff_config.ignore.push("wasm.export.missing.*".to_owned());
     }
     diff_config
         .equiv

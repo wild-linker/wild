@@ -382,11 +382,11 @@ impl Config {
                 // `--stack-first` defaults to true in Wild (LLVM 22+), unlike older wasm-ld.
                 "wasm.memory.0.initial",
                 // Wild exports `__stack_pointer` under `--export-dynamic` (LLVM 22+).
-                "wasm.export.__stack_pointer",
+                "wasm.export.extra.__stack_pointer",
                 // Wild automatically exports shared-memory TLS symbols.
-                "wasm.export.__tls_size",
-                "wasm.export.__tls_align",
-                "wasm.export.__wasm_init_tls",
+                "wasm.export.extra.__tls_size",
+                "wasm.export.extra.__tls_align",
+                "wasm.export.extra.__wasm_init_tls",
             ]
             .into_iter()
             .map(ToOwned::to_owned),

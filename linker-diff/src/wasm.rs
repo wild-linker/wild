@@ -6,6 +6,7 @@ use crate::header_diff::DiffMode;
 use crate::header_diff::FieldValues;
 use crate::header_diff::diff_fields_generic;
 use anyhow::Context as _;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use wasmparser::CompositeInnerType;
@@ -275,12 +276,7 @@ pub(crate) fn report_diffs(report: &mut Report, binaries: &[WasmBinary]) {
         "wasm.import",
         DiffMode::Normal,
     ));
-    report.add_diffs(diff_fields_generic(
-        binaries,
-        read_export_fields,
-        "wasm.export",
-        DiffMode::Normal,
-    ));
+    report.add_diffs(diff_exports(binaries));
     report.add_diffs(diff_fields_generic(
         binaries,
         read_memory_fields,
@@ -341,9 +337,63 @@ fn read_import_fields(bin: &WasmBinary) -> Result<FieldValues> {
     Ok(values)
 }
 
-fn read_export_fields(bin: &WasmBinary) -> Result<FieldValues> {
+fn diff_exports(binaries: &[WasmBinary]) -> Vec<Diff> {
+    let mut per_binary = Vec::with_capacity(binaries.len());
+    let mut errors = Vec::with_capacity(binaries.len());
+    let mut has_errors = false;
+
+    for bin in binaries {
+        match read_export_map(bin) {
+            Ok(exports) => {
+                per_binary.push(exports);
+                errors.push("OK".to_owned());
+            }
+            Err(e) => {
+                errors.push(e.to_string());
+                has_errors = true;
+            }
+        }
+    }
+
+    if has_errors {
+        return vec![Diff {
+            key: "wasm.export".to_owned(),
+            values: DiffValues::PerObject(errors),
+        }];
+    }
+
+    let mut all_names = BTreeSet::new();
+    for exports in &per_binary {
+        all_names.extend(exports.keys());
+    }
+
+    let mut mismatches = Vec::new();
+    for name in all_names {
+        let first = per_binary.first().and_then(|m| m.get(name));
+        if per_binary.iter().skip(1).all(|m| m.get(name) != first) {
+            let key = match first {
+                None => format!("wasm.export.missing.{name}"),
+                Some(_) if per_binary.iter().skip(1).all(|m| m.get(name).is_none()) => {
+                    format!("wasm.export.extra.{name}")
+                }
+                Some(_) => format!("wasm.export.{name}"),
+            };
+            let values = per_binary
+                .iter()
+                .map(|m| m.get(name).map_or_default(|v| v.join(",")))
+                .collect();
+            mismatches.push(Diff {
+                key,
+                values: DiffValues::PerObject(values),
+            });
+        }
+    }
+    mismatches
+}
+
+fn read_export_map(bin: &WasmBinary) -> Result<BTreeMap<String, Vec<String>>> {
     let module = bin.module()?;
-    let mut values = FieldValues::default();
+    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for export in &module.exports {
         let desc = match export.kind {
             ExternalKind::Func | ExternalKind::FuncExact => {
@@ -363,9 +413,11 @@ fn read_export_fields(bin: &WasmBinary) -> Result<FieldValues> {
             ),
             ExternalKind::Tag => format!("tag {}", module.resolve_tag_type(export.index)),
         };
-        values.insert_string_owned(export.name.clone(), desc);
+        values.entry(export.name.clone()).or_default().push(desc);
     }
-    values.sort_values();
+    for descs in values.values_mut() {
+        descs.sort();
+    }
     Ok(values)
 }
 
