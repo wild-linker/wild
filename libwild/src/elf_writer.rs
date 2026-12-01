@@ -3011,7 +3011,7 @@ fn write_symbols<'data, C: ElfClass>(
     {
         let symbol_id = object.symbol_id_range.input_to_id(sym_index);
 
-        if layout.symbol_db.args.got_plt_syms {
+        if layout.args().should_emit_got_plt_syms() {
             write_got_plt_syms(layout, symbol_writer, symbol_id)?;
         }
         if let Some(info) = SymbolCopyInfo::new(
@@ -5252,7 +5252,7 @@ fn write_prelude_except_gdb_index<'data, C: ElfClass, A: Arch<Platform = elf::El
 
     if !layout.args().only_keep_debug() {
         write_plt_got_entries::<C, A>(prelude, layout, table_writer)?;
-    } else if layout.symbol_db.args.got_plt_syms {
+    } else if layout.args().should_emit_got_plt_syms() {
         write_internal_got_plt_symbols(&prelude.internal_symbols, table_writer, layout)?;
     }
 
@@ -7540,7 +7540,7 @@ fn write_internal_symbols_plt_got_entries<'data, C: ElfClass, A: Arch<Platform =
                 })?;
         }
     }
-    if layout.symbol_db.args.got_plt_syms {
+    if layout.args().should_emit_got_plt_syms() {
         write_internal_got_plt_symbols(internal_symbols, table_writer, layout)?;
     }
     Ok(())
@@ -7580,7 +7580,7 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         .zip(object.object.symbols.iter())
     {
         // These write to .symtab/.strtab (non-alloc) and must remain.
-        if layout.symbol_db.args.got_plt_syms {
+        if layout.args().should_emit_got_plt_syms() {
             write_got_plt_syms(layout, &mut table_writer.debug_symbol_writer, symbol_id)?;
         }
 
