@@ -5245,19 +5245,14 @@ fn write_prelude_except_gdb_index<'data, C: ElfClass, A: Arch<Platform = elf::El
 
     write_section_headers(table_writer, layout, sym_index_map)?;
 
-    // Skip PLT/GOT writes in --only-keep-debug since alloc sections are NOBITS.
-    if !layout.args().only_keep_debug() {
-        write_plt_got_entries::<C, A>(prelude, layout, table_writer)?;
-    }
-
+    // Symbol and string index zero must be reserved before emitting any GOT/PLT names.
     if !layout.args().should_strip_all() {
         write_symbol_table_entries(prelude, &mut table_writer.debug_symbol_writer, layout)?;
     }
 
-    // GOT/PLT section content is NOBITS under --only-keep-debug, but $got/$plt debug symbols
-    // still need to be written to .symtab/.strtab. This must happen after
-    // write_symbol_table_entries so the null symbol at index 0 is written first.
-    if layout.args().only_keep_debug() && layout.symbol_db.args.got_plt_syms {
+    if !layout.args().only_keep_debug() {
+        write_plt_got_entries::<C, A>(prelude, layout, table_writer)?;
+    } else if layout.symbol_db.args.got_plt_syms {
         write_internal_got_plt_symbols(&prelude.internal_symbols, table_writer, layout)?;
     }
 
