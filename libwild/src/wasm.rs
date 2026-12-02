@@ -412,22 +412,6 @@ fn is_debug_section_name(name: &[u8]) -> bool {
     name.starts_with(b".debug")
 }
 
-fn is_passthrough_custom_section_name(name: &[u8]) -> bool {
-    !is_debug_section_name(name)
-        && !name.starts_with(b"reloc.")
-        && !matches!(
-            name,
-            b"linking"
-                | b"name"
-                | b"producers"
-                | b"dylink"
-                | b"dylink.0"
-                | b".llvmbc"
-                | b".llvmcmd"
-        )
-        && name != object::wasm::TARGET_FEATURES_SECTION_NAME.as_bytes()
-}
-
 /// A non-metadata custom section read from an input object.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CustomSectionInput<'data> {
@@ -462,20 +446,30 @@ macro_rules! wasm_section_reader {
 }
 
 impl<'data> File<'data> {
-    fn custom_sections(&self) -> impl Iterator<Item = CustomSectionInput<'data>> + '_ {
-        self.sections.iter().filter_map(|header| {
-            let name_range = header.name_range.as_ref()?;
-            let name = self
-                .data
-                .get(name_range.start as usize..name_range.end as usize)?;
-            if !is_passthrough_custom_section_name(name) {
-                return None;
-            }
-            let data = self
-                .data
-                .get(name_range.end as usize..header.payload_range.end as usize)?;
-            Some(CustomSectionInput { name, data })
-        })
+    fn custom_sections<'a>(
+        &'a self,
+        slots: &'a [crate::resolution::SectionSlot],
+    ) -> impl Iterator<Item = CustomSectionInput<'data>> + 'a {
+        self.sections
+            .iter()
+            .zip(slots.iter())
+            .filter_map(|(header, slot)| {
+                if !matches!(
+                    slot,
+                    crate::resolution::SectionSlot::Unloaded(_)
+                        | crate::resolution::SectionSlot::MustLoad(_)
+                ) {
+                    return None;
+                }
+                let name_range = header.name_range.as_ref()?;
+                let name = self
+                    .data
+                    .get(name_range.start as usize..name_range.end as usize)?;
+                let data = self
+                    .data
+                    .get(name_range.end as usize..header.payload_range.end as usize)?;
+                Some(CustomSectionInput { name, data })
+            })
     }
 
     fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
@@ -814,6 +808,14 @@ impl platform::SectionHeader for SectionHeader {
     fn is_prog_bits(&self) -> bool {
         true
     }
+
+    fn is_discardable(&self) -> bool {
+        self.id == object::wasm::SEC_CUSTOM.0
+    }
+
+    fn should_exclude(&self) -> bool {
+        self.id != object::wasm::SEC_CUSTOM.0
+    }
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -965,23 +967,16 @@ const PROGRAM_SEGMENT_DEFS: &[ProgramSegmentDef] = &[
 ];
 
 const DEFAULT_SECTION_RULES: &[SectionRule<'static>] = &[
-    SectionRule::exact(b"type", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"import", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"function", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"table", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"memory", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"global", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"export", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"start", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"element", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"data_count", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"code", SectionRuleOutcome::Discard),
-    SectionRule::exact(b"data", SectionRuleOutcome::Discard),
     SectionRule::exact(b"linking", SectionRuleOutcome::Discard),
     SectionRule::prefix(b"reloc.", SectionRuleOutcome::Discard),
     SectionRule::exact(b"name", SectionRuleOutcome::Discard),
+    SectionRule::exact(b"producers", SectionRuleOutcome::Discard),
     SectionRule::exact(b"target_features", SectionRuleOutcome::Discard),
-    SectionRule::prefix(b".debug_", SectionRuleOutcome::Debug),
+    SectionRule::exact(b"dylink", SectionRuleOutcome::Discard),
+    SectionRule::exact(b"dylink.0", SectionRuleOutcome::Discard),
+    SectionRule::exact(b".llvmbc", SectionRuleOutcome::Discard),
+    SectionRule::exact(b".llvmcmd", SectionRuleOutcome::Discard),
+    SectionRule::prefix(b".debug", SectionRuleOutcome::Debug),
 ];
 
 #[derive(Debug)]
@@ -2642,6 +2637,7 @@ struct WasmObjectIndexBases {
 impl<'data> WasmObjectLayoutInput<'data> {
     fn from_file(
         file: &'data File<'data>,
+        section_slots: &[crate::resolution::SectionSlot],
         layout: &WasmObjectLayout<'data>,
         decoded: DecodedCodeData<'data>,
     ) -> Result<Self> {
@@ -2919,7 +2915,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             file_id,
             defined_function_live_ordinal,
             defined_global_live_ordinal,
-            custom_sections: file.custom_sections().collect(),
+            custom_sections: file.custom_sections(section_slots).collect(),
             debug_sections: file.debug_sections().collect(),
         })
     }
@@ -6315,7 +6311,13 @@ where
             .collect();
 
         let objects_and_states: Vec<_> = layout::objects_iter(groups)
-            .map(|state| (&state.object, &state.format_specific))
+            .map(|state| {
+                (
+                    &state.object,
+                    state.sections.as_slice(),
+                    &state.format_specific,
+                )
+            })
             .collect();
         ensure!(
             objects_and_states.len() == handed_off.len(),
@@ -6324,9 +6326,9 @@ where
         objects_and_states
             .par_iter()
             .zip(handed_off.into_par_iter())
-            .map(|((object, state), decoded)| {
+            .map(|((object, section_slots, state), decoded)| {
                 verbose_timing_phase!("Collect Wasm object layout input");
-                WasmObjectLayoutInput::from_file(object, state, decoded)
+                WasmObjectLayoutInput::from_file(object, section_slots, state, decoded)
             })
             .collect::<Result<Vec<_>>>()?
     };
