@@ -1215,6 +1215,34 @@ pub(crate) struct SectionResolution {
     address: u64,
 }
 
+/// A symbol's value before allocating common storage or resolving merged sections.
+pub(crate) enum ObjectSymbolValue {
+    Value(u64),
+    Common(crate::platform::CommonSymbol),
+    UnloadedSection(object::SectionIndex),
+}
+
+pub(crate) fn object_symbol_value<'data, P: Platform>(
+    object: &P::File<'data>,
+    symbol: &P::SymtabEntry,
+    symbol_index: object::SymbolIndex,
+    section_resolutions: &[SectionResolution],
+    relax_deltas: &RelaxDeltaMap,
+) -> Result<ObjectSymbolValue> {
+    if let Some(section_index) = object.symbol_section(symbol, symbol_index)? {
+        let Some(address) = section_resolutions[section_index.0].address() else {
+            return Ok(ObjectSymbolValue::UnloadedSection(section_index));
+        };
+        let offset = object.symbol_offset_in_section(symbol, section_index)?;
+        let offset = opt_input_to_output(relax_deltas.get(section_index.0), offset);
+        Ok(ObjectSymbolValue::Value(address + offset))
+    } else if let Some(common) = symbol.as_common() {
+        Ok(ObjectSymbolValue::Common(common))
+    } else {
+        Ok(ObjectSymbolValue::Value(symbol.value()))
+    }
+}
+
 impl SectionResolution {
     /// Returns a resolution for a section that we didn't load, or for which we don't have an
     /// address (e.g. string-merge sections).
@@ -2501,7 +2529,7 @@ fn compute_segment_layout<'data, P: Platform>(
                 let section_info = output_sections.output_info(section_id);
 
                 if active_segments.iter().all(|s| s.is_none()) {
-                    if output_order.has_custom_phdrs() {
+                    if output_order.has_custom_phdrs() || section_id.is_header::<P>() {
                         continue;
                     }
                     ensure!(
@@ -3682,9 +3710,10 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::PairSubtractionULEB128LoongArch
         | RelocationKind::MachoSubtraction => ValueFlags::DIRECT,
         RelocationKind::SymbolSize => ValueFlags::SYMBOL_SIZE,
-        RelocationKind::None | RelocationKind::Alignment | RelocationKind::MachoAddition => {
-            ValueFlags::empty()
-        }
+        RelocationKind::None
+        | RelocationKind::TlsMarker
+        | RelocationKind::Alignment
+        | RelocationKind::MachoAddition => ValueFlags::empty(),
     }
 }
 
@@ -3868,7 +3897,9 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
 
         let entry_size = size_of::<P::SymtabEntry>() as u64;
 
-        if resources.symbol_db.args.should_output_partial_object() {
+        if resources.symbol_db.args.should_output_partial_object()
+            || resources.symbol_db.args.emit_relocs()
+        {
             let mut num_section_syms =
                 partial_link_plan.map_or(0, |plan| u64::from(plan.singleton_count));
 
@@ -4841,7 +4872,13 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                     );
                 }
                 SectionSlot::Unloaded(_) | SectionSlot::UnloadedDebugInfo { must_load: false } => {
-                    if no_gc {
+                    if no_gc
+                        && !(resources.symbol_db.args.emit_relocs()
+                            && self
+                                .object
+                                .section(object::SectionIndex(i))
+                                .is_ok_and(|s| s.is_rela()))
+                    {
                         queue.send_gc_unit_request::<A>(
                             self.file_id,
                             SectionGcUnit::new(object::SectionIndex(i)),
@@ -4892,6 +4929,7 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                 queue,
                 scope,
             )?;
+            self.load_relocation_section(common, frame_data_section_index, resources)?;
         }
 
         if let Some(section_index) = note_gnu_property_section {
@@ -5071,6 +5109,8 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         common.store_section_attributes(part_id, header, resources.output_sections);
 
+        self.load_relocation_section(common, section_index, resources)?;
+
         if let Some(config) = A::thunk_config()
             && resources.thunk_layout_builder.is_some()
             && part_id == config.primary_function_part_id
@@ -5086,6 +5126,36 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             resources.keep_section(section_id);
         }
 
+        Ok(())
+    }
+
+    fn load_relocation_section<'scope>(
+        &mut self,
+        common: &mut CommonGroupState<'data, P>,
+        target_section_index: SectionIndex,
+        resources: &'scope GraphResources<'data, 'scope, P>,
+    ) -> Result {
+        if resources.symbol_db.args.emit_relocs()
+            && let Some(rela_sec_idx) =
+                P::relocation_section(&self.relocations, target_section_index)
+        {
+            let rela_part_id =
+                self.section_part_id(rela_sec_idx, &resources.symbol_db.section_part_ids);
+            if rela_part_id != crate::part_id::UNMAPPED {
+                let rela_header = self.object.section(rela_sec_idx)?;
+                let rela_section = Section::create(rela_header, self, rela_part_id)?;
+                common.allocate(
+                    rela_part_id,
+                    rela_section.capacity(rela_part_id, resources.output_sections),
+                );
+                common.store_section_attributes(
+                    rela_part_id,
+                    rela_header,
+                    resources.output_sections,
+                );
+                self.sections[rela_sec_idx.0] = SectionSlot::Loaded(rela_section);
+            }
+        }
         Ok(())
     }
 
@@ -5114,6 +5184,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         );
         common.store_section_attributes(part_id, header, resources.output_sections);
         self.sections[section_index.0] = SectionSlot::LoadedDebugInfo(section);
+        self.load_relocation_section(common, section_index, resources)?;
 
         Ok(())
     }
@@ -5355,44 +5426,46 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             return Ok(None);
         }
 
-        let raw_value = if let Some(section_index) = self
-            .object
-            .symbol_section(local_symbol, local_symbol_index)?
-        {
-            if let Some(section_address) = section_resolutions[section_index.0].address() {
-                self.symbol_output_offset(local_symbol, section_index)? + section_address
-            } else if let Some(x) = get_merged_string_output_address::<P>(
-                local_symbol_index,
-                0,
-                self.object,
-                &self.sections,
-                &resources.symbol_db.section_part_ids,
-                self.section_id_range,
-                resources.merged_strings,
-                resources.merged_string_start_addresses,
-                true,
-            )? {
-                x
-            } else {
-                // Don't error for mapping symbols. They cannot have relocations refer to
-                // them, so we don't need to produce a resolution.
-                if resources.symbol_db.is_mapping_symbol(symbol_id) {
-                    return Ok(None);
-                }
-                bail!(
-                    "Symbol is in a section that we didn't load. \
-                     Symbol: {} Section: {} Res: {flags}",
-                    resources.symbol_debug(symbol_id),
-                    section_debug::<P>(self.object, section_index),
-                );
+        let raw_value = match object_symbol_value::<P>(
+            self.object,
+            local_symbol,
+            local_symbol_index,
+            section_resolutions,
+            &self.section_relax_deltas,
+        )? {
+            ObjectSymbolValue::Value(value) => value,
+            ObjectSymbolValue::Common(common) => {
+                let offset = memory_offsets.get_mut(common.part_id);
+                let address = *offset;
+                *offset += common.size;
+                address
             }
-        } else if let Some(common) = local_symbol.as_common() {
-            let offset = memory_offsets.get_mut(common.part_id);
-            let address = *offset;
-            *offset += common.size;
-            address
-        } else {
-            local_symbol.value()
+            ObjectSymbolValue::UnloadedSection(section_index) => {
+                if let Some(value) = get_merged_string_output_address::<P>(
+                    local_symbol_index,
+                    0,
+                    self.object,
+                    &self.sections,
+                    &resources.symbol_db.section_part_ids,
+                    self.section_id_range,
+                    resources.merged_strings,
+                    resources.merged_string_start_addresses,
+                    true,
+                )? {
+                    value
+                } else {
+                    // Mapping symbols cannot have relocations refer to them.
+                    if resources.symbol_db.is_mapping_symbol(symbol_id) {
+                        return Ok(None);
+                    }
+                    bail!(
+                        "Symbol is in a section that we didn't load. \
+                         Symbol: {} Section: {} Res: {flags}",
+                        resources.symbol_debug(symbol_id),
+                        section_debug::<P>(self.object, section_index),
+                    );
+                }
+            }
         };
 
         let mut dynamic_symbol_index = None;
@@ -5528,7 +5601,8 @@ impl<'data> SymbolCopyInfo<'data> {
         sections: &[SectionSlot],
     ) -> Option<SymbolCopyInfo<'data>> {
         let must_keep = symbol_state.contains(ValueFlags::GROUP_SIGNATURE)
-            || (symbol_db.args.should_output_partial_object() && symbol_state.has_resolution());
+            || (symbol_db.args.should_output_partial_object() && symbol_state.has_resolution())
+            || symbol_db.args.emit_relocs();
 
         if !must_keep && symbol_db.args.discard_all() && sym.is_local() {
             return None;
@@ -6316,6 +6390,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
                             relocs,
                             existing_deltas,
                             &mut resolve_symbol,
+                            symbol_db.args.emit_relocs(),
                         );
 
                         if let Some(margin) = min_margin {
@@ -6704,11 +6779,9 @@ fn compute_layout_sections<'data, P: Platform>(
             OrderEvent::Section(section_id) => {
                 let merge_target = output_sections.primary_output_section(section_id);
                 let is_alloc = output_sections.section_flags(merge_target).is_alloc();
-                let is_regular_section = section_id != crate::output_section_id::FILE_HEADER
-                    && !P::CUSTOM_PHDR_EXCLUDED_SECTION_IDS.contains(&section_id);
                 let is_deferred = output_order.is_file_layout_deferred(section_id);
 
-                if is_regular_section && is_alloc && !has_reset_base_address {
+                if !section_id.is_header::<P>() && is_alloc && !has_reset_base_address {
                     if let Some(header_start) = header_start_mem_offset {
                         mem_offset = base_address;
                         file_offset = (base_address - header_start) as usize;
