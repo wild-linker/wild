@@ -282,7 +282,7 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --profile ci --workspace --no-default-features
+      - run: cargo build --profile ci --workspace --all-targets --no-default-features
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
 
   minimal-versions:
