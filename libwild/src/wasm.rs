@@ -147,6 +147,7 @@ define_wasm_sections! {
     (WasmDataCount, WASM_DATA_COUNT, b"data_count"),
     (WasmCode, WASM_CODE, b"code"),
     (WasmData, WASM_DATA, b"data"),
+    (WasmCustom, WASM_CUSTOM, b"WASM_CUSTOM"),
     (WasmDebug, WASM_DEBUG, b"WASM_DEBUG"),
     (WasmName, WASM_NAME, b"name"),
     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
@@ -411,6 +412,29 @@ fn is_debug_section_name(name: &[u8]) -> bool {
     name.starts_with(b".debug")
 }
 
+fn is_passthrough_custom_section_name(name: &[u8]) -> bool {
+    !is_debug_section_name(name)
+        && !name.starts_with(b"reloc.")
+        && !matches!(
+            name,
+            b"linking"
+                | b"name"
+                | b"producers"
+                | b"dylink"
+                | b"dylink.0"
+                | b".llvmbc"
+                | b".llvmcmd"
+        )
+        && name != object::wasm::TARGET_FEATURES_SECTION_NAME.as_bytes()
+}
+
+/// A non-metadata custom section read from an input object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CustomSectionInput<'data> {
+    pub(crate) name: &'data [u8],
+    pub(crate) data: &'data [u8],
+}
+
 /// A `.debug*` custom section read from an input object.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DebugSectionInput<'data> {
@@ -438,6 +462,22 @@ macro_rules! wasm_section_reader {
 }
 
 impl<'data> File<'data> {
+    fn custom_sections(&self) -> impl Iterator<Item = CustomSectionInput<'data>> + '_ {
+        self.sections.iter().filter_map(|header| {
+            let name_range = header.name_range.as_ref()?;
+            let name = self
+                .data
+                .get(name_range.start as usize..name_range.end as usize)?;
+            if !is_passthrough_custom_section_name(name) {
+                return None;
+            }
+            let data = self
+                .data
+                .get(name_range.end as usize..header.payload_range.end as usize)?;
+            Some(CustomSectionInput { name, data })
+        })
+    }
+
     fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
         self.sections
             .iter()
@@ -1025,6 +1065,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) encoded_metadata: EncodedMetadata,
     pub(crate) name_inputs: WasmNameInputs<'data>,
     pub(crate) target_feature_inputs: Vec<WasmInputTargetFeature<'data>>,
+    pub(crate) custom_sections: Vec<CustomSectionInput<'data>>,
     pub(crate) debug_sections: Vec<DebugSectionInput<'data>>,
     pub(crate) extra_features: &'data [String],
     pub(crate) features: Option<&'data [String]>,
@@ -2588,6 +2629,7 @@ struct WasmObjectLayoutInput<'data> {
     file_id: crate::input_data::FileId,
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
+    custom_sections: Vec<CustomSectionInput<'data>>,
     debug_sections: Vec<DebugSectionInput<'data>>,
 }
 
@@ -2877,6 +2919,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             file_id,
             defined_function_live_ordinal,
             defined_global_live_ordinal,
+            custom_sections: file.custom_sections().collect(),
             debug_sections: file.debug_sections().collect(),
         })
     }
@@ -6755,6 +6798,10 @@ where
         .collect();
     layout.extra_features = &symbol_db.args.extra_features;
     layout.features = symbol_db.args.features.as_deref();
+    layout.custom_sections = layout_inputs
+        .iter()
+        .flat_map(|input| input.custom_sections.iter().copied())
+        .collect();
     if !symbol_db.args.should_strip_debug() {
         layout.debug_sections = layout_inputs
             .iter()
@@ -8377,6 +8424,7 @@ mod tests {
             file_id: crate::input_data::FileId::new(0, file),
             defined_function_live_ordinal: Vec::new(),
             defined_global_live_ordinal: Vec::new(),
+            custom_sections: Vec::new(),
             debug_sections: Vec::new(),
         }
     }
