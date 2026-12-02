@@ -6,7 +6,6 @@
 use crate::OutputKind;
 use crate::elf::Elf64;
 use crate::elf::PLT_ENTRY_SIZE;
-use crate::elf::PropertyClass;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::malfunction_point_ret;
@@ -23,16 +22,6 @@ use linker_utils::relaxation::RelaxedRelocation;
 use linker_utils::relaxation::RelocationModifier;
 use linker_utils::x86_64::RelaxationKind;
 use linker_utils::x86_64::relocation_from_raw;
-use object::elf::GNU_PROPERTY_UINT32_AND_HI;
-use object::elf::GNU_PROPERTY_UINT32_AND_LO;
-use object::elf::GNU_PROPERTY_UINT32_OR_HI;
-use object::elf::GNU_PROPERTY_UINT32_OR_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_AND_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_AND_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_LO;
 
 pub(crate) struct ElfX86_64;
 
@@ -136,20 +125,7 @@ impl crate::platform::Arch for ElfX86_64 {
     }
 
     fn get_property_class(property_type: u32) -> Option<crate::elf::PropertyClass> {
-        match property_type {
-            GNU_PROPERTY_X86_UINT32_AND_LO..=GNU_PROPERTY_X86_UINT32_AND_HI => {
-                Some(PropertyClass::And)
-            }
-            GNU_PROPERTY_X86_UINT32_OR_LO..=GNU_PROPERTY_X86_UINT32_OR_HI => {
-                Some(PropertyClass::Or)
-            }
-            GNU_PROPERTY_X86_UINT32_OR_AND_LO..=GNU_PROPERTY_X86_UINT32_OR_AND_HI => {
-                Some(PropertyClass::AndOr)
-            }
-            GNU_PROPERTY_UINT32_AND_LO..=GNU_PROPERTY_UINT32_AND_HI => Some(PropertyClass::And),
-            GNU_PROPERTY_UINT32_OR_LO..=GNU_PROPERTY_UINT32_OR_HI => Some(PropertyClass::Or),
-            _ => None,
-        }
+        crate::elf::x86_property_class(property_type)
     }
 
     fn merge_eflags(
