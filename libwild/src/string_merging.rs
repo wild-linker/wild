@@ -1038,7 +1038,7 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
     };
     let mut input_offset = object.symbol_offset_in_section(symbol, section_index)?;
 
-    // When we reference data in a string-merge section via a named symbol, we determine which
+     // When we reference data in a string-merge section via a named symbol, we determine which
     // string we're referencing without taking the addend into account, then apply the addend
     // afterward. However when the reference is to a section (a symbol without a name), we take the
     // addend into account up-front before we determine which string we're pointing at. This is a
@@ -1051,27 +1051,17 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
         return Ok(Some(0));
     }
 
-    // An offset outside the input section can't refer to any string in it, so reject it rather than
-    // letting `find_string` search backwards from an offset for which no string can exist.
-    let section_size = object.section_size(object.section(section_index)?)?;
-
-    if !symbol_has_name {
-        // The addend is signed, while an input offset isn't, so fold it in with checked arithmetic
-        // rather than wrapping. A wrapping result would be a huge offset that `find_string` would
-        // then search backwards from.
-        input_offset = input_offset
+    if !symbol_has_name && addend != 0 {
+        let new_offset = input_offset
             .checked_add_signed(addend)
-            .with_context(|| {
-                format!(
-                    "Merge-string offset {addend:#x} is outside its input section of size {section_size:#x}"
-                )
-            })?;
-    }
-
-    if input_offset > section_size {
-        bail!(
-            "Merge-string offset {input_offset:#x} is outside its input section of size {section_size:#x}"
-        );
+            .with_context(|| format_merge_string_oob(object, section_index, addend as u64))?;
+        let section_size = object.section_size(object.section(section_index)?)?;
+        if new_offset > section_size {
+            bail!(
+                "Merge-string offset {new_offset:#x} is outside its input section of size {section_size:#x}"
+            );
+        }
+        input_offset = new_offset;
     }
 
     let part_id = section_part_ids[input_section_id.as_usize()];
@@ -1085,6 +1075,22 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
         address = address.wrapping_add(addend as u64);
     }
     Ok(Some(address))
+}
+
+#[cold]
+#[inline(never)]
+fn format_merge_string_oob<'data, O: ObjectFile<'data>>(
+    object: &O,
+    section_index: object::SectionIndex,
+    offset: u64,
+) -> String {
+    let section_size = object
+        .section(section_index)
+        .and_then(|s| object.section_size(s))
+        .unwrap_or(0);
+    format!(
+        "Merge-string offset {offset:#x} is outside its input section of size {section_size:#x}"
+    )
 }
 
 #[inline(always)]
