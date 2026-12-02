@@ -130,6 +130,17 @@ bitflags! {
         /// definition or reference was merged into it. It stays global, so that a later link can
         /// still resolve references to it.
         const HIDDEN = 1 << 23;
+
+        /// At least one undefined reference to this symbol (in any non-shared input object)
+        /// has global (strong) binding. References coming from other shared objects are
+        /// excluded. Only meaningful for symbols defined by a shared object, where the
+        /// binding of the import written to .dynsym has to come from the referencing objects
+        /// rather than from the definition in the shared object.
+        const GLOBAL_UNDEFINED_REF = 1 << 24;
+
+        /// At least one undefined reference to this symbol (in any non-shared input object)
+        /// has weak binding. See `GLOBAL_UNDEFINED_REF`.
+        const WEAK_UNDEFINED_REF = 1 << 25;
     }
 }
 
@@ -255,6 +266,18 @@ impl ValueFlags {
     #[must_use]
     pub(crate) fn is_undefined_weak(self) -> bool {
         self.contains(ValueFlags::UNDEFINED_WEAK)
+    }
+
+    /// Returns whether at least one undefined reference to this symbol had global binding.
+    #[must_use]
+    pub(crate) fn has_global_undefined_ref(self) -> bool {
+        self.contains(ValueFlags::GLOBAL_UNDEFINED_REF)
+    }
+
+    /// Returns whether at least one undefined reference to this symbol had weak binding.
+    #[must_use]
+    pub(crate) fn has_weak_undefined_ref(self) -> bool {
+        self.contains(ValueFlags::WEAK_UNDEFINED_REF)
     }
 
     #[must_use]
