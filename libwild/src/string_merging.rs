@@ -1038,7 +1038,7 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
     };
     let mut input_offset = object.symbol_offset_in_section(symbol, section_index)?;
 
-     // When we reference data in a string-merge section via a named symbol, we determine which
+    // When we reference data in a string-merge section via a named symbol, we determine which
     // string we're referencing without taking the addend into account, then apply the addend
     // afterward. However when the reference is to a section (a symbol without a name), we take the
     // addend into account up-front before we determine which string we're pointing at. This is a
