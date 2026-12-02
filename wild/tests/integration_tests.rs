@@ -309,6 +309,12 @@
 //! TestHardLinks:{bool} Relink Wild's output after changing some bytes and creating a hard link.
 //! Verify that the hard linked alias isn't changed and the output is replaced.
 //!
+//! TestRunningOutput:{bool} Relink Wild's output while its previous executable is running. The
+//! executable must wait for stdin EOF when argc > 1, then exit with code 42. Checks that
+//! --update-in-place fails without changing the output, and that normal relinking replaces the
+//! inode, preserving its old contents and the running process. Requires native ELF execution on
+//! Linux.
+//!
 //! TestOutputToDevNull:{bool} Output via a temporary symlink to /dev/null and verify that the
 //! symlink is preserved.
 //!
@@ -1915,6 +1921,7 @@ struct Config {
     requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
+    test_running_output: bool,
     test_output_to_dev_null: bool,
     test_relink_after_run: bool,
     test_only_keep_debug: bool,
@@ -2347,6 +2354,7 @@ impl Config {
             && !self.should_error
             && !self.test_update_in_place
             && !self.test_hard_links
+            && !self.test_running_output
             && !self.test_output_to_dev_null
             && !self.test_only_keep_debug
             && self.expect_stderr.is_empty()
@@ -2941,6 +2949,7 @@ impl Config {
             requires_rust_musl: false,
             test_update_in_place: false,
             test_hard_links: false,
+            test_running_output: false,
             test_output_to_dev_null: false,
             test_relink_after_run: false,
             test_only_keep_debug: false,
@@ -3818,6 +3827,9 @@ fn process_directive(
         "TestHardLinks" => {
             config.test_hard_links = arg.parse()?;
         }
+        "TestRunningOutput" => {
+            config.test_running_output = arg.parse()?;
+        }
         "TestOutputToDevNull" => {
             config.test_output_to_dev_null = arg.parse()?;
         }
@@ -3908,6 +3920,11 @@ impl ProgramInputs {
             self.run_hard_links_test(&inputs, config, cross_arch, &link_output)?;
         }
 
+        #[cfg(target_os = "linux")]
+        if config.test_running_output && linker.is_wild() {
+            self.run_running_output_test(&inputs, config, cross_arch, &link_output)?;
+        }
+
         if config.test_only_keep_debug && linker.is_wild() {
             self.run_only_keep_debug_test(&inputs, config, cross_arch, &link_output)?;
         }
@@ -3967,6 +3984,85 @@ impl ProgramInputs {
         );
 
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_running_output_test(
+        &self,
+        inputs: &[LinkerInput],
+        config: &Config,
+        cross_arch: Option<Architecture>,
+        reference_output: &LinkOutput,
+    ) -> Result {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = &reference_output.binary;
+        let mut original = std::fs::File::open(path)?;
+        let before = original.metadata()?;
+        let previous = std::fs::read(path)?;
+
+        let mut child = spawn_with_retry(
+            Command::new(path)
+                .arg("wait-for-eof")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            TEST_BINARY_TIMEOUT,
+        )?;
+
+        let result = (|| -> Result {
+            let mut strict = reference_output.command.clone();
+            strict
+                .command
+                .arg(strict.invocation_mode.format_arg("--update-in-place"));
+            let mut strict_config = config.clone();
+            strict_config.should_error = true;
+            strict_config
+                .expect_stderr
+                .push(ErrorMatcher::new("Text file busy")?);
+            strict.run(&strict_config)?;
+            let after = std::fs::metadata(path)?;
+
+            ensure!(
+                (before.dev(), before.ino()) == (after.dev(), after.ino())
+                    && std::fs::read(path)? == previous,
+                "Rejected --update-in-place changed the running output"
+            );
+
+            let relinked = Linker::Wild.link(self.name(), inputs, config, cross_arch)?;
+            let after = std::fs::metadata(&relinked.binary)?;
+            ensure!(
+                (before.dev(), before.ino()) != (after.dev(), after.ino()),
+                "Relinking a running executable did not replace its inode"
+            );
+
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+
+            ensure!(
+                bytes == previous,
+                "Relinking changed the running output's contents"
+            );
+
+            ensure!(
+                std::fs::read(&relinked.binary)? == previous,
+                "Relinking changed the new output's contents"
+            );
+
+            drop(child.stdin.take());
+            let status = wait_for_child(&mut child, config.test_config.test_binary_timeout)?
+                .context("Previous output ran for too long")?;
+
+            ensure!(
+                status.code() == Some(EXIT_SUCCESS),
+                "Previous output changed behavior: {status}"
+            );
+            Ok(())
+        })();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        result
     }
 
     fn run_update_in_place_test(
@@ -10473,6 +10569,15 @@ fn verify_platform_requirements(
     cross_arch: Option<Architecture>,
     src_path: &Path,
 ) -> Result {
+    if config.test_running_output {
+        ensure!(
+            cfg!(target_os = "linux")
+                && config.platform == PlatformKind::Elf
+                && cross_arch.is_none(),
+            "TestRunningOutput requires native ELF execution on Linux"
+        );
+    }
+
     if config.requires_transparent_huge_pages {
         ensure!(
             cfg!(target_os = "linux")
