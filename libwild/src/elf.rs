@@ -1112,6 +1112,24 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         Ok(())
     }
 
+    fn icf_sections<'data, A: Arch<Platform = Self>>(
+        groups: &mut [layout::GroupState<'data, Self>],
+        symbol_db: &mut SymbolDb<'data, Self>,
+        per_symbol_flags: &crate::value_flags::PerSymbolFlags,
+        output_sections: &OutputSections<'data, Self>,
+        merged_strings: &OutputSectionMap<crate::string_merging::MergedStringsSection<'data>>,
+        thunk_layout_builder: Option<&crate::thunks::ThunkLayoutBuilder>,
+    ) -> Result<bool> {
+        crate::icf::icf_sections_elf::<C, A>(
+            groups,
+            symbol_db,
+            per_symbol_flags,
+            output_sections,
+            merged_strings,
+            thunk_layout_builder,
+        )
+    }
+
     fn activate_dynamic<'data>(
         state: &mut layout::DynamicLayoutState<'data, Self>,
         common: &mut CommonGroupState<'data, Self>,
@@ -4514,6 +4532,8 @@ fn process_eh_frame_relocations<
     let mut rel_iter = relocations.rel_iter().enumerate().peekable();
     let mut offset = 0;
     let mut exception_frames = Vec::new();
+    let icf_enabled = resources.symbol_db.args.icf != crate::args::elf::IcfMode::None;
+    let mut cie_offset_to_index: SmallVec<[(u32, u32); 4]> = SmallVec::new();
 
     while offset + PREFIX_LEN <= data.len() {
         // Although the section data will be aligned within the object file, there's
@@ -4542,6 +4562,7 @@ fn process_eh_frame_relocations<
             // symbols it references. If however, it references something other than a symbol, then,
             // because we're not taking that into consideration, we disallow deduplication.
             let mut eligible_for_deduplication = true;
+            let mut icf_cie_rels = SmallVec::new();
             while let Some((_, rel)) = rel_iter.peek() {
                 let rel_offset = rel.offset();
                 if rel_offset >= next_offset as u64 {
@@ -4564,10 +4585,28 @@ fn process_eh_frame_relocations<
                     &mut RelrEncoder::default(), // eh_frame relocations are never RELR-eligible
                 )?;
 
+                if icf_enabled {
+                    icf_cie_rels.push(IcfEhRelocation {
+                        offset_in_entry: (rel_offset - offset as u64) as u32,
+                        r_type: rel.raw_type(),
+                        symbol: rel.symbol(),
+                        addend: rel.addend(),
+                    });
+                }
+
                 if rel.symbol().is_none() {
                     eligible_for_deduplication = false;
                 }
                 rel_iter.next();
+            }
+
+            if icf_enabled {
+                let icf_cie_index = object.format_specific.icf_cies.len() as u32;
+                cie_offset_to_index.push((offset as u32, icf_cie_index));
+                object.format_specific.icf_cies.push(IcfCieInfo {
+                    bytes: &data[offset..next_offset],
+                    relocations: icf_cie_rels,
+                });
             }
 
             object.format_specific.cies.push(CieAtOffset {
@@ -4580,6 +4619,8 @@ fn process_eh_frame_relocations<
         } else {
             // This is an FDE
             let mut section_index = None;
+            let mut pc_begin_offset = 0u64;
+            let mut icf_fde_rels = SmallVec::new();
             let rel_start_index = rel_iter.peek().map_or(0, |(i, _)| *i);
             let mut rel_end_index = 0;
 
@@ -4595,9 +4636,22 @@ fn process_eh_frame_relocations<
                     }
                     let is_pc_begin = (rel_offset as usize - offset) == FDE_PC_BEGIN_OFFSET;
 
-                    if is_pc_begin && let Some(index) = rel.symbol() {
-                        let elf_symbol = object.object.symbol(index)?;
-                        section_index = object.object.symbol_section(elf_symbol, index)?;
+                    if is_pc_begin {
+                        if let Some(index) = rel.symbol() {
+                            let elf_symbol = object.object.symbol(index)?;
+                            section_index = object.object.symbol_section(elf_symbol, index)?;
+                            if icf_enabled {
+                                pc_begin_offset =
+                                    (elf_symbol.value() as i64).wrapping_add(rel.addend()) as u64;
+                            }
+                        }
+                    } else if icf_enabled {
+                        icf_fde_rels.push(IcfEhRelocation {
+                            offset_in_entry: (rel_offset - offset as u64) as u32,
+                            r_type: rel.raw_type(),
+                            symbol: rel.symbol(),
+                            addend: rel.addend(),
+                        });
                     }
                     rel_end_index = rel_index + 1;
                     rel_iter.next();
@@ -4615,6 +4669,36 @@ fn process_eh_frame_relocations<
                 // Update our unloaded section to point to our new frame. Our frame will then in
                 // turn point to whatever the section pointed to before.
                 let previous_frame_for_section = unloaded.last_frame_index.replace(frame_index);
+
+                if icf_enabled {
+                    let cie_pointer_pos = offset as u32 + 4;
+                    let input_cie_pos =
+                        cie_pointer_pos
+                            .checked_sub(prefix.cie_id)
+                            .with_context(|| {
+                                format!(
+                                    "CIE pointer is {}, but we're at offset {}",
+                                    prefix.cie_id, cie_pointer_pos
+                                )
+                            })?;
+                    let cie_index = cie_offset_to_index
+                        .iter()
+                        .find_map(|&(pos, idx)| (pos == input_cie_pos).then_some(idx))
+                        .with_context(|| {
+                            format!(
+                                "FDE referenced CIE at {input_cie_pos}, but no CIE at that position"
+                            )
+                        })?;
+                    let body_start = (offset + PREFIX_LEN).min(next_offset);
+                    object.format_specific.icf_fdes.push(IcfFdeInfo {
+                        target_section: section_index.into(),
+                        cie_index,
+                        pc_begin_offset,
+                        frame_size: size as u32,
+                        bytes_after_header: &data[body_start..next_offset],
+                        relocations: icf_fde_rels,
+                    });
+                }
 
                 exception_frames.push(ExceptionFrame {
                     relocations: relocations.subsequence(rel_start_index..rel_end_index),
@@ -5334,14 +5418,41 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
     cies: SmallVec<[CieAtOffset<'data>; 2]>,
 
-    eh_frame_size: u64,
+    pub(crate) eh_frame_size: u64,
 
     /// Indexed by `FrameIndex`.
     exception_frames: ExceptionFrames<'data, C>,
 
+    /// Populated only when ICF is enabled.
+    pub(crate) icf_cies: Vec<IcfCieInfo<'data>>,
+
+    /// Populated only when ICF is enabled.
+    pub(crate) icf_fdes: Vec<IcfFdeInfo<'data>>,
+
     pub(crate) debug_index_sections: Vec<InputDebugIndexSection<'data>>,
 
-    erratum_sections: HashMap<InputSectionIndex, ErratumSectionInfo>,
+    pub(crate) erratum_sections: HashMap<InputSectionIndex, ErratumSectionInfo>,
+}
+
+pub(crate) struct IcfEhRelocation {
+    pub(crate) offset_in_entry: u32,
+    pub(crate) r_type: object::elf::RelocationType,
+    pub(crate) symbol: Option<object::SymbolIndex>,
+    pub(crate) addend: i64,
+}
+
+pub(crate) struct IcfCieInfo<'data> {
+    pub(crate) bytes: &'data [u8],
+    pub(crate) relocations: SmallVec<[IcfEhRelocation; 1]>,
+}
+
+pub(crate) struct IcfFdeInfo<'data> {
+    pub(crate) target_section: InputSectionIndex,
+    pub(crate) cie_index: u32,
+    pub(crate) pc_begin_offset: u64,
+    pub(crate) frame_size: u32,
+    pub(crate) bytes_after_header: &'data [u8],
+    pub(crate) relocations: SmallVec<[IcfEhRelocation; 1]>,
 }
 
 #[derive(Debug)]
@@ -7640,11 +7751,11 @@ pub(crate) struct ClassifiedSymbolRelocation {
     /// Definition (and local) value flags before this relocation's contributions.
     flags: ValueFlags,
     pub(crate) flags_to_add: ValueFlags,
-    rel_offset: u64,
+    pub(crate) rel_offset: u64,
     r_type: object::elf::RelocationType,
     pub(crate) rel_kind: linker_utils::elf::RelocationKind,
     rel_size: RelocationSize,
-    next_modifier: RelocationModifier,
+    pub(crate) next_modifier: RelocationModifier,
     section_is_writable: bool,
 }
 

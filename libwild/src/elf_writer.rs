@@ -1690,6 +1690,7 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
 
         let section_id = match &object.sections[section_index.0] {
             SectionSlot::Loaded(_)
+            | SectionSlot::IcfFolded(_)
             | SectionSlot::Sorted(_)
             | SectionSlot::LoadedDebugInfo(_)
             | SectionSlot::MergeStrings(_) => object
@@ -2248,6 +2249,7 @@ fn build_sym_index_map<C: ElfClass>(layout: &ElfLayout<'_, C>) -> Vec<Option<u32
                                     [input_section_index.0]
                                 {
                                     SectionSlot::Loaded(_)
+                                    | SectionSlot::IcfFolded(_)
                                     | SectionSlot::Sorted(_)
                                     | SectionSlot::LoadedDebugInfo(_)
                                     | SectionSlot::MergeStrings(_) => Some(
@@ -3751,7 +3753,10 @@ fn write_eh_frame_relocations<
                         };
                         let offset_in_section = (Into::<u64>::into(elf_symbol.st_value(e)) as i64
                             + rel.addend()) as u64;
-                        if let Some(section_address) =
+                        if matches!(
+                            object.sections[section_index.0],
+                            SectionSlot::Loaded(_) | SectionSlot::Sorted(_)
+                        ) && let Some(section_address) =
                             object.section_resolutions[section_index.0].address()
                             && object
                                 .object
@@ -4028,7 +4033,7 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
                 let section_address =
                     object_layout.section_resolutions[section_index.0].address()?;
                 let output_offset = opt_input_to_output(
-                    object_layout.section_relax_deltas.get(section_index.0),
+                    layout.section_relax_deltas(object_layout, section_index),
                     crate::platform::Symbol::value(sym),
                 );
 
@@ -4986,7 +4991,7 @@ fn apply_debug_relocation<
                 // offset within the section, rather than section symbols where the offset is
                 // encoded in the relocation addend.
                 let output_offset = opt_input_to_output(
-                    object_layout.section_relax_deltas.get(section_index.0),
+                    layout.section_relax_deltas(object_layout, section_index),
                     crate::platform::Symbol::value(sym),
                 );
 

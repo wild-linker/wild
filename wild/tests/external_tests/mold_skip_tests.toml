@@ -14,10 +14,7 @@ tests = [
   "fatal-warnings.sh",                     # `-warn-common` and `-fatal-warnings`
   "filter.sh",
   "global-offset-table.sh",                # `-defsym=foo=_GLOBAL_OFFSET_TABLE_`
-  "icf-gcc-except-table.sh",               # `--icf`
-  "icf.sh",                                # `--icf`  
-  "icf-alignment-bug.sh",
-  "icf-preemption.sh",
+  "icf-gcc-except-table.sh",               # `--icf=safe`
   "library.sh",
   "oformat-binary.sh",
   "omagic.sh",
@@ -83,7 +80,6 @@ tests = [
   "arch-x86_64-z-rewrite-endbr2.sh",
   "arch-x86_64-z-text.sh",
   "arch-x86_64-emit-relocs-relax.sh",
-  "arch-x86_64-icf-personality.sh",
 ]
 
 [skipped_groups.arch_aarch64]

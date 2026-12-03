@@ -677,6 +677,19 @@ pub(crate) trait Platform:
         Ok(())
     }
 
+    /// Fold identical sections after GC and string merging. Returns true if any sections were
+    /// folded.
+    fn icf_sections<'data, A: Arch<Platform = Self>>(
+        _groups: &mut [layout::GroupState<'data, Self>],
+        _symbol_db: &mut SymbolDb<'data, Self>,
+        _per_symbol_flags: &crate::value_flags::PerSymbolFlags,
+        _output_sections: &OutputSections<'data, Self>,
+        _merged_strings: &OutputSectionMap<crate::string_merging::MergedStringsSection<'data>>,
+        _thunk_layout_builder: Option<&crate::thunks::ThunkLayoutBuilder>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The dynamic object will be linked against. This is a chance to perform extra initialisation
     /// of `state`.
     fn activate_dynamic<'data>(
