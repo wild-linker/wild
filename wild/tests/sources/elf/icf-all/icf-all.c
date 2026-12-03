@@ -1,6 +1,8 @@
 //#Object:runtime.c
 //#Object:icf-all-2.c
-//#ReferenceLinkers:lld
+//#Object:icf-all-strings.s
+// LLD does not fold cross-object sections with R_RISCV_RELAX or R_LARCH_RELAX.
+//#ReferenceLinkers:
 //#DiffEnabled:false
 //#CompArgs:-fPIE -ffunction-sections -fdata-sections -O2 -fno-ipa-icf
 //#LinkArgs:-no-pie --icf=all
@@ -28,7 +30,9 @@ __attribute__((noinline)) int rec_b1(int n) { return n <= 0 ? 2 : rec_a1(n - 1) 
 __attribute__((noinline)) int rec_a2(int n) { return n <= 0 ? 1 : rec_b2(n - 1) + 1; }
 __attribute__((noinline)) int rec_b2(int n) { return n <= 0 ? 2 : rec_a2(n - 1) + 2; }
 
-__attribute__((noinline)) const char* str_from_file1(void) { return "shared icf literal"; }
+extern __attribute__((visibility("hidden"))) const char icf_str_shared_1[];
+
+__attribute__((noinline)) const char* str_from_file1(void) { return icf_str_shared_1; }
 const char* str_from_file2(void);
 const char* str_other_file2(void);
 

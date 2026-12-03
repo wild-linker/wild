@@ -1,5 +1,4 @@
 //#ReferenceLinkers:lld
-//#DiffEnabled:false
 //#CompArgs:-fPIC -ffunction-sections -O2 -fno-ipa-icf
 //#LinkArgs:-shared --icf=all
 //#RunDynSym:check_icf

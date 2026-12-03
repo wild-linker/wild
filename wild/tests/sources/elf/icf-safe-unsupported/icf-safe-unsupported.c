@@ -1,6 +1,5 @@
 //#Object:runtime.c
-//#ReferenceLinkers:
-//#DiffEnabled:false
+//#ReferenceLinkers:lld
 //#CompArgs:-fPIE -ffunction-sections -O2 -fno-ipa-icf
 //#LinkArgs:-no-pie --icf=safe
 //#ExpectWarningWild:--icf=safe

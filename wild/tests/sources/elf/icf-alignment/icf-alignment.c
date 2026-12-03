@@ -2,7 +2,7 @@
 //#Object:runtime.c
 //#Object:icf-alignment-fns.s
 //#ReferenceLinkers:lld
-//#DiffEnabled:false
+//#DiffIgnore:rel.different-opt.R_X86_64_REX_GOTPCRELX.RexMovIndirectToAbsolute(3).MovIndirectToLea.static-non-pie
 //#CompArgs:-fPIE
 //#LinkArgs:-no-pie --icf=all
 

@@ -1,4 +1,5 @@
 //#LinkerDriver:g++
+// LLD does not fold .gcc_except_table sections under --icf=all.
 //#ReferenceLinkers:
 //#DiffEnabled:false
 //#CompArgs:-fPIE -ffunction-sections -fdata-sections -O2 -fno-ipa-icf
