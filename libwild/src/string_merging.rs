@@ -1045,14 +1045,17 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
     // addend into account up-front before we determine which string we're pointing at. This is a
     // bit weird, but seems to match what other linkers do.
     let symbol_has_name = symbol.has_name();
-    if !symbol_has_name {
+    if !symbol_has_name && zero_unnamed {
         // We're computing a resolution for an unnamed symbol, just use the value of 0 for now.
         // We'll compute the address later when we're processing relocations that reference the
         // section.
-        if zero_unnamed {
-            return Ok(Some(0));
-        }
-        input_offset = input_offset.wrapping_add(addend as u64);
+        return Ok(Some(0));
+    }
+
+    if !symbol_has_name && addend != 0 {
+        input_offset = input_offset
+            .checked_add_signed(addend)
+            .with_context(|| format_merge_string_oob(object, section_index, addend as u64))?;
     }
 
     let part_id = section_part_ids[input_section_id.as_usize()];
@@ -1066,6 +1069,22 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
         address = address.wrapping_add(addend as u64);
     }
     Ok(Some(address))
+}
+
+#[cold]
+#[inline(never)]
+fn format_merge_string_oob<'data, O: ObjectFile<'data>>(
+    object: &O,
+    section_index: object::SectionIndex,
+    offset: u64,
+) -> String {
+    let section_size = object
+        .section(section_index)
+        .and_then(|s| object.section_size(s))
+        .unwrap_or(0);
+    format!(
+        "Merge-string offset {offset:#x} is outside its input section of size {section_size:#x}"
+    )
 }
 
 /// Returns a canonical key identifying a merged string reference for ICF.
@@ -1111,7 +1130,6 @@ pub(crate) fn get_merged_string_key<'data, P: Platform>(
 
     Ok(Some((section_id, string_offset.0, residual_addend)))
 }
-
 #[inline(always)]
 fn find_string(
     merge_slot: StringMergeSectionSlot,
