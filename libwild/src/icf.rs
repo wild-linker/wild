@@ -44,6 +44,8 @@ use rayon::iter::IntoParallelIterator;
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::IntoParallelRefMutIterator;
 use rayon::iter::ParallelIterator;
+use rayon::slice::ParallelSlice;
+use rayon::slice::ParallelSliceMut;
 use smallvec::SmallVec;
 use std::hash::BuildHasher as _;
 use std::hash::Hash as _;
@@ -564,6 +566,7 @@ fn gather_eligible_sections<'data, C: ElfClass>(
         .par_iter()
         .map(
             |group| -> Result<Vec<(EligibleSection, SmallVec<[u32; 1]>)>> {
+                verbose_timing_phase!("Gather ICF sections for group");
                 let mut out = Vec::new();
                 for file in &group.files {
                     let FileLayoutState::Object(obj) = file else {
@@ -607,19 +610,24 @@ fn gather_eligible_sections<'data, C: ElfClass>(
         )
         .collect::<Result<Vec<_>>>()?;
 
-    let total: usize = per_group.iter().map(Vec::len).sum();
-    let mut sections = Vec::with_capacity(total);
-    let mut fdes_by_section = Vec::with_capacity(total);
-    let mut section_id_to_icf_idx = vec![NOT_ELIGIBLE; symbol_db.section_part_ids.len()];
+    let (sections, section_id_to_icf_idx, fdes_by_section) = {
+        verbose_timing_phase!("Flatten ICF sections");
+        let total: usize = per_group.iter().map(Vec::len).sum();
+        let mut sections = Vec::with_capacity(total);
+        let mut fdes_by_section = Vec::with_capacity(total);
+        let mut section_id_to_icf_idx = vec![NOT_ELIGIBLE; symbol_db.section_part_ids.len()];
 
-    for group_secs in per_group {
-        for (sec, fdes) in group_secs {
-            let icf_idx = sections.len() as u32;
-            section_id_to_icf_idx[sec.input_section_id.as_usize()] = icf_idx;
-            sections.push(sec);
-            fdes_by_section.push(fdes);
+        for group_secs in per_group {
+            for (sec, fdes) in group_secs {
+                let icf_idx = sections.len() as u32;
+                section_id_to_icf_idx[sec.input_section_id.as_usize()] = icf_idx;
+                sections.push(sec);
+                fdes_by_section.push(fdes);
+            }
         }
-    }
+
+        (sections, section_id_to_icf_idx, fdes_by_section)
+    };
 
     Ok(GatheredSections {
         sections,
@@ -634,77 +642,99 @@ fn partition_round0<C: ElfClass>(
     verbose_timing_phase!("ICF initial partition");
     let n = ctx.sections.len();
 
-    let hashes: Vec<u64> = (0..n)
-        .into_par_iter()
-        .map(|i| ctx.hash_section_round0(i))
-        .collect::<Result<Vec<_>>>()?;
+    let mut hashes = vec![0u64; n];
+    {
+        verbose_timing_phase!("Hash ICF sections");
+        let chunk_size = n.div_ceil(rayon::current_num_threads() * 8).max(256);
+        hashes.par_chunks_mut(chunk_size).enumerate().try_for_each(
+            |(chunk_idx, chunk)| -> Result {
+                verbose_timing_phase!("Hash ICF sections chunk");
+                let base = chunk_idx * chunk_size;
+                for (offset, slot) in chunk.iter_mut().enumerate() {
+                    *slot = ctx.hash_section_round0(base + offset)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
 
     let num_buckets = rayon::current_num_threads().next_power_of_two().max(1);
     let bucket_mask = num_buckets - 1;
 
     let mut buckets: Vec<Vec<(u64, u32)>> = vec![Vec::new(); num_buckets];
-    for (idx, &h) in hashes.iter().enumerate() {
-        buckets[(h as usize) & bucket_mask].push((h, idx as u32));
+    {
+        verbose_timing_phase!("Scatter ICF hash buckets");
+        for (idx, &h) in hashes.iter().enumerate() {
+            buckets[(h as usize) & bucket_mask].push((h, idx as u32));
+        }
     }
 
-    let bucket_classes: Vec<Vec<Vec<u32>>> = buckets
-        .into_par_iter()
-        .map(|mut entries| -> Result<Vec<Vec<u32>>> {
-            entries.sort_unstable_by_key(|&(h, idx)| (h, idx));
-            let mut classes: Vec<Vec<u32>> = Vec::new();
-            let mut i = 0;
-            while i < entries.len() {
-                let h = entries[i].0;
-                let run_start = i;
-                while i < entries.len() && entries[i].0 == h {
-                    i += 1;
-                }
-                if i - run_start < 2 {
-                    continue;
-                }
-                let base = classes.len();
-                for &(_, idx) in &entries[run_start..i] {
-                    let mut matched = false;
-                    for group in &mut classes[base..] {
-                        if ctx.sections_equal_round0(group[0] as usize, idx as usize)? {
-                            group.push(idx);
-                            matched = true;
-                            break;
+    let bucket_classes: Vec<Vec<Vec<u32>>> = {
+        verbose_timing_phase!("Verify ICF hash buckets");
+        buckets
+            .into_par_iter()
+            .map(|mut entries| -> Result<Vec<Vec<u32>>> {
+                verbose_timing_phase!("Verify ICF hash bucket");
+                entries.sort_unstable_by_key(|&(h, idx)| (h, idx));
+                let mut classes: Vec<Vec<u32>> = Vec::new();
+                let mut i = 0;
+                while i < entries.len() {
+                    let h = entries[i].0;
+                    let run_start = i;
+                    while i < entries.len() && entries[i].0 == h {
+                        i += 1;
+                    }
+                    if i - run_start < 2 {
+                        continue;
+                    }
+                    let base = classes.len();
+                    for &(_, idx) in &entries[run_start..i] {
+                        let mut matched = false;
+                        for group in &mut classes[base..] {
+                            if ctx.sections_equal_round0(group[0] as usize, idx as usize)? {
+                                group.push(idx);
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            classes.push(vec![idx]);
                         }
                     }
-                    if !matched {
-                        classes.push(vec![idx]);
-                    }
-                }
-                // Drop singletons created by splitting a hash collision.
-                let mut write = base;
-                for read in base..classes.len() {
-                    if classes[read].len() >= 2 {
-                        if write != read {
-                            classes.swap(write, read);
+                    // Drop singletons created by splitting a hash collision.
+                    let mut write = base;
+                    for read in base..classes.len() {
+                        if classes[read].len() >= 2 {
+                            if write != read {
+                                classes.swap(write, read);
+                            }
+                            write += 1;
                         }
-                        write += 1;
                     }
+                    classes.truncate(write);
                 }
-                classes.truncate(write);
-            }
-            Ok(classes)
-        })
-        .collect::<Result<Vec<_>>>()?;
+                Ok(classes)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
 
     // Assign every vertex its own index as initial singleton class ID, then overwrite candidate
     // classes with a shared class ID.
-    let mut class_id: Vec<u32> = (0..n as u32).collect();
-    let mut candidate_classes = Vec::new();
-    for groups in bucket_classes {
-        for group in groups {
-            let shared_id = group[0];
-            for &v in &group {
-                class_id[v as usize] = shared_id;
+    let (class_id, candidate_classes) = {
+        verbose_timing_phase!("Assign initial ICF class IDs");
+        let mut class_id: Vec<u32> = (0..n as u32).collect();
+        let mut candidate_classes = Vec::new();
+        for groups in bucket_classes {
+            for group in groups {
+                let shared_id = group[0];
+                for &v in &group {
+                    class_id[v as usize] = shared_id;
+                }
+                candidate_classes.push(group);
             }
-            candidate_classes.push(group);
         }
-    }
+        (class_id, candidate_classes)
+    };
 
     Ok((class_id, candidate_classes, n as u32))
 }
@@ -716,40 +746,55 @@ fn gather_active_edges<C: ElfClass>(
     verbose_timing_phase!("Gather ICF active edges");
     let n = ctx.sections.len();
 
-    let per_class_edges: Vec<Vec<(u32, SmallVec<[u32; 4]>)>> = candidate_classes
-        .par_iter()
-        .map(|members| -> Result<Vec<(u32, SmallVec<[u32; 4]>)>> {
-            let mut out = Vec::with_capacity(members.len());
-            for &v in members {
-                let sec = ctx.sections[v as usize];
-                let obj = ctx.object(sec.file_id);
-                let mut targets: SmallVec<[u32; 4]> = SmallVec::new();
+    let mut per_class_edges: Vec<Vec<(u32, SmallVec<[u32; 4]>)>> =
+        vec![Vec::new(); candidate_classes.len()];
+    {
+        verbose_timing_phase!("Scan ICF active edges");
+        let chunk_size = candidate_classes
+            .len()
+            .div_ceil(rayon::current_num_threads() * 8)
+            .max(64);
+        per_class_edges
+            .par_chunks_mut(chunk_size)
+            .zip(candidate_classes.par_chunks(chunk_size))
+            .try_for_each(|(out_chunk, class_chunk)| -> Result {
+                verbose_timing_phase!("Scan ICF active edges chunk");
+                for (out_slot, members) in out_chunk.iter_mut().zip(class_chunk) {
+                    let mut out = Vec::with_capacity(members.len());
+                    for &v in members {
+                        let sec = ctx.sections[v as usize];
+                        let obj = ctx.object(sec.file_id);
+                        let mut targets: SmallVec<[u32; 4]> = SmallVec::new();
 
-                for &fde_idx in &ctx.fdes_by_section[v as usize] {
-                    let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
-                    for rel in &fde.relocations {
-                        if let RelocTargetKey::Eligible { target_icf_idx, .. } =
-                            ctx.classify_target(obj, rel.symbol, rel.addend)?
-                        {
-                            targets.push(target_icf_idx);
+                        for &fde_idx in &ctx.fdes_by_section[v as usize] {
+                            let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
+                            for rel in &fde.relocations {
+                                if let RelocTargetKey::Eligible { target_icf_idx, .. } =
+                                    ctx.classify_target(obj, rel.symbol, rel.addend)?
+                                {
+                                    targets.push(target_icf_idx);
+                                }
+                            }
                         }
+
+                        obj.relocations(sec.section_index.into())?.for_each(|rel| {
+                            if let RelocTargetKey::Eligible { target_icf_idx, .. } =
+                                ctx.classify_target(obj, rel.symbol(), rel.addend())?
+                            {
+                                targets.push(target_icf_idx);
+                            }
+                            Ok(RelocationModifier::Normal)
+                        })?;
+
+                        out.push((v, targets));
                     }
+                    *out_slot = out;
                 }
+                Ok(())
+            })?;
+    }
 
-                obj.relocations(sec.section_index.into())?.for_each(|rel| {
-                    if let RelocTargetKey::Eligible { target_icf_idx, .. } =
-                        ctx.classify_target(obj, rel.symbol(), rel.addend())?
-                    {
-                        targets.push(target_icf_idx);
-                    }
-                    Ok(RelocationModifier::Normal)
-                })?;
-
-                out.push((v, targets));
-            }
-            Ok(out)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    verbose_timing_phase!("Build ICF edge CSR");
 
     let mut active_classes = Vec::new();
     let mut edge_counts = vec![0u32; n + 1];
@@ -843,41 +888,44 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     verbose_timing_phase!("Apply ICF folding");
 
     // Promote each leader's alignment to the maximum alignment of its class.
-    for members in classes {
-        let leader = sections[members[0] as usize];
-        let max_align = members
-            .iter()
-            .map(|&idx| sections[idx as usize].alignment)
-            .max()
-            .unwrap_or(leader.alignment);
+    {
+        verbose_timing_phase!("Promote ICF leader alignments");
+        for members in classes {
+            let leader = sections[members[0] as usize];
+            let max_align = members
+                .iter()
+                .map(|&idx| sections[idx as usize].alignment)
+                .max()
+                .unwrap_or(leader.alignment);
 
-        if max_align > leader.alignment && leader.output_section_id.is_regular::<Elf<C>>() {
-            let group = &mut groups[leader.file_id.group()];
-            let FileLayoutState::Object(obj) = &mut group.files[leader.file_id.file()] else {
-                unreachable!();
-            };
-            let SectionSlot::Loaded(sec) = obj.sections[leader.section_index.as_usize()] else {
-                unreachable!();
-            };
-            let old_part_id = symbol_db.section_part_ids[leader.input_section_id.as_usize()];
-            let new_part_id = leader
-                .output_section_id
-                .part_id_with_alignment::<Elf<C>>(max_align);
+            if max_align > leader.alignment && leader.output_section_id.is_regular::<Elf<C>>() {
+                let group = &mut groups[leader.file_id.group()];
+                let FileLayoutState::Object(obj) = &mut group.files[leader.file_id.file()] else {
+                    unreachable!();
+                };
+                let SectionSlot::Loaded(sec) = obj.sections[leader.section_index.as_usize()] else {
+                    unreachable!();
+                };
+                let old_part_id = symbol_db.section_part_ids[leader.input_section_id.as_usize()];
+                let new_part_id = leader
+                    .output_section_id
+                    .part_id_with_alignment::<Elf<C>>(max_align);
 
-            group
-                .common
-                .deallocate(old_part_id, sec.capacity(old_part_id, output_sections));
-            symbol_db.section_part_ids[leader.input_section_id.as_usize()] = new_part_id;
-            group
-                .common
-                .allocate(new_part_id, sec.capacity(new_part_id, output_sections));
+                group
+                    .common
+                    .deallocate(old_part_id, sec.capacity(old_part_id, output_sections));
+                symbol_db.section_part_ids[leader.input_section_id.as_usize()] = new_part_id;
+                group
+                    .common
+                    .allocate(new_part_id, sec.capacity(new_part_id, output_sections));
 
-            if let Some(tb) = thunk_layout_builder {
-                let primary = tb.primary_function_part_id();
-                if old_part_id == primary && new_part_id != primary {
-                    obj.post_gc_primary_bytes -= sec.size;
-                } else if old_part_id != primary && new_part_id == primary {
-                    obj.post_gc_primary_bytes += sec.size;
+                if let Some(tb) = thunk_layout_builder {
+                    let primary = tb.primary_function_part_id();
+                    if old_part_id == primary && new_part_id != primary {
+                        obj.post_gc_primary_bytes -= sec.size;
+                    } else if old_part_id != primary && new_part_id == primary {
+                        obj.post_gc_primary_bytes += sec.size;
+                    }
                 }
             }
         }
@@ -885,20 +933,23 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
 
     // Group folded sections by owning group so each group can be updated in parallel.
     let mut folded_by_group: Vec<Vec<(usize, IcfLeader, PartId)>> = vec![Vec::new(); groups.len()];
-    for members in classes {
-        let leader_sec = sections[members[0] as usize];
-        let leader = IcfLeader {
-            file_id: leader_sec.file_id,
-            section_index: leader_sec.section_index,
-        };
-        let leader_part_id = symbol_db.section_part_ids[leader_sec.input_section_id.as_usize()];
-        for &member_idx in &members[1..] {
-            let sec = sections[member_idx as usize];
-            folded_by_group[sec.file_id.group()].push((
-                member_idx as usize,
-                leader,
-                leader_part_id,
-            ));
+    {
+        verbose_timing_phase!("Group folded ICF sections");
+        for members in classes {
+            let leader_sec = sections[members[0] as usize];
+            let leader = IcfLeader {
+                file_id: leader_sec.file_id,
+                section_index: leader_sec.section_index,
+            };
+            let leader_part_id = symbol_db.section_part_ids[leader_sec.input_section_id.as_usize()];
+            for &member_idx in &members[1..] {
+                let sec = sections[member_idx as usize];
+                folded_by_group[sec.file_id.group()].push((
+                    member_idx as usize,
+                    leader,
+                    leader_part_id,
+                ));
+            }
         }
     }
 
@@ -909,6 +960,10 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         .par_iter_mut()
         .zip(folded_by_group)
         .try_for_each(|(group, folded_list)| -> Result {
+            if folded_list.is_empty() {
+                return Ok(());
+            }
+            verbose_timing_phase!("Apply ICF folding for group");
             for (icf_idx, leader, leader_part_id) in folded_list {
                 let sec_info = sections[icf_idx];
                 let sec_idx: object::SectionIndex = sec_info.section_index.into();
@@ -1158,83 +1213,85 @@ fn refine_parallel_round(
     edge_indices: &[u32],
     next_class_id: &mut u32,
 ) -> bool {
+    verbose_timing_phase!("Refine ICF parallel round");
     let next_id = AtomicU32::new(*next_class_id);
 
+    let chunk_size = active_classes
+        .len()
+        .div_ceil(rayon::current_num_threads() * 8)
+        .max(64);
     let results: Vec<SplitResult> = active_classes
-        .par_iter()
-        .map(|members| {
-            if members.len() == 2 {
-                let a = members[0];
-                let b = members[1];
-                if same_edge_classes(a, b, class_id, edges, edge_indices) {
-                    return SplitResult {
-                        kept_classes: vec![members.clone()],
-                        updates: Vec::new(),
-                    };
-                }
-                let new_id = next_id.fetch_add(1, Ordering::Relaxed);
-                return SplitResult {
-                    kept_classes: Vec::new(),
-                    updates: vec![(b, new_id)],
-                };
-            }
-
-            let first = members[0];
-            if members[1..]
-                .iter()
-                .all(|&u| same_edge_classes(first, u, class_id, edges, edge_indices))
-            {
-                return SplitResult {
-                    kept_classes: vec![members.clone()],
-                    updates: Vec::new(),
-                };
-            }
-
-            let mut hashed: Vec<(u64, u32)> = members
-                .iter()
-                .map(|&v| (hash_edge_classes(v, class_id, edges, edge_indices), v))
-                .collect();
-            hashed.sort_unstable_by_key(|&(h, _)| h);
-
-            let mut sub_classes: Vec<Vec<u32>> = Vec::new();
-            let mut i = 0;
-            while i < hashed.len() {
-                let h = hashed[i].0;
-                let run_start = i;
-                while i < hashed.len() && hashed[i].0 == h {
-                    i += 1;
-                }
-                let base_len = sub_classes.len();
-                for &(_, v) in &hashed[run_start..i] {
-                    if let Some(group) = sub_classes[base_len..]
-                        .iter_mut()
-                        .find(|g| same_edge_classes(g[0], v, class_id, edges, edge_indices))
-                    {
-                        group.push(v);
-                    } else {
-                        sub_classes.push(vec![v]);
-                    }
-                }
-            }
-
-            // Keep the largest sub-class on the existing class ID to minimize writes.
-            let largest_idx = sub_classes
-                .iter()
-                .enumerate()
-                .max_by_key(|(_, g)| g.len())
-                .map_or(0, |(idx, _)| idx);
-
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            verbose_timing_phase!("Refine ICF classes chunk");
             let mut kept_classes = Vec::new();
             let mut updates = Vec::new();
-            for (idx, group) in sub_classes.into_iter().enumerate() {
-                if idx != largest_idx {
-                    let new_id = next_id.fetch_add(1, Ordering::Relaxed);
-                    for &v in &group {
-                        updates.push((v, new_id));
+            for members in chunk {
+                if members.len() == 2 {
+                    let a = members[0];
+                    let b = members[1];
+                    if same_edge_classes(a, b, class_id, edges, edge_indices) {
+                        kept_classes.push(members.clone());
+                    } else {
+                        let new_id = next_id.fetch_add(1, Ordering::Relaxed);
+                        updates.push((b, new_id));
+                    }
+                    continue;
+                }
+
+                let first = members[0];
+                if members[1..]
+                    .iter()
+                    .all(|&u| same_edge_classes(first, u, class_id, edges, edge_indices))
+                {
+                    kept_classes.push(members.clone());
+                    continue;
+                }
+
+                let mut hashed: Vec<(u64, u32)> = members
+                    .iter()
+                    .map(|&v| (hash_edge_classes(v, class_id, edges, edge_indices), v))
+                    .collect();
+                hashed.sort_unstable_by_key(|&(h, _)| h);
+
+                let mut sub_classes: Vec<Vec<u32>> = Vec::new();
+                let mut i = 0;
+                while i < hashed.len() {
+                    let h = hashed[i].0;
+                    let run_start = i;
+                    while i < hashed.len() && hashed[i].0 == h {
+                        i += 1;
+                    }
+                    let base_len = sub_classes.len();
+                    for &(_, v) in &hashed[run_start..i] {
+                        if let Some(group) = sub_classes[base_len..]
+                            .iter_mut()
+                            .find(|g| same_edge_classes(g[0], v, class_id, edges, edge_indices))
+                        {
+                            group.push(v);
+                        } else {
+                            sub_classes.push(vec![v]);
+                        }
                     }
                 }
-                if group.len() >= 2 {
-                    kept_classes.push(group);
+
+                // Keep the largest sub-class on the existing class ID to minimize writes.
+                let largest_idx = sub_classes
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, g)| g.len())
+                    .map_or(0, |(idx, _)| idx);
+
+                for (idx, group) in sub_classes.into_iter().enumerate() {
+                    if idx != largest_idx {
+                        let new_id = next_id.fetch_add(1, Ordering::Relaxed);
+                        for &v in &group {
+                            updates.push((v, new_id));
+                        }
+                    }
+                    if group.len() >= 2 {
+                        kept_classes.push(group);
+                    }
                 }
             }
 
@@ -1253,6 +1310,7 @@ fn refine_parallel_round(
         return false;
     }
 
+    verbose_timing_phase!("Apply ICF round updates");
     active_classes.clear();
     for result in results {
         for (v, cid) in result.updates {
@@ -1378,6 +1436,7 @@ fn refine_valmari(
     edge_indices: &[u32],
     next_class_id: &mut u32,
 ) {
+    verbose_timing_phase!("Refine ICF Valmari");
     let mut global_to_local = vec![u32::MAX; class_id.len()];
     let mut local_to_global = Vec::new();
     let mut local_groups = Vec::with_capacity(active_classes.len());

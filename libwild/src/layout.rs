@@ -655,6 +655,7 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
     let updates_per_group: Vec<Vec<(usize, usize, SectionResolution)>> = group_layouts
         .par_iter()
         .map(|group| {
+            verbose_timing_phase!("Collect ICF layout updates for group");
             let mut group_updates = Vec::new();
             for (file_idx, file) in group.files.iter().enumerate() {
                 let FileLayout::Object(obj) = file else {
@@ -679,6 +680,10 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
         .par_iter_mut()
         .zip(updates_per_group)
         .for_each(|(group, updates)| {
+            if updates.is_empty() {
+                return;
+            }
+            verbose_timing_phase!("Apply ICF section resolutions for group");
             for (file_idx, sec_idx, leader_res) in updates {
                 if let FileLayout::Object(obj) = &mut group.files[file_idx] {
                     obj.section_resolutions[sec_idx] = leader_res;
@@ -702,6 +707,7 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
         .par_iter()
         .zip(shards.into_par_iter())
         .try_for_each(|(group, (range_start, shard))| -> Result {
+            verbose_timing_phase!("Update ICF symbol resolutions for group");
             for file in &group.files {
                 let FileLayout::Object(obj) = file else {
                     continue;
