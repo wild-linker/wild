@@ -650,9 +650,18 @@ impl OutputSectionId {
         self == FILE_HEADER || P::CUSTOM_PHDR_EXCLUDED_SECTION_IDS.contains(&self)
     }
 
+    /// Note, alignment is ignored for single-part sections.
+    pub(crate) fn part_id<P: Platform>(self, alignment: Alignment) -> PartId {
+        if self.is_regular::<P>() {
+            self.regular_part_id::<P>(alignment)
+        } else {
+            self.base_part_id::<P>()
+        }
+    }
+
     /// Returns the part ID in this section that has the specified alignment. Can only be called for
     /// regular sections.
-    pub(crate) const fn part_id_with_alignment<P: Platform>(self, alignment: Alignment) -> PartId {
+    pub(crate) const fn regular_part_id<P: Platform>(self, alignment: Alignment) -> PartId {
         let Some(regular_offset) = self.0.checked_sub(regular_section_base::<P>().0) else {
             panic!("part_id_with_alignment can only be called for regular sections");
         };
@@ -812,11 +821,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
             false,
         );
 
-        if section_id.is_regular::<P>() {
-            section_id.part_id_with_alignment::<P>(custom.alignment)
-        } else {
-            section_id.base_part_id::<P>()
-        }
+        section_id.part_id::<P>(custom.alignment)
     }
 
     /// Applies `--section-start` / `-Ttext` / `-Tdata` / `-Tbss` overrides to the built-in

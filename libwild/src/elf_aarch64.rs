@@ -624,7 +624,7 @@ impl crate::platform::Arch for ElfAArch64 {
     fn thunk_config() -> Option<crate::platform::ThunkConfig> {
         Some(crate::platform::ThunkConfig {
             primary_function_part_id: const {
-                output_section_id::TEXT.part_id_with_alignment::<Elf64>(Alignment { exponent: 2 })
+                output_section_id::TEXT.regular_part_id::<Elf64>(Alignment { exponent: 2 })
             },
             min_branch_range: MIN_BRANCH_RANGE,
             thunk_size: THUNK_TEMPLATE.len() as u64,

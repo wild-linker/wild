@@ -5321,8 +5321,8 @@ fn write_merged_strings<C: ElfClass>(
             {
                 return;
             }
-            let buffer = buffers
-                .get_mut(section_id.part_id_with_alignment::<elf::Elf<C>>(crate::alignment::MIN));
+            let buffer =
+                buffers.get_mut(section_id.regular_part_id::<elf::Elf<C>>(crate::alignment::MIN));
 
             crate::string_merging::write_merged_strings_to_buffer(merged, buffer);
         }
@@ -5330,9 +5330,8 @@ fn write_merged_strings<C: ElfClass>(
 
     if layout.args().should_write_linker_identity {
         // Write linker identity into .comment section.
-        let comment_buffer = buffers.get_mut(
-            output_section_id::COMMENT.part_id_with_alignment::<elf::Elf<C>>(alignment::MIN),
-        );
+        let comment_buffer = buffers
+            .get_mut(output_section_id::COMMENT.regular_part_id::<elf::Elf<C>>(alignment::MIN));
         comment_buffer
             .split_off_mut(..prelude.identity.len())
             .unwrap()
@@ -5734,7 +5733,7 @@ fn write_compressed_debug_sections<C: ElfClass>(
 
     for (section_id, _section_info) in layout.output_sections.ids_with_info() {
         if let Some(compressed_section) = layout.compressed_debug_sections.get(section_id) {
-            let part_id = section_id.part_id_with_alignment::<elf::Elf<C>>(alignment::MIN);
+            let part_id = section_id.regular_part_id::<elf::Elf<C>>(alignment::MIN);
             let buffer = buffers.get_mut(part_id);
             for chunk in &compressed_section.compressed_chunks {
                 let out = buffer.split_off_mut(..chunk.len()).unwrap();

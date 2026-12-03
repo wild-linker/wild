@@ -4842,7 +4842,7 @@ impl<T: ElfSymbol> platform::Symbol for T {
             output_section_id::BSS
         };
 
-        let part_id = output_section_id.part_id_with_alignment::<Elf<T::Class>>(alignment);
+        let part_id = output_section_id.regular_part_id::<Elf<T::Class>>(alignment);
 
         Some(CommonSymbol { size, part_id })
     }
@@ -8550,7 +8550,7 @@ fn copy_relocation_storage<C: ElfClass>(
 
     Ok(CopyRelocationStorage {
         input_address: symbol.value(),
-        part_id: output_section_id::BSS.part_id_with_alignment::<Elf<C>>(alignment),
+        part_id: output_section_id::BSS.regular_part_id::<Elf<C>>(alignment),
         allocation_size: alignment.align_up(symbol.size()),
     })
 }
