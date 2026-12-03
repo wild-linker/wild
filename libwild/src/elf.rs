@@ -749,6 +749,44 @@ pub(crate) fn symtab_name_for_strtab(raw_name: &[u8]) -> &[u8] {
     raw_name
 }
 
+#[derive(Default)]
+pub(crate) struct SymbolTableSizes {
+    pub(crate) locals: usize,
+    pub(crate) globals: usize,
+    pub(crate) strings: usize,
+}
+
+impl SymbolTableSizes {
+    pub(crate) fn add_symbol(&mut self, name: &[u8], local: bool) {
+        if local {
+            self.locals += 1;
+        } else {
+            self.globals += 1;
+        }
+
+        self.strings += symtab_name_for_strtab(name).len() + 1;
+    }
+
+    pub(crate) fn add_got_plt_symbols(&mut self, name_len: usize, needs_plt: bool) {
+        let count = 1 + usize::from(needs_plt);
+        let name_len = name_len + 4; // "$got" or "$plt" suffix
+        self.locals += count;
+        self.strings += count * (name_len + 1);
+    }
+
+    fn allocate<C: ElfClass>(&self, common: &mut CommonGroupState<Elf<C>>) {
+        common.allocate(
+            part_id::SYMTAB_LOCAL,
+            self.locals as u64 * C::SYMTAB_ENTRY_SIZE,
+        );
+        common.allocate(
+            part_id::SYMTAB_GLOBAL,
+            self.globals as u64 * C::SYMTAB_ENTRY_SIZE,
+        );
+        common.allocate(part_id::STRTAB, self.strings as u64);
+    }
+}
+
 /// Fields that keep same-named input sections from being combined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ElfSectionIdentity {
@@ -2189,16 +2227,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         if symbol_db.args.should_emit_got_plt_syms() && flags.needs_got() {
             let name = symbol_db.symbol_name(symbol_id)?;
             let name = Self::RawSymbolName::parse(name.bytes()).name();
-            let name_len = name.len() + 4; // "$got" or "$plt" suffix
-
-            let entry_size = C::SYMTAB_ENTRY_SIZE;
-            common.allocate(part_id::SYMTAB_LOCAL, entry_size);
-            common.allocate(part_id::STRTAB, name_len as u64 + 1);
-
-            if flags.needs_plt() {
-                common.allocate(part_id::SYMTAB_LOCAL, entry_size);
-                common.allocate(part_id::STRTAB, name_len as u64 + 1);
-            }
+            let mut sizes = SymbolTableSizes::default();
+            sizes.add_got_plt_symbols(name.len(), flags.needs_plt());
+            sizes.allocate(common);
         }
 
         Ok(())
@@ -2289,9 +2320,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         symbol_db: &SymbolDb<'data, Elf<C>>,
         per_symbol_flags: &AtomicPerSymbolFlags,
     ) -> Result {
-        let mut num_locals = 0;
-        let mut num_globals = 0;
-        let mut strings_size = 0;
+        let mut sizes = SymbolTableSizes::default();
+
         for ((sym_index, sym), flags) in state
             .object
             .enumerate_symbols()
@@ -2310,12 +2340,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 // If we've decided to emit the symbol even though it's not referenced (because it's
                 // in a section we're emitting), then make sure we have a resolution for it.
                 flags.fetch_or(ValueFlags::DIRECT);
-                if flags.get().is_symtab_local(sym) {
-                    num_locals += 1;
-                } else {
-                    num_globals += 1;
-                }
-                strings_size += symtab_name_for_strtab(info.name).len() + 1;
+                sizes.add_symbol(info.name, flags.get().is_symtab_local(sym));
             } else if (symbol_db.args.should_output_partial_object || symbol_db.args.emit_relocs)
                 && let Some(info) = SymbolCopyInfo::for_undefined(
                     state.object,
@@ -2326,14 +2351,11 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     &state.section_groups,
                 )
             {
-                num_globals += 1;
-                strings_size += symtab_name_for_strtab(info.name).len() + 1;
+                sizes.add_symbol(info.name, false);
             }
         }
-        let entry_size = C::SYMTAB_ENTRY_SIZE;
-        common.allocate(part_id::SYMTAB_LOCAL, num_locals * entry_size);
-        common.allocate(part_id::SYMTAB_GLOBAL, num_globals * entry_size);
-        common.allocate(part_id::STRTAB, strings_size as u64);
+
+        sizes.allocate(common);
         Ok(())
     }
 
