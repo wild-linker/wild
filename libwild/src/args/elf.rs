@@ -127,7 +127,7 @@ pub struct ElfArgs {
     pub(crate) error_execstack: bool,
     pub(crate) rwx_segment_report: RwxSegmentReport,
     pub(crate) text_relocation_mode: TextRelocationMode,
-    pub(crate) got_plt_syms: bool,
+    got_plt_syms: bool,
     pub(crate) b_symbolic: BSymbolicKind,
     pub(crate) relax: bool,
     pub(crate) fix_cortex_a53_843419: bool,
@@ -2543,7 +2543,7 @@ impl platform::Args for ElfArgs {
     }
 
     fn should_emit_got_plt_syms(&self) -> bool {
-        self.got_plt_syms
+        self.got_plt_syms && !self.should_strip_all()
     }
 
     fn orphan_handling(&self) -> OrphanHandling {

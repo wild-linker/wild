@@ -1,6 +1,9 @@
 use crate::ArchKind;
 use crate::Result;
 use crate::arch::Arch;
+use crate::arch::Class;
+use crate::arch::Class32;
+use crate::arch::Class64;
 use crate::arch::Instruction;
 use crate::arch::Relaxation;
 use crate::arch::RelaxationByteRange;
@@ -14,12 +17,16 @@ use linker_utils::relaxation::RelocationModifier;
 use linker_utils::riscv::RelaxationKind;
 use linker_utils::utils::u32_from_slice;
 use std::fmt::Display;
+use std::marker::PhantomData;
+
+pub(crate) type RiscV64 = RiscV<Class64>;
+pub(crate) type RiscV32 = RiscV<Class32>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct RiscV;
+pub(crate) struct RiscV<C: Class>(PhantomData<C>);
 
-impl Arch for RiscV {
-    type RType = RType;
+impl<C: Class> Arch for RiscV<C> {
+    type RType = RType<C>;
 
     type RelaxationKind = RelaxationKind;
 
@@ -36,7 +43,7 @@ impl Arch for RiscV {
         let mut relax = |relaxation_kind, new_r_type| {
             cb(Relaxation {
                 relaxation_kind,
-                new_r_type: RType(new_r_type),
+                new_r_type: RType(new_r_type, PhantomData),
                 alt_r_type: None,
             });
         };
@@ -105,6 +112,12 @@ impl Arch for RiscV {
 
         let mut instructions = Vec::new();
 
+        let arch_kind = if C::ADDRESS_SIZE == 8 {
+            ArchKind::RiscV64
+        } else {
+            ArchKind::RiscV32
+        };
+
         while offset < range.end {
             if offset as usize + 4 > section_bytes.len() {
                 break;
@@ -112,7 +125,7 @@ impl Arch for RiscV {
             let bytes = &section_bytes[offset as usize..offset as usize + 4];
             let address = section_address + offset;
 
-            let raw_instruction = decode_insn_with_objdump(bytes, address, ArchKind::RiscV64).ok();
+            let raw_instruction = decode_insn_with_objdump(bytes, address, arch_kind).ok();
 
             instructions.push(crate::arch::Instruction {
                 raw_instruction,
@@ -135,9 +148,10 @@ impl Arch for RiscV {
     }
 
     fn should_chain_relocations(chain_prefix: &[Self::RType]) -> bool {
-        CHAINS
-            .iter()
-            .any(|full_chain| full_chain.starts_with(chain_prefix))
+        CHAINS.iter().any(|full_chain| {
+            full_chain.len() >= chain_prefix.len()
+                && full_chain.iter().zip(chain_prefix).all(|(a, b)| *a == b.0)
+        })
     }
 
     fn get_relocation_base_mask(_relocation_info: &RelocationKindInfo) -> u64 {
@@ -151,7 +165,7 @@ impl Arch for RiscV {
     }
 
     fn is_complete_chain(chain: impl Iterator<Item = Self::RType>) -> bool {
-        let chain = chain.collect_vec();
+        let chain = chain.map(|r| r.0).collect_vec();
         for candidate in CHAINS {
             if candidate.starts_with(&chain) && *candidate != chain {
                 return false;
@@ -159,19 +173,19 @@ impl Arch for RiscV {
         }
 
         // Most RISC-V relocations that have HI/LO in their name can't be used by themselves
-        const NOT_IN_ISOLATION: &[RType] = &[
-            RType(object::elf::R_RISCV_PCREL_HI20),
-            RType(object::elf::R_RISCV_PCREL_LO12_I),
-            RType(object::elf::R_RISCV_PCREL_LO12_S),
-            RType(object::elf::R_RISCV_HI20),
-            RType(object::elf::R_RISCV_LO12_I),
-            RType(object::elf::R_RISCV_LO12_S),
-            RType(object::elf::R_RISCV_GOT_HI20),
-            RType(object::elf::R_RISCV_TLS_GOT_HI20),
-            RType(object::elf::R_RISCV_TLS_GD_HI20),
-            RType(object::elf::R_RISCV_TPREL_HI20),
-            RType(object::elf::R_RISCV_TPREL_LO12_I),
-            RType(object::elf::R_RISCV_TPREL_LO12_S),
+        const NOT_IN_ISOLATION: &[object::elf::RelocationType] = &[
+            object::elf::R_RISCV_PCREL_HI20,
+            object::elf::R_RISCV_PCREL_LO12_I,
+            object::elf::R_RISCV_PCREL_LO12_S,
+            object::elf::R_RISCV_HI20,
+            object::elf::R_RISCV_LO12_I,
+            object::elf::R_RISCV_LO12_S,
+            object::elf::R_RISCV_GOT_HI20,
+            object::elf::R_RISCV_TLS_GOT_HI20,
+            object::elf::R_RISCV_TLS_GD_HI20,
+            object::elf::R_RISCV_TPREL_HI20,
+            object::elf::R_RISCV_TPREL_LO12_I,
+            object::elf::R_RISCV_TPREL_LO12_S,
         ];
 
         match chain.as_slice() {
@@ -186,34 +200,28 @@ impl Arch for RiscV {
 }
 
 // Common RISC-V relocation chains
-const CHAINS: &[&[RType]] = &[
+const CHAINS: &[&[object::elf::RelocationType]] = &[
     // PC-relative addressing
     &[
-        RType(object::elf::R_RISCV_PCREL_HI20),
-        RType(object::elf::R_RISCV_PCREL_LO12_I),
+        object::elf::R_RISCV_PCREL_HI20,
+        object::elf::R_RISCV_PCREL_LO12_I,
     ],
     &[
-        RType(object::elf::R_RISCV_PCREL_HI20),
-        RType(object::elf::R_RISCV_PCREL_LO12_S),
+        object::elf::R_RISCV_PCREL_HI20,
+        object::elf::R_RISCV_PCREL_LO12_S,
     ],
     // Absolute addressing
-    &[
-        RType(object::elf::R_RISCV_HI20),
-        RType(object::elf::R_RISCV_LO12_I),
-    ],
-    &[
-        RType(object::elf::R_RISCV_HI20),
-        RType(object::elf::R_RISCV_LO12_S),
-    ],
+    &[object::elf::R_RISCV_HI20, object::elf::R_RISCV_LO12_I],
+    &[object::elf::R_RISCV_HI20, object::elf::R_RISCV_LO12_S],
     // GOT access
     &[
-        RType(object::elf::R_RISCV_GOT_HI20),
-        RType(object::elf::R_RISCV_PCREL_LO12_I),
+        object::elf::R_RISCV_GOT_HI20,
+        object::elf::R_RISCV_PCREL_LO12_I,
     ],
     // TLS
     &[
-        RType(object::elf::R_RISCV_TPREL_HI20),
-        RType(object::elf::R_RISCV_PCREL_LO12_I),
+        object::elf::R_RISCV_TPREL_HI20,
+        object::elf::R_RISCV_PCREL_LO12_I,
     ],
 ];
 
@@ -271,15 +279,19 @@ fn decode_plt_entry_riscv(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RType(object::elf::RelocationType);
+pub(crate) struct RType<C: Class>(object::elf::RelocationType, PhantomData<C>);
 
-impl crate::arch::RType for RType {
+impl<C: Class> crate::arch::RType for RType<C> {
     fn from_raw(raw: object::elf::RelocationType) -> Self {
-        RType(raw)
+        RType(raw, PhantomData)
     }
 
     fn from_dynamic_relocation_kind(kind: DynamicRelocationKind) -> Self {
-        Self::from_raw(kind.riscv64_r_type())
+        Self::from_raw(match C::ADDRESS_SIZE {
+            8 => kind.riscv64_r_type(),
+            4 => kind.riscv32_r_type(),
+            other => unreachable!("Unsupported RISC-V address size: {other}"),
+        })
     }
 
     fn opt_relocation_info(self) -> Option<RelocationKindInfo> {
@@ -295,7 +307,7 @@ impl crate::arch::RType for RType {
     }
 }
 
-impl Display for RType {
+impl<C: Class> Display for RType<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Display::fmt(&riscv_rel_type_to_string(self.0), f)
     }

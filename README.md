@@ -39,7 +39,7 @@ The following platforms / architectures are currently supported:
 
 * x86-64 on Linux
 * AArch64 (ARM64) on Linux
-* RISC-V (riscv64gc) on Linux
+* RISC-V (riscv64gc and riscv32gc) on Linux
 * LoongArch64 on Linux
 * PPC64LE on Linux (initial support)
 * WebAssembly (wasm32)

@@ -309,6 +309,12 @@
 //! TestHardLinks:{bool} Relink Wild's output after changing some bytes and creating a hard link.
 //! Verify that the hard linked alias isn't changed and the output is replaced.
 //!
+//! TestRunningOutput:{bool} Relink Wild's output while its previous executable is running. The
+//! executable must wait for stdin EOF when argc > 1, then exit with code 42. Checks that
+//! --update-in-place fails without changing the output, and that normal relinking replaces the
+//! inode, preserving its old contents and the running process. Requires native ELF execution on
+//! Linux.
+//!
 //! TestOutputToDevNull:{bool} Output via a temporary symlink to /dev/null and verify that the
 //! symlink is preserved.
 //!
@@ -1674,7 +1680,6 @@ impl Architecture {
     fn triple_arch(self) -> String {
         match self {
             Architecture::Ppc64 => "powerpc64le".to_owned(),
-            Architecture::RiscV32 => "riscv64".to_owned(),
             _ => self.to_string(),
         }
     }
@@ -1747,6 +1752,18 @@ impl Architecture {
                 }
             })
             .collect()
+    }
+
+    fn requires_gcc_install_dir(self) -> Option<PathBuf> {
+        if self != Architecture::RiscV32 {
+            return None;
+        }
+        std::fs::read_dir(format!("/usr/lib/gcc/{}", self.cross_triplet()))
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .max()
     }
 
     fn parse(name: &str) -> Result<Architecture> {
@@ -1904,6 +1921,7 @@ struct Config {
     requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
+    test_running_output: bool,
     test_output_to_dev_null: bool,
     test_relink_after_run: bool,
     test_only_keep_debug: bool,
@@ -2336,6 +2354,7 @@ impl Config {
             && !self.should_error
             && !self.test_update_in_place
             && !self.test_hard_links
+            && !self.test_running_output
             && !self.test_output_to_dev_null
             && !self.test_only_keep_debug
             && self.expect_stderr.is_empty()
@@ -2858,15 +2877,8 @@ impl ArgumentSet {
         }
     }
 
-    fn default_for_compiling(platform: PlatformKind, arch: Architecture) -> Self {
-        match (platform, arch) {
-            // We use the riscv64 compiler to compile for riscv32 as well, so explicitly set the
-            // architecture/abi.
-            (PlatformKind::Elf, Architecture::RiscV32) => Self {
-                args: vec!["-march=rv32gc".to_owned(), "-mabi=ilp32d".to_owned()],
-            },
-            _ => Self { args: Vec::new() },
-        }
+    fn default_for_compiling() -> Self {
+        Self { args: Vec::new() }
     }
 
     fn empty() -> Self {
@@ -2896,8 +2908,8 @@ impl Config {
             linker_args: platform.default_args_for_linking(),
             post_linker_args: ArgumentSet::empty(),
             linker_so_args: ArgumentSet::empty(),
-            compiler_args: ArgumentSet::default_for_compiling(platform, arch),
-            compiler_so_args: ArgumentSet::default_for_compiling(platform, arch),
+            compiler_args: ArgumentSet::default_for_compiling(),
+            compiler_so_args: ArgumentSet::default_for_compiling(),
             wild_extra_linker_args: ArgumentSet::empty(),
             linker_env: Default::default(),
             linker_working_directory: None,
@@ -2937,6 +2949,7 @@ impl Config {
             requires_rust_musl: false,
             test_update_in_place: false,
             test_hard_links: false,
+            test_running_output: false,
             test_output_to_dev_null: false,
             test_relink_after_run: false,
             test_only_keep_debug: false,
@@ -3814,6 +3827,9 @@ fn process_directive(
         "TestHardLinks" => {
             config.test_hard_links = arg.parse()?;
         }
+        "TestRunningOutput" => {
+            config.test_running_output = arg.parse()?;
+        }
         "TestOutputToDevNull" => {
             config.test_output_to_dev_null = arg.parse()?;
         }
@@ -3904,6 +3920,11 @@ impl ProgramInputs {
             self.run_hard_links_test(&inputs, config, cross_arch, &link_output)?;
         }
 
+        #[cfg(target_os = "linux")]
+        if config.test_running_output && linker.is_wild() {
+            self.run_running_output_test(&inputs, config, cross_arch, &link_output)?;
+        }
+
         if config.test_only_keep_debug && linker.is_wild() {
             self.run_only_keep_debug_test(&inputs, config, cross_arch, &link_output)?;
         }
@@ -3963,6 +3984,85 @@ impl ProgramInputs {
         );
 
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_running_output_test(
+        &self,
+        inputs: &[LinkerInput],
+        config: &Config,
+        cross_arch: Option<Architecture>,
+        reference_output: &LinkOutput,
+    ) -> Result {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = &reference_output.binary;
+        let mut original = std::fs::File::open(path)?;
+        let before = original.metadata()?;
+        let previous = std::fs::read(path)?;
+
+        let mut child = spawn_with_retry(
+            Command::new(path)
+                .arg("wait-for-eof")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            TEST_BINARY_TIMEOUT,
+        )?;
+
+        let result = (|| -> Result {
+            let mut strict = reference_output.command.clone();
+            strict
+                .command
+                .arg(strict.invocation_mode.format_arg("--update-in-place"));
+            let mut strict_config = config.clone();
+            strict_config.should_error = true;
+            strict_config
+                .expect_stderr
+                .push(ErrorMatcher::new("Text file busy")?);
+            strict.run(&strict_config)?;
+            let after = std::fs::metadata(path)?;
+
+            ensure!(
+                (before.dev(), before.ino()) == (after.dev(), after.ino())
+                    && std::fs::read(path)? == previous,
+                "Rejected --update-in-place changed the running output"
+            );
+
+            let relinked = Linker::Wild.link(self.name(), inputs, config, cross_arch)?;
+            let after = std::fs::metadata(&relinked.binary)?;
+            ensure!(
+                (before.dev(), before.ino()) != (after.dev(), after.ino()),
+                "Relinking a running executable did not replace its inode"
+            );
+
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+
+            ensure!(
+                bytes == previous,
+                "Relinking changed the running output's contents"
+            );
+
+            ensure!(
+                std::fs::read(&relinked.binary)? == previous,
+                "Relinking changed the new output's contents"
+            );
+
+            drop(child.stdin.take());
+            let status = wait_for_child(&mut child, config.test_config.test_binary_timeout)?
+                .context("Previous output ran for too long")?;
+
+            ensure!(
+                status.code() == Some(EXIT_SUCCESS),
+                "Previous output changed behavior: {status}"
+            );
+            Ok(())
+        })();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        result
     }
 
     fn run_update_in_place_test(
@@ -5161,9 +5261,14 @@ fn add_cross_args(
         command.arg(format!("--target={target}"));
 
         // Debian sets sysroot to `/` and uses real paths for libraries in linker scripts.
-        // So using real sysroot path breaks linking.
-        if !is_host_debian_based() {
+        // So using real sysroot path breaks linking. Bootlin's riscv32 sysroot uses
+        // sysroot-relative paths, so it requires `--sysroot`.
+        if !is_host_debian_based() || arch == Architecture::RiscV32 {
             command.arg(format!("--sysroot={}", arch.get_cross_sysroot_path()));
+        }
+
+        if let Some(gcc_dir) = arch.requires_gcc_install_dir() {
+            command.arg(format!("--gcc-install-dir={}", gcc_dir.display()));
         }
     }
 }
@@ -9211,7 +9316,10 @@ where
         }
 
         // Check assertions not related to sections.
-        if let Some(expected_address) = exp.assertions.absolute_address {
+        if let Some(mut expected_address) = exp.assertions.absolute_address {
+            if !obj.is_64() {
+                expected_address &= u64::from(u32::MAX);
+            }
             let actual_address = address;
             if expected_address != actual_address {
                 bail!(
@@ -9730,6 +9838,15 @@ fn create_diff_config(config: &Config, files: Vec<PathBuf>) -> Result<linker_dif
     diff_config
         .ignore
         .extend(config.test_config.diff_ignore.iter().cloned());
+    if config.platform == PlatformKind::Wasm
+        && config
+            .test_src_dir
+            .join(format!("{}.wat", config.test_name))
+            .exists()
+    {
+        // `.wat` tests pass `--export-all` to `wasm-ld` but not Wild.
+        diff_config.ignore.push("wasm.export.missing.*".to_owned());
+    }
     diff_config
         .equiv
         .extend(config.section_equiv.iter().cloned());
@@ -10452,6 +10569,15 @@ fn verify_platform_requirements(
     cross_arch: Option<Architecture>,
     src_path: &Path,
 ) -> Result {
+    if config.test_running_output {
+        ensure!(
+            cfg!(target_os = "linux")
+                && config.platform == PlatformKind::Elf
+                && cross_arch.is_none(),
+            "TestRunningOutput requires native ELF execution on Linux"
+        );
+    }
+
     if config.requires_transparent_huge_pages {
         ensure!(
             cfg!(target_os = "linux")
@@ -10745,7 +10871,7 @@ impl PlatformKind {
     }
 
     fn diff_supported(self) -> bool {
-        [PlatformKind::Elf, PlatformKind::MachO].contains(&self)
+        [PlatformKind::Elf, PlatformKind::MachO, PlatformKind::Wasm].contains(&self)
     }
 
     fn linker_catalog(self) -> Result<LinkerCatalog> {
@@ -10776,15 +10902,6 @@ impl PlatformKind {
     }
 
     fn default_architectures(self) -> Vec<Architecture> {
-        if self == PlatformKind::Elf {
-            // TODO: disable running tests on riscv32 by default for now, until sufficient support
-            // for it exists.
-            return ALL_ARCHITECTURES
-                .iter()
-                .copied()
-                .filter(|&arch| arch != Architecture::RiscV32)
-                .collect();
-        }
         self.supported_architectures().to_owned()
     }
 
