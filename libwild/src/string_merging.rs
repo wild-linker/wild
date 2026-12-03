@@ -1052,16 +1052,9 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
     }
 
     if !symbol_has_name && addend != 0 {
-        let new_offset = input_offset
+        input_offset = input_offset
             .checked_add_signed(addend)
             .with_context(|| format_merge_string_oob(object, section_index, addend as u64))?;
-        let section_size = object.section_size(object.section(section_index)?)?;
-        if new_offset > section_size {
-            bail!(
-                "Merge-string offset {new_offset:#x} is outside its input section of size {section_size:#x}"
-            );
-        }
-        input_offset = new_offset;
     }
 
     let part_id = section_part_ids[input_section_id.as_usize()];

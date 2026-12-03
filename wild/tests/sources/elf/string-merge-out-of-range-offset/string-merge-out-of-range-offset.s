@@ -1,6 +1,5 @@
-// A reference to a string-merge section via its section symbol with an addend outside the section
-// must be rejected. GNU ld exits 0 on this input, so we don't compare against
-// it.
+// A reference to a string-merge section via its section symbol with an addend that takes the
+// offset outside the section must be rejected rather than searching backwards forever.
 //#Arch:x86_64
 //#ReferenceLinkers:lld
 //#LinkArgs:-no-pie
