@@ -1104,7 +1104,7 @@ impl platform::Symbol for SymtabEntry {
         let alignment = Alignment::new(self.value().next_power_of_two().min(32)).unwrap();
         let size = alignment.align_up(self.value());
         let output_section_id = output_section_id::BSS;
-        let part_id = output_section_id.part_id_with_alignment::<Coff>(alignment);
+        let part_id = output_section_id.regular_part_id::<Coff>(alignment);
 
         Some(CommonSymbol { size, part_id })
     }

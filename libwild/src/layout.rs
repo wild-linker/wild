@@ -3746,7 +3746,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         {
             // Allocate space to store the identity of the linker in the .comment section.
             common.allocate(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -3843,7 +3843,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 common.allocate(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }
@@ -4243,7 +4243,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             && let Some(comment_section_id) = P::COMMENT_SECTION_ID
         {
             memory_offsets.increment(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -4251,7 +4251,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         resources.merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 memory_offsets.increment(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }

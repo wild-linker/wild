@@ -1003,11 +1003,7 @@ fn assign_section_ids<'data, P: Platform>(
                             false,
                         );
 
-                        let rela_part_id = if section_id.is_regular::<P>() {
-                            section_id.part_id_with_alignment::<P>(custom.alignment)
-                        } else {
-                            section_id.base_part_id::<P>()
-                        };
+                        let rela_part_id = section_id.part_id::<P>(custom.alignment);
 
                         obj_part_ids[custom.index.as_usize()] = rela_part_id;
                     } else {
@@ -1146,7 +1142,7 @@ fn assign_section_ids_partial<'data, P: Platform>(
                     buckets[hash as usize % num_buckets].push((
                         PreHashed::new(custom.identity, hash),
                         object.section_id_range.input_to_id(custom.index.into()),
-                        singletons_id.part_id_with_alignment::<P>(custom.alignment),
+                        singletons_id.regular_part_id::<P>(custom.alignment),
                     ));
                 }
             }
@@ -1189,7 +1185,7 @@ fn assign_section_ids_partial<'data, P: Platform>(
                 let obj_part_ids = &mut section_part_ids[object.section_id_range.as_usize()];
                 for custom in &object.custom_sections {
                     let part_id = &mut obj_part_ids[custom.index.as_usize()];
-                    if *part_id != singletons_id.part_id_with_alignment::<P>(custom.alignment) {
+                    if *part_id != singletons_id.regular_part_id::<P>(custom.alignment) {
                         *part_id = output_sections.get_or_create_custom_section_part(args, custom);
                     }
                 }
@@ -1626,7 +1622,7 @@ fn apply_init_fini_secondaries<'data, P: Platform>(
 
         let sid =
             output_sections.get_or_create_init_fini_secondary(d.primary, d.priority, d.alignment);
-        section_part_ids[d.index.as_usize()] = sid.part_id_with_alignment::<P>(d.alignment);
+        section_part_ids[d.index.as_usize()] = sid.regular_part_id::<P>(d.alignment);
     }
 }
 
@@ -1794,13 +1790,7 @@ fn resolve_section<'data, P: Platform>(
 
     match rule_outcome {
         SectionRuleOutcome::Section(output_info) => {
-            part_id = if output_info.section_id.is_regular::<P>() {
-                output_info
-                    .section_id
-                    .part_id_with_alignment::<P>(alignment)
-            } else {
-                output_info.section_id.base_part_id::<P>()
-            };
+            part_id = output_info.section_id.part_id::<P>(alignment);
 
             must_load |= output_info.must_keep;
 
@@ -1810,13 +1800,7 @@ fn resolve_section<'data, P: Platform>(
                 && (output_info.sorted || args.sort_sections_by_name());
         }
         SectionRuleOutcome::SortedSection(output_info) => {
-            part_id = if output_info.section_id.is_regular::<P>() {
-                output_info
-                    .section_id
-                    .part_id_with_alignment::<P>(alignment)
-            } else {
-                output_info.section_id.base_part_id::<P>()
-            };
+            part_id = output_info.section_id.part_id::<P>(alignment);
             if let Some(priority) = P::init_section_priority(section_name) {
                 obj.init_fini_sections.push(InitFiniSectionDetail {
                     index: input_section_index.into(),
