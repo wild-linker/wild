@@ -257,11 +257,22 @@ impl SectionRuleOutcome {
     }
 }
 
+/// How the input sections that a rule matches are ordered within their output section.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SectionSort {
+    #[default]
+    None,
+    /// By section name.
+    ByName,
+    /// By section name, then archive member name.
+    ByNameAndArchiveMember,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SectionOutputInfo {
     pub(crate) section_id: OutputSectionId,
     pub(crate) must_keep: bool,
-    pub(crate) sorted: bool,
+    pub(crate) sort: SectionSort,
 }
 
 impl SectionOutputInfo {
@@ -269,7 +280,7 @@ impl SectionOutputInfo {
         Self {
             section_id,
             must_keep: false,
-            sorted: false,
+            sort: SectionSort::None,
         }
     }
 
@@ -277,7 +288,7 @@ impl SectionOutputInfo {
         Self {
             section_id,
             must_keep: true,
-            sorted: false,
+            sort: SectionSort::None,
         }
     }
 }
@@ -477,7 +488,11 @@ impl<'data> LayoutRulesBuilder<'data> {
                                             let output_info = SectionOutputInfo {
                                                 section_id,
                                                 must_keep: matcher.must_keep,
-                                                sorted: pattern.sorted,
+                                                sort: if pattern.sorted {
+                                                    SectionSort::ByName
+                                                } else {
+                                                    SectionSort::None
+                                                },
                                             };
 
                                             let outcome = SectionRuleOutcome::section_rule_from_id::<
@@ -977,7 +992,7 @@ fn test_section_mapping() {
         SectionRuleOutcome::Section(SectionOutputInfo {
             section_id: crate::elf::output_section_id::COMMENT,
             must_keep: true,
-            sorted: false,
+            sort: SectionSort::None,
         })
     );
 }
