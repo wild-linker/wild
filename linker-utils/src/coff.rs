@@ -10,6 +10,8 @@ pub mod secnames {
     pub const DATA_SECTION_NAME: &[u8] = DATA_SECTION_NAME_STR.as_bytes();
     pub const BSS_SECTION_NAME_STR: &str = ".bss";
     pub const BSS_SECTION_NAME: &[u8] = BSS_SECTION_NAME_STR.as_bytes();
+    pub const IDATA_SECTION_NAME_STR: &str = ".idata";
+    pub const IDATA_SECTION_NAME: &[u8] = IDATA_SECTION_NAME_STR.as_bytes();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

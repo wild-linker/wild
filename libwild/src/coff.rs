@@ -17,6 +17,7 @@ use crate::layout_rules;
 use crate::layout_rules::SectionKind;
 use crate::layout_rules::SectionRule;
 use crate::layout_rules::SectionRuleOutcome;
+use crate::layout_rules::SectionSort;
 use crate::output_section_id::OutputOrderBuilder;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::OutputSections;
@@ -45,6 +46,7 @@ use crate::value_flags::ValueFlags;
 use linker_utils::coff::RelocationKindInfo;
 use linker_utils::coff::secnames::BSS_SECTION_NAME;
 use linker_utils::coff::secnames::DATA_SECTION_NAME;
+use linker_utils::coff::secnames::IDATA_SECTION_NAME;
 use linker_utils::coff::secnames::RDATA_SECTION_NAME;
 use linker_utils::coff::secnames::TEXT_SECTION_NAME;
 use object::LittleEndian;
@@ -129,6 +131,7 @@ enum RegularSectionId {
     Rdata,
     Data,
     Bss,
+    Idata,
 
     // Must be last.
     Count,
@@ -166,6 +169,7 @@ pub(crate) mod output_section_id {
     pub(crate) const RDATA: OutputSectionId = RegularSectionId::Rdata.output_section_id();
     pub(crate) const DATA: OutputSectionId = RegularSectionId::Data.output_section_id();
     pub(crate) const BSS: OutputSectionId = RegularSectionId::Bss.output_section_id();
+    pub(crate) const IDATA: OutputSectionId = RegularSectionId::Idata.output_section_id();
 }
 
 #[derive(derive_more::Debug)]
@@ -742,6 +746,7 @@ impl Platform for Coff {
         builder.add_sections(&custom.data);
         builder.add_section(output_section_id::BSS);
         builder.add_sections(&custom.bss);
+        builder.add_section(output_section_id::IDATA);
         builder.add_sections(&custom.nonalloc);
         builder.add_sections(&custom.tbss);
         builder.add_sections(&custom.tdata);
@@ -1384,6 +1389,12 @@ impl Coff {
                 .with(object::pe::IMAGE_SCN_MEM_WRITE),
             ..Self::DEFAULT_DEFS
         };
+        defs[output_section_id::IDATA.as_usize()] = BuiltInSectionDetails {
+            kind: Self::primary_section(IDATA_SECTION_NAME),
+            section_flags: object::pe::IMAGE_SCN_MEM_READ
+                .with(object::pe::IMAGE_SCN_CNT_INITIALIZED_DATA),
+            ..Self::DEFAULT_DEFS
+        };
 
         defs
     };
@@ -1409,6 +1420,15 @@ const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
     // Unlike BFD, LLD merges them into RDATA for tighter packing (by avoiding .CRT section), we
     // follow that.
     SectionRule::prefix_section_sort(".CRT$".as_bytes(), output_section_id::RDATA),
+    // TODO: Merge with rdata like LLD does
+    SectionRule::prefix(
+        b".idata$",
+        SectionRuleOutcome::SortedSection(crate::layout_rules::SectionOutputInfo {
+            section_id: output_section_id::IDATA,
+            must_keep: true,
+            sort: SectionSort::ByNameAndArchiveMember,
+        }),
+    ),
 ];
 
 const LINKER_MANAGED_SECTION_RULES: &[SectionRule<'static>] =
@@ -1423,7 +1443,7 @@ fn init_priority(name: &[u8]) -> Option<u32> {
 }
 
 pub(crate) fn parse_priority_suffix(suffix: &[u8]) -> Option<u32> {
-    if suffix.is_empty() || !suffix.iter().all(|b| b.is_ascii_alphabetic()) {
+    if suffix.is_empty() {
         return None;
     }
 
