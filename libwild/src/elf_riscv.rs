@@ -372,6 +372,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 emit_relocs,
                 rvc,
             ),
+            RelocationList::Rel(_) => unreachable!(),
         }
     }
 
@@ -388,6 +389,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 crel_iter.flatten().map(ElfCrel::new),
                 existing_deltas,
             ),
+            RelocationList::Rel(_) => unreachable!(),
         }
     }
 
@@ -475,7 +477,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
-                let addend = rel.addend() as u64;
+                let addend = rel.addend(section_bytes) as u64;
                 let input_offset = rel.offset();
                 if addend == 0 || existing_deltas.is_some_and(|d| d.has_delta_at(input_offset)) {
                     prev_call = None;
@@ -525,7 +527,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
             object::elf::R_RISCV_HI20 => {
                 prev_hi20 = rel
                     .symbol()
-                    .map(|sym_idx| (rel.offset(), sym_idx, rel.addend()));
+                    .map(|sym_idx| (rel.offset(), sym_idx, rel.addend(section_bytes)));
                 prev_call = None;
                 prev_lo12 = None;
             }

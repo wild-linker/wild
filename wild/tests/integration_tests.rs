@@ -7570,7 +7570,15 @@ impl Assertions {
             };
             let mut actual = Vec::new();
             let mut found = false;
-            for (offset, reloc) in section.relocations() {
+            let is_dyn_reloc_section =
+                matches!(expected.section_name.as_str(), ".rel.dyn" | ".rela.dyn");
+            let relocs: Box<dyn Iterator<Item = (u64, object::Relocation)>> =
+                if is_dyn_reloc_section {
+                    Box::new(obj.dynamic_relocations().into_iter().flatten())
+                } else {
+                    Box::new(section.relocations())
+                };
+            for (offset, reloc) in relocs {
                 let target_name = match reloc.target() {
                     object::RelocationTarget::Symbol(sym_idx) => {
                         let symbol = obj.symbol_by_index(sym_idx)?;
@@ -7585,6 +7593,7 @@ impl Assertions {
                             symbol.name()?
                         }
                     }
+                    object::RelocationTarget::Absolute => "",
                     _ => continue,
                 };
 

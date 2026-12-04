@@ -97,6 +97,33 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// Whether the first reserved GOT header entry holds the address of the `.dynamic` section.
     const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = false;
 
+    /// Default ELF relocation section type (`sht::RELA` or `sht::REL`).
+    const DEFAULT_RELOCATION_TYPE: linker_utils::elf::SectionType = linker_utils::elf::sht::RELA;
+
+    fn plt_rel_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_PLT
+        } else {
+            crate::elf::part_id::RELA_PLT
+        }
+    }
+
+    fn dyn_rel_relative_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_DYN_RELATIVE
+        } else {
+            crate::elf::part_id::RELA_DYN_RELATIVE
+        }
+    }
+
+    fn dyn_rel_general_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_DYN_GENERAL
+        } else {
+            crate::elf::part_id::RELA_DYN_GENERAL
+        }
+    }
+
     /// Returns the identifier to be written into the output file that identifies the file as
     /// belonging to this architecture. e.g. for ELF, this is the header magic for the architecture.
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier;
@@ -702,14 +729,14 @@ pub(crate) trait Platform:
     ) {
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: Arch<Platform = Self>>(
         _prelude: &mut layout::PreludeLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
         _resources: &layout::GraphResources<'data, 'scope, Self>,
     ) {
     }
 
-    fn finalise_sizes_dynamic<'data>(
+    fn finalise_sizes_dynamic<'data, A: Arch<Platform = Self>>(
         _object: &mut layout::DynamicLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
     ) -> Result {
@@ -1120,7 +1147,7 @@ pub(crate) trait Platform:
         Ok(())
     }
 
-    fn allocate_resolution(
+    fn allocate_resolution<A: Arch<Platform = Self>>(
         _flags: ValueFlags,
         _mem_sizes: &mut OutputSectionPartMap<u64>,
         _output_kind: OutputKind,
@@ -1676,6 +1703,10 @@ pub(crate) trait SectionHeader: std::fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    fn is_rel(&self) -> bool {
+        false
+    }
+
     fn is_crel(&self) -> bool {
         false
     }
@@ -1798,7 +1829,11 @@ pub(crate) trait Relocation: Send + Sync + Copy + 'static {
 
     fn offset(&self) -> u64;
 
-    fn addend(&self) -> i64;
+    fn addend(&self, section_bytes: &[u8]) -> i64 {
+        self.addend_at_offset(section_bytes, self.offset())
+    }
+
+    fn addend_at_offset(&self, section_bytes: &[u8], offset: u64) -> i64;
 }
 
 pub(crate) trait RelocationSequence<'data> {
