@@ -3506,115 +3506,6 @@ fn record_debug_relocations<C: ElfClass>(
         .fetch_add(relocation_count as u64, Relaxed);
 }
 
-#[cfg(test)]
-mod debug_relocation_shard_tests {
-    use super::DebugRelocationShardRange;
-    use super::debug_relocation_shard_ranges_parallel;
-
-    #[test]
-    fn preflight_splits_sorted_non_overlapping_relocations() {
-        let offsets = [0, 4, 8, 12, 16, 20, 24, 28];
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            32,
-            4,
-            |index| offsets[index],
-            |_| Ok(4),
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            ranges,
-            [
-                DebugRelocationShardRange {
-                    relocations: 0..2,
-                    output: 0..8,
-                },
-                DebugRelocationShardRange {
-                    relocations: 2..4,
-                    output: 8..16,
-                },
-                DebugRelocationShardRange {
-                    relocations: 4..6,
-                    output: 16..24,
-                },
-                DebugRelocationShardRange {
-                    relocations: 6..8,
-                    output: 24..32,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn preflight_rejects_unsorted_or_overlapping_ranges() {
-        for offsets in [[0, 8, 4, 12], [0, 4, 12, 8], [0, 4, 12, 20], [0, 4, 8, 14]] {
-            assert!(
-                debug_relocation_shard_ranges_parallel(
-                    offsets.len(),
-                    16,
-                    2,
-                    |index| offsets[index],
-                    |_| Ok(4),
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
-
-        let crossing_boundary = [0, 4, 8, 12];
-        assert!(
-            debug_relocation_shard_ranges_parallel(
-                crossing_boundary.len(),
-                16,
-                2,
-                |index| crossing_boundary[index],
-                |index| Ok(if index == 1 { 8 } else { 4 }),
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn preflight_falls_back_when_relocation_size_cannot_be_decoded() {
-        let offsets = [0, 4, 8, 12];
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            16,
-            2,
-            |index| offsets[index],
-            |_| Err(crate::error::Error::with_message("malformed relocation")),
-        )
-        .unwrap();
-
-        assert!(ranges.is_none());
-    }
-
-    #[test]
-    fn preflight_only_decodes_boundary_tail_relocation_sizes() {
-        let offsets = (0..32).map(|index| index * 4).collect::<Vec<_>>();
-        let size_queries = std::sync::atomic::AtomicUsize::new(0);
-
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            128,
-            4,
-            |index| offsets[index],
-            |_| {
-                size_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(4)
-            },
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(ranges.len(), 4);
-        assert_eq!(size_queries.load(std::sync::atomic::Ordering::Relaxed), 12);
-    }
-}
-
 fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     eh_frame_section_index: object::SectionIndex,
@@ -7980,5 +7871,114 @@ fn fill_section_padding<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         }
     } else {
         A::fill_section_padding(padding, section_info.section_attributes.flags);
+    }
+}
+
+#[cfg(test)]
+mod debug_relocation_shard_tests {
+    use super::DebugRelocationShardRange;
+    use super::debug_relocation_shard_ranges_parallel;
+
+    #[test]
+    fn preflight_splits_sorted_non_overlapping_relocations() {
+        let offsets = [0, 4, 8, 12, 16, 20, 24, 28];
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            32,
+            4,
+            |index| offsets[index],
+            |_| Ok(4),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            ranges,
+            [
+                DebugRelocationShardRange {
+                    relocations: 0..2,
+                    output: 0..8,
+                },
+                DebugRelocationShardRange {
+                    relocations: 2..4,
+                    output: 8..16,
+                },
+                DebugRelocationShardRange {
+                    relocations: 4..6,
+                    output: 16..24,
+                },
+                DebugRelocationShardRange {
+                    relocations: 6..8,
+                    output: 24..32,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_unsorted_or_overlapping_ranges() {
+        for offsets in [[0, 8, 4, 12], [0, 4, 12, 8], [0, 4, 12, 20], [0, 4, 8, 14]] {
+            assert!(
+                debug_relocation_shard_ranges_parallel(
+                    offsets.len(),
+                    16,
+                    2,
+                    |index| offsets[index],
+                    |_| Ok(4),
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        let crossing_boundary = [0, 4, 8, 12];
+        assert!(
+            debug_relocation_shard_ranges_parallel(
+                crossing_boundary.len(),
+                16,
+                2,
+                |index| crossing_boundary[index],
+                |index| Ok(if index == 1 { 8 } else { 4 }),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn preflight_falls_back_when_relocation_size_cannot_be_decoded() {
+        let offsets = [0, 4, 8, 12];
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            16,
+            2,
+            |index| offsets[index],
+            |_| Err(crate::error::Error::with_message("malformed relocation")),
+        )
+        .unwrap();
+
+        assert!(ranges.is_none());
+    }
+
+    #[test]
+    fn preflight_only_decodes_boundary_tail_relocation_sizes() {
+        let offsets = (0..32).map(|index| index * 4).collect::<Vec<_>>();
+        let size_queries = std::sync::atomic::AtomicUsize::new(0);
+
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            128,
+            4,
+            |index| offsets[index],
+            |_| {
+                size_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(4)
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(size_queries.load(std::sync::atomic::Ordering::Relaxed), 12);
     }
 }
