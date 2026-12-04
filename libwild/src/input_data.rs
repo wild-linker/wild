@@ -531,11 +531,12 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
 
     /// Must be called before the output is created, since that replaces these inputs.
     pub(crate) fn find_inputs_that_are_output(&mut self, output: &Path) -> Option<&'data Path> {
+        let is_output = self.file_system.same_file_checker(output);
         self.inputs_replaced_by_output = self
             .loaded_files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.storage().is_some_and(|data| data.is_same_file(output)))
+            .filter(|(_, file)| file.storage().is_some_and(&is_output))
             .map(|(index, _)| index)
             .collect();
         self.inputs_replaced_by_output

@@ -62,11 +62,6 @@ pub trait InputFileData: Send + Sync + std::fmt::Debug {
         Ok(true)
     }
 
-    /// Returns whether `path` refers to the same file as this input, or false if that's unknown.
-    fn is_same_file(&self, _path: &Path) -> bool {
-        false
-    }
-
     /// Hint that the file will not be read again.
     fn release_memory(&self) {}
 }
@@ -304,6 +299,12 @@ pub trait FileSystem: Send + Sync + 'static {
 
     /// Writes a complete auxiliary output.
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result;
+
+    /// Returns a function that reports whether an input is the same file as `path`, or false if
+    /// that's unknown.
+    fn same_file_checker(&self, _path: &Path) -> impl Fn(&Self::Input) -> bool {
+        |_| false
+    }
 }
 
 /// The normal host operating-system filesystem.
@@ -334,12 +335,6 @@ impl InputFileData for OsInputFile {
 
     fn verify_unchanged(&self) -> std::io::Result<bool> {
         Ok(std::fs::metadata(&self.path)?.modified()? == self.modification_time)
-    }
-
-    fn is_same_file(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|meta| {
-            meta.is_file() && crate::host::fs::is_same_file(&meta, &self.metadata)
-        })
     }
 
     fn release_memory(&self) {
@@ -617,6 +612,17 @@ impl FileSystem for OsFileSystem {
         let file = File::create(path)?;
         (&file).write_all(bytes)?;
         Ok(())
+    }
+
+    fn same_file_checker(&self, path: &Path) -> impl Fn(&Self::Input) -> bool {
+        let output = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        move |input| {
+            output
+                .as_ref()
+                .is_some_and(|output| crate::host::fs::is_same_file(output, &input.metadata))
+        }
     }
 }
 
