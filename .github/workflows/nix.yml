@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v35
+        uses: nixbuild/nix-quick-install-action@v36
 
       - name: Check for Nix cache
         uses: nix-community/cache-nix-action/restore@v7
