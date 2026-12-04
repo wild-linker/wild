@@ -34,6 +34,7 @@ use crossbeam_queue::SegQueue;
 use hashbrown::HashMap;
 use itertools::Itertools as _;
 use rayon::Scope;
+use rayon::iter::IndexedParallelIterator;
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
@@ -49,6 +50,9 @@ use thread_local::ThreadLocal;
 pub(crate) struct FileLoader<'data, F: FileSystem> {
     /// The files that we've loaded so far.
     pub(crate) loaded_files: Vec<&'data InputFile<F::Input>>,
+
+    /// Indices into `loaded_files` of inputs that are the same file as the output.
+    inputs_replaced_by_output: Vec<usize>,
 
     /// Whether we have at least one input file that is a dynamic object.
     pub(crate) has_dynamic: bool,
@@ -348,6 +352,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
     ) -> Self {
         Self {
             loaded_files: Vec::new(),
+            inputs_replaced_by_output: Vec::new(),
             inputs_arena,
             file_system,
             has_dynamic: false,
@@ -524,6 +529,20 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         Ok(loaded)
     }
 
+    /// Must be called before the output is created, since that replaces these inputs.
+    pub(crate) fn find_inputs_that_are_output(&mut self, output: &Path) -> Option<&'data Path> {
+        self.inputs_replaced_by_output = self
+            .loaded_files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.storage().is_some_and(|data| data.is_same_file(output)))
+            .map(|(index, _)| index)
+            .collect();
+        self.inputs_replaced_by_output
+            .first()
+            .map(|&index| self.loaded_files[index].filename.as_path())
+    }
+
     /// Checks that the modification timestamp on all our input files hasn't changed since we opened
     /// them. If they were modified while we were running, then we may fail with a SIGBUS if we try
     /// to access part of the file that's no longer there, however if we don't, then we may have
@@ -531,22 +550,28 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
     pub(crate) fn verify_inputs_unchanged(&self) -> Result {
         timing_phase!("Verify inputs unchanged");
 
-        self.loaded_files.par_iter().try_for_each(|file| {
-            let Some(data) = file.storage() else {
-                return Ok(());
-            };
-            if !data
-                .verify_unchanged()
-                .with_context(|| format!("Failed to verify input `{}`", file.filename.display()))?
-            {
-                bail!(
-                    "The file `{}` was changed while we were running",
-                    file.filename.display()
-                );
-            }
+        self.loaded_files
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(index, file)| {
+                // The output replaced these, so they're expected to have changed.
+                if self.inputs_replaced_by_output.contains(&index) {
+                    return Ok(());
+                }
+                let Some(data) = file.storage() else {
+                    return Ok(());
+                };
+                if !data.verify_unchanged().with_context(|| {
+                    format!("Failed to verify input `{}`", file.filename.display())
+                })? {
+                    bail!(
+                        "The file `{}` was changed while we were running",
+                        file.filename.display()
+                    );
+                }
 
-            Ok(())
-        })
+                Ok(())
+            })
     }
 
     /// Extract all files and linker scripts from `files`. Extraction order is the same as the order

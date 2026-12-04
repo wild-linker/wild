@@ -62,6 +62,11 @@ pub trait InputFileData: Send + Sync + std::fmt::Debug {
         Ok(true)
     }
 
+    /// Returns whether `path` refers to the same file as this input, or false if that's unknown.
+    fn is_same_file(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Hint that the file will not be read again.
     fn release_memory(&self) {}
 }
@@ -319,6 +324,7 @@ pub struct OsInputFile {
     /// The modification timestamp of the input file just before we opened it. We expect our input
     /// files not to change while we're running.
     modification_time: std::time::SystemTime,
+    metadata: std::fs::Metadata,
 }
 
 impl InputFileData for OsInputFile {
@@ -328,6 +334,12 @@ impl InputFileData for OsInputFile {
 
     fn verify_unchanged(&self) -> std::io::Result<bool> {
         Ok(std::fs::metadata(&self.path)?.modified()? == self.modification_time)
+    }
+
+    fn is_same_file(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.is_file() && crate::host::fs::is_same_file(&meta, &self.metadata)
+        })
     }
 
     fn release_memory(&self) {
@@ -442,12 +454,12 @@ impl FileSystem for OsFileSystem {
         let file = File::open(path)
             .with_context(|| format!("Failed to open input file `{}`", path.display()))?;
 
-        let modification_time = file
+        let metadata = file
             .metadata()
-            .and_then(|meta| meta.modified())
-            .with_context(|| {
-                format!("Failed to read file modification time `{}`", path.display())
-            })?;
+            .with_context(|| format!("Failed to stat input file `{}`", path.display()))?;
+        let modification_time = metadata.modified().with_context(|| {
+            format!("Failed to read file modification time `{}`", path.display())
+        })?;
 
         let bytes = crate::host::fs::read_input(&file, path, prepopulate_maps)?;
 
@@ -456,6 +468,7 @@ impl FileSystem for OsFileSystem {
                 bytes,
                 path: path.to_owned(),
                 modification_time,
+                metadata,
             },
             Some(Arc::new(file)),
         ))

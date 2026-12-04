@@ -14,6 +14,11 @@ pub(crate) mod fs {
         metadata.nlink() > 1
     }
 
+    pub(crate) fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+
     pub(crate) fn read_input(file: &File, path: &Path, prepopulate: bool) -> Result<InputBytes> {
         crate::host::common::map_input(file, path, prepopulate)
     }

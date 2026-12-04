@@ -352,7 +352,13 @@ impl<F: FileSystem> Linker<F> {
 
         let output_kind = OutputKind::new(args, file_loader);
 
-        let output = file_writer::Output::new::<P>(args, output_kind, self.file_system.clone());
+        let input_that_is_output = file_loader.find_inputs_that_are_output(args.output());
+        let output = file_writer::Output::new::<P>(
+            args,
+            output_kind,
+            self.file_system.clone(),
+            input_that_is_output,
+        )?;
 
         let mut output_sections = OutputSections::with_base_address(
             args.image_base()
