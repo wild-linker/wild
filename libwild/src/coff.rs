@@ -266,6 +266,9 @@ impl Platform for Coff {
         output_section_id::SYMTAB,
     ];
 
+    const VERIFY_IGNORE_ALIGNMENT_SECTION_IDS: &'static [OutputSectionId] =
+        &[output_section_id::SYMTAB];
+
     type File<'data> = File<'data>;
     type FileFlags = u32;
     type SymtabEntry = SymtabEntry;
@@ -1363,7 +1366,10 @@ impl Coff {
         defs[output_section_id::DOS_STUB.as_usize()] = Self::DEFAULT_HEADER_DEFS;
         defs[output_section_id::NT_HEADER.as_usize()] = Self::DEFAULT_HEADER_DEFS;
         defs[output_section_id::SECTION_HEADERS.as_usize()] = Self::DEFAULT_HEADER_DEFS;
-        defs[output_section_id::SYMTAB.as_usize()] = Self::DEFAULT_HEADER_DEFS;
+        defs[output_section_id::SYMTAB.as_usize()] = BuiltInSectionDetails {
+            min_alignment: alignment::PE_SECTION_ALIGNMENT,
+            ..Self::DEFAULT_HEADER_DEFS
+        };
         defs[output_section_id::STRTAB.as_usize()] = Self::DEFAULT_HEADER_DEFS;
 
         // Start of regular sections
