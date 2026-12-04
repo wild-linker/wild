@@ -9,6 +9,8 @@
 //#ReferenceLinkers:lld
 //#RunEnabled:false
 //#Shared:dso-import-binding-lto-provider.c
+// We're linking a differently-named .so for each linker, so this is expected.
+//#DiffIgnore:.dynamic.DT_NEEDED
 //#ExpectDynSym:sym_lto_strong_ref binding=global
 //#ExpectDynSym:sym_lto_weak_ref binding=weak
 

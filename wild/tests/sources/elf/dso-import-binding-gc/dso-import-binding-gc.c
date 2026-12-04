@@ -7,6 +7,8 @@
 //#RunEnabled:false
 //#Object:dso-import-binding-gc-dead.c
 //#Shared:dso-import-binding-gc-provider.c
+// We're linking a differently-named .so for each linker, so this is expected.
+//#DiffIgnore:.dynamic.DT_NEEDED
 //#ExpectDynSym:sym_gc_ref binding=global
 //#ExpectDynSym:sym_gc_live_only binding=weak
 //#NoSym:dead_fn
@@ -20,6 +22,8 @@
 //#RunEnabled:false
 //#Object:dso-import-binding-gc-dead.c
 //#Shared:dso-import-binding-gc-provider.c
+// We're linking a differently-named .so for each linker, so this is expected.
+//#DiffIgnore:.dynamic.DT_NEEDED
 //#ExpectDynSym:sym_gc_ref binding=global
 //#ExpectDynSym:sym_gc_live_only binding=weak
 

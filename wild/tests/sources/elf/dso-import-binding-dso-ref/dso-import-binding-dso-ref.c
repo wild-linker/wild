@@ -7,6 +7,8 @@
 //#RunEnabled:false
 //#Shared:dso-import-binding-dso-ref-provider.c
 //#Shared:dso-import-binding-dso-ref-liba.c
+// We're linking a differently-named .so for each linker, so this is expected.
+//#DiffIgnore:.dynamic.DT_NEEDED
 //#ExpectDynSym:sym_dso_weak_main binding=weak
 //#ExpectDynSym:sym_dso_strong_main binding=global
 
