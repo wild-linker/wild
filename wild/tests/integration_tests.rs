@@ -309,6 +309,10 @@
 //! TestHardLinks:{bool} Relink Wild's output after changing some bytes and creating a hard link.
 //! Verify that the hard linked alias isn't changed and the output is replaced.
 //!
+//! TestOutputIsInput:{bool} Relink Wild's relocatable output with -r as both input and output.
+//! Checks that its inode is replaced, giving the same result as a separate output, and that
+//! --update-in-place is rejected without changing it. Requires a Unix host.
+//!
 //! TestRunningOutput:{bool} Relink Wild's output while its previous executable is running. The
 //! executable must wait for stdin EOF when argc > 1, then exit with code 42. Checks that
 //! --update-in-place fails without changing the output, and that normal relinking replaces the
@@ -1921,6 +1925,7 @@ struct Config {
     requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
+    test_output_is_input: bool,
     test_running_output: bool,
     test_output_to_dev_null: bool,
     test_relink_after_run: bool,
@@ -2949,6 +2954,7 @@ impl Config {
             requires_rust_musl: false,
             test_update_in_place: false,
             test_hard_links: false,
+            test_output_is_input: false,
             test_running_output: false,
             test_output_to_dev_null: false,
             test_relink_after_run: false,
@@ -3827,6 +3833,9 @@ fn process_directive(
         "TestHardLinks" => {
             config.test_hard_links = arg.parse()?;
         }
+        "TestOutputIsInput" => {
+            config.test_output_is_input = arg.parse()?;
+        }
         "TestRunningOutput" => {
             config.test_running_output = arg.parse()?;
         }
@@ -3918,6 +3927,11 @@ impl ProgramInputs {
 
         if config.test_hard_links && matches!(linker, Linker::Wild) {
             self.run_hard_links_test(&inputs, config, cross_arch, &link_output)?;
+        }
+
+        #[cfg(unix)]
+        if config.test_output_is_input && linker.is_wild() {
+            run_output_is_input_test(&link_output, cross_arch)?;
         }
 
         #[cfg(target_os = "linux")]
@@ -5562,6 +5576,56 @@ impl Linker {
     fn output_path(&self, basename: &str, config: &Config) -> PathBuf {
         config.build_dir().join(format!("{basename}.{self}"))
     }
+}
+
+#[cfg(unix)]
+fn run_output_is_input_test(
+    reference_output: &LinkOutput,
+    cross_arch: Option<Architecture>,
+) -> Result {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir_in(reference_output.binary.parent().unwrap())?;
+    let object = dir.path().join("object.o");
+    let expected = dir.path().join("expected.o");
+    std::fs::copy(&reference_output.binary, &object)?;
+    let original = std::fs::read(&object)?;
+    let inode = || std::fs::metadata(&object).map(|meta| meta.ino());
+    let relink = |output: &Path, extra_args: &[&str]| {
+        let mut command = Command::new(wild_path());
+        if let Some(arch) = cross_arch {
+            command.arg("-m").arg(arch.elf_emulation_name());
+        }
+        command
+            .args(["-r", "--threads=3"])
+            .args(extra_args)
+            .arg(&object)
+            .arg("-o")
+            .arg(output)
+            .output()
+    };
+
+    let out = relink(&expected, &[])?;
+    ensure!(out.status.success(), "Relink failed: {out:?}");
+
+    let before = inode()?;
+    let out = relink(&object, &["--update-in-place"])?;
+    ensure!(
+        out.status.code() == Some(1) && std::fs::read(&object)? == original && inode()? == before,
+        "--update-in-place with the output as the input wasn't cleanly rejected: {out:?}"
+    );
+
+    let out = relink(&object, &[])?;
+    ensure!(
+        out.status.success() && inode()? != before,
+        "Relinking with the output as the input failed or updated it in place: {out:?}"
+    );
+    ensure!(
+        std::fs::read(&object)? == std::fs::read(&expected)?,
+        "Relinking with the output as the input produced different output"
+    );
+
+    Ok(())
 }
 
 fn make_archive(

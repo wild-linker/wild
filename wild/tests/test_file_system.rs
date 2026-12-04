@@ -102,6 +102,10 @@ impl FileSystem for TestFileSystem {
         OsFileSystem.canonicalize(path)
     }
 
+    fn same_file_checker(&self, path: &Path) -> impl Fn(&Self::Input) -> bool {
+        OsFileSystem.same_file_checker(path)
+    }
+
     fn create_output(&self, path: Arc<Path>, options: OutputOptions) -> Result<Output> {
         ensure!(
             options.file_replacement_mode != FileReplacementMode::UpdateInPlace
