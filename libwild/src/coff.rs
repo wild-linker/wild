@@ -1306,19 +1306,7 @@ impl std::fmt::Display for RawSymbolName<'_> {
 pub(crate) struct ProgramSegmentDef {}
 
 impl platform::ProgramSegmentDef for ProgramSegmentDef {
-    fn is_writable(self) -> bool {
-        todo!()
-    }
-
-    fn is_executable(self) -> bool {
-        todo!()
-    }
-
     fn always_keep(self) -> bool {
-        false
-    }
-
-    fn is_loadable(self) -> bool {
         false
     }
 
