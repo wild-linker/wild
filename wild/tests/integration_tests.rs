@@ -3931,7 +3931,7 @@ impl ProgramInputs {
 
         #[cfg(unix)]
         if config.test_output_is_input && linker.is_wild() {
-            run_output_is_input_test(&link_output)?;
+            run_output_is_input_test(&link_output, cross_arch)?;
         }
 
         #[cfg(target_os = "linux")]
@@ -5579,7 +5579,10 @@ impl Linker {
 }
 
 #[cfg(unix)]
-fn run_output_is_input_test(reference_output: &LinkOutput) -> Result {
+fn run_output_is_input_test(
+    reference_output: &LinkOutput,
+    cross_arch: Option<Architecture>,
+) -> Result {
     use std::os::unix::fs::MetadataExt as _;
 
     let dir = tempfile::tempdir_in(reference_output.binary.parent().unwrap())?;
@@ -5589,7 +5592,11 @@ fn run_output_is_input_test(reference_output: &LinkOutput) -> Result {
     let original = std::fs::read(&object)?;
     let inode = || std::fs::metadata(&object).map(|meta| meta.ino());
     let relink = |output: &Path, extra_args: &[&str]| {
-        Command::new(wild_path())
+        let mut command = Command::new(wild_path());
+        if let Some(arch) = cross_arch {
+            command.arg("-m").arg(arch.elf_emulation_name());
+        }
+        command
             .args(["-r", "--threads=3"])
             .args(extra_args)
             .arg(&object)
