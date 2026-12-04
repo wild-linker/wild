@@ -29,6 +29,8 @@ impl crate::platform::Arch for ElfI386 {
     type Relaxation = Relaxation;
     type Platform = Elf32;
 
+    const DEFAULT_RELOCATION_TYPE: linker_utils::elf::SectionType = linker_utils::elf::sht::REL;
+
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_386
     }
@@ -103,7 +105,7 @@ impl crate::platform::Arch for ElfI386 {
             PreviousRelocationInfo<<Self::Platform as Platform>::RelocationInfo>,
         >,
     ) -> Option<Self::Relaxation> {
-        todo!()
+        None
     }
 
     fn get_source_info<'data>(

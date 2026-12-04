@@ -350,7 +350,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             .map(ThunkLayoutBuilder::primary_function_part_id),
     };
 
-    finalise_all_sizes::<P>(
+    finalise_all_sizes::<P, A>(
         &mut group_states,
         &atomic_per_symbol_flags,
         &finalise_sizes_resources,
@@ -945,7 +945,7 @@ fn update_dynamic_symbol_resolutions<'data, P: Platform>(
     }
 }
 
-fn finalise_all_sizes<'data, P: Platform>(
+fn finalise_all_sizes<'data, P: Platform, A: Arch<Platform = P>>(
     group_states: &mut [GroupState<'data, P>],
     per_symbol_flags: &AtomicPerSymbolFlags,
     resources: &FinaliseSizesResources<'data, '_, P>,
@@ -955,7 +955,7 @@ fn finalise_all_sizes<'data, P: Platform>(
 
     group_states.par_iter_mut().try_for_each(|state| {
         verbose_timing_phase!("Finalise sizes for group");
-        state.finalise_sizes(per_symbol_flags, resources, output_sections)
+        state.finalise_sizes::<A>(per_symbol_flags, resources, output_sections)
     })
 }
 
@@ -1553,7 +1553,7 @@ pub(crate) trait HandlerData {
 }
 
 trait SymbolRequestHandler<'data, P: Platform>: std::fmt::Display + HandlerData {
-    fn finalise_symbol_sizes(
+    fn finalise_symbol_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         symbol_flags: &AtomicPerSymbolFlags,
@@ -1573,7 +1573,7 @@ trait SymbolRequestHandler<'data, P: Platform>: std::fmt::Display + HandlerData 
 
             P::finalise_sizes_for_symbol(common, symbol_db, symbol_id, flags)?;
 
-            P::allocate_resolution(
+            P::allocate_resolution::<A>(
                 flags,
                 &mut common.mem_sizes,
                 symbol_db.output_kind,
@@ -1609,14 +1609,14 @@ pub(crate) fn export_dynamic<'data, P: Platform>(
 
 /// Computes how much to allocate for a particular resolution. This is intended for debug assertions
 /// when we're writing, to make sure that we would have allocated memory before we write.
-pub(crate) fn compute_allocations<P: Platform>(
+pub(crate) fn compute_allocations<P: Platform, A: Arch<Platform = P>>(
     resolution: &Resolution<P>,
     output_kind: OutputKind,
     args: &P::Args,
 ) -> OutputSectionPartMap<u64> {
     let mut sizes =
         OutputSectionPartMap::with_dense_size(crate::part_id::regular_part_base::<P>().as_usize());
-    P::allocate_resolution(resolution.flags, &mut sizes, output_kind, args, false);
+    P::allocate_resolution::<A>(resolution.flags, &mut sizes, output_kind, args, false);
     sizes
 }
 
@@ -3194,7 +3194,7 @@ fn traverse_reference_graph<'data, A: Arch>(
         unreachable!("Prelude must be first");
     };
 
-    <A::Platform as Platform>::pre_finalise_sizes_prelude(
+    <A::Platform as Platform>::pre_finalise_sizes_prelude::<A>(
         prelude,
         &mut prelude_group.common,
         &resources,
@@ -3282,14 +3282,14 @@ impl<'data, P: Platform> GroupState<'data, P> {
         }
     }
 
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
         output_sections: &OutputSections<P>,
     ) -> Result {
         for file_state in &mut self.files {
-            file_state.finalise_sizes(
+            file_state.finalise_sizes::<A>(
                 &mut self.common,
                 per_symbol_flags,
                 resources,
@@ -3506,7 +3506,7 @@ impl<'data, P: Platform> GraphResources<'data, '_, P> {
 }
 
 impl<'data, P: Platform> FileLayoutState<'data, P> {
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
@@ -3515,30 +3515,30 @@ impl<'data, P: Platform> FileLayoutState<'data, P> {
     ) -> Result {
         match self {
             FileLayoutState::Object(s) => {
-                s.finalise_sizes(common, per_symbol_flags, resources, output_sections)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_sizes::<A>(common, per_symbol_flags, resources, output_sections)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Dynamic(s) => {
-                s.finalise_sizes(common)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_sizes::<A>(common)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Prelude(s) => {
                 PreludeLayoutState::finalise_sizes(common, resources.merged_strings);
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::SyntheticSymbols(s) => {
                 s.finalise_sizes(common, per_symbol_flags, resources)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Epilogue(s) => {
                 s.finalise_sizes(common, resources)?;
             }
             FileLayoutState::LinkerScript(s) => {
                 s.finalise_sizes(common, per_symbol_flags, resources)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::StubLibrary(s) => {
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::NotLoaded(_) => {}
         }
@@ -5103,7 +5103,7 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                             && self
                                 .object
                                 .section(object::SectionIndex(i))
-                                .is_ok_and(|s| s.is_rela()))
+                                .is_ok_and(|s| s.is_rela() || s.is_rel()))
                     {
                         queue.send_gc_unit_request::<A>(
                             self.file_id,
@@ -5460,7 +5460,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         Ok(())
     }
 
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
@@ -5470,8 +5470,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         if !resources.symbol_db.args.should_strip_all() {
             self.allocate_symtab_space(common, resources.symbol_db, per_symbol_flags)?;
         }
-
-        self.allocate_loaded_sections(common, resources, output_sections);
+        self.allocate_loaded_sections::<A>(common, resources, output_sections);
 
         P::finalise_object_sizes(self, common);
 
@@ -5482,7 +5481,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
     /// when each section is loaded so that anything that runs between graph traversal and size
     /// finalisation (e.g. identical code folding) can drop a section without needing to undo an
     /// earlier allocation.
-    fn allocate_loaded_sections(
+    fn allocate_loaded_sections<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         resources: &FinaliseSizesResources<'data, '_, P>,
@@ -5497,7 +5496,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 SectionSlot::Loaded(section) => {
                     common.allocate(part_id, section.capacity(part_id, output_sections));
 
-                    P::allocate_resolution(
+                    P::allocate_resolution::<A>(
                         ValueFlags::empty(),
                         &mut common.mem_sizes,
                         symbol_db.output_kind,
@@ -7529,8 +7528,11 @@ impl<'data, P: Platform> DynamicLayoutState<'data, P> {
         Ok(())
     }
 
-    fn finalise_sizes(&mut self, common: &mut CommonGroupState<'data, P>) -> Result {
-        P::finalise_sizes_dynamic(self, common)?;
+    fn finalise_sizes<A: Arch<Platform = P>>(
+        &mut self,
+        common: &mut CommonGroupState<'data, P>,
+    ) -> Result {
+        P::finalise_sizes_dynamic::<A>(self, common)?;
 
         self.object.finalise_sizes_dynamic(
             self.lib_name,
