@@ -383,6 +383,11 @@ pub(crate) trait Arch: Send + Sync + 'static {
     fn fill_section_padding(buf: &mut [u8], _section_flags: object::elf::SectionFlags) {
         buf.fill(0);
     }
+
+    /// Returns linker-synthesized archive-semantics objects for this architecture.
+    fn synthetic_archive_objects() -> &'static [(&'static str, Vec<u8>)] {
+        &[]
+    }
 }
 
 pub(crate) trait RelocationKindInfo {
