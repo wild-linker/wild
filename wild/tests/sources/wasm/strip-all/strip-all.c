@@ -6,7 +6,6 @@
 //#ExpectSection:name
 //#ExpectSection:target_features
 //#ExpectSection:.debug_info
-//#ReferenceLinkers:
 //#Contains:strip_all_named_fn
 
 //#Config:strip-debug:base

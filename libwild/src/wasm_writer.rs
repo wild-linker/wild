@@ -10,7 +10,7 @@ use crate::platform::Arch;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
-use crate::wasm::DebugSectionInput;
+use crate::wasm::DebugSectionGroup;
 use crate::wasm::OutputDataChunk;
 use crate::wasm::OutputDataSegment;
 use crate::wasm::WASM_DEAD_INDEX;
@@ -1368,7 +1368,10 @@ pub(crate) fn encode_metadata_sections(
         encoded.custom = build_custom_sections(&layout.custom_sections)?;
     }
 
-    encoded.debug = build_debug_sections(layout)?;
+    {
+        timing_phase!("Encode Wasm debug sections");
+        encoded.debug = build_debug_sections(layout)?;
+    }
 
     Ok(encoded)
 }
@@ -1416,10 +1419,13 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
 fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
     use wasm_encoder::Section as _;
 
-    let mut by_name: indexmap::IndexMap<&[u8], Vec<DebugSectionInput<'_>>> =
-        indexmap::IndexMap::new();
+    let mut by_name: indexmap::IndexMap<&[u8], DebugSectionGroup> = indexmap::IndexMap::new();
     for section in &layout.debug_sections {
-        by_name.entry(section.name).or_default().push(*section);
+        by_name
+            .entry(section.name)
+            .or_default()
+            .sections
+            .push(*section);
     }
 
     if by_name.is_empty() {
@@ -1429,41 +1435,34 @@ fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
     // Assign each input section a base offset within the concatenated payload for its name.
     // Empty sections still get an offset; they just don't contribute any bytes.
     let mut bases = DebugSectionBases::new();
-    for group in by_name.values() {
+
+    for group in by_name.values_mut() {
         let mut offset = 0u32;
-        for section in group {
+        for section in &group.sections {
             let len = u32::try_from(section.data.len()).context("Wasm debug section too large")?;
             bases.insert((section.object_index, section.section_index), offset);
             offset = offset
                 .checked_add(len)
                 .context("Wasm debug section size overflow")?;
         }
+        group.total_len = offset;
     }
 
     let function_offsets = output_function_offsets(&layout.function_bodies)?;
 
     let mut out = Vec::new();
     for (name, group) in &by_name {
-        let total_len = group.iter().try_fold(0u32, |total, section| {
-            total
-                .checked_add(
-                    u32::try_from(section.data.len()).context("Wasm debug section too large")?,
-                )
-                .context("Wasm debug section size overflow")
-        })?;
-        if total_len == 0 {
+        if group.total_len == 0 {
             continue;
         }
 
-        let mut payload = vec![0u8; total_len as usize];
-        for section in group {
-            let base = debug_section_base(&bases, section.object_index, section.section_index)?;
+        let mut payload = vec![0u8; group.total_len as usize];
+        let mut base = 0u32;
+
+        for section in &group.sections {
             let start = base as usize;
             let end = start + section.data.len();
             payload[start..end].copy_from_slice(section.data);
-        }
-        for section in group {
-            let base = debug_section_base(&bases, section.object_index, section.section_index)?;
             for reloc in section.relocations {
                 apply_debug_reloc(
                     layout,
@@ -1476,6 +1475,7 @@ fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
                     &mut payload,
                 )?;
             }
+            base = end as u32;
         }
 
         let name = std::str::from_utf8(name).context("debug section name is not valid UTF-8")?;
@@ -2091,7 +2091,7 @@ pub(crate) fn build_target_features_section<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wasm::WasmSymbol;
+    use crate::wasm::{DebugSectionInput, WasmSymbol};
     use std::collections::HashMap;
 
     fn parse_custom_sections(encoded: &[u8]) -> HashMap<String, Vec<u8>> {

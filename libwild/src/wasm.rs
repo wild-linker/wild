@@ -434,6 +434,12 @@ pub(crate) struct DebugSectionInput<'data> {
     pub(crate) relocations: &'data [object::wasm::Relocation],
 }
 
+#[derive(Default)]
+pub(crate) struct DebugSectionGroup<'data> {
+    pub(crate) sections: Vec<DebugSectionInput<'data>>,
+    pub(crate) total_len: u32,
+}
+
 macro_rules! wasm_section_reader {
     ($($fn_name:ident, $id:expr, $reader:ident;)*) => {
         $(
