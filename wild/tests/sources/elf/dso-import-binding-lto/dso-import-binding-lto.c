@@ -11,8 +11,15 @@
 //#Shared:dso-import-binding-lto-provider.c
 // We're linking a differently-named .so for each linker, so this is expected.
 //#DiffIgnore:.dynamic.DT_NEEDED
+//#DiffIgnore:section.eh_frame_hdr
+//#DiffIgnore:section.eh_frame.alignment
+//#DiffIgnore:eh_frame*
+//#DiffIgnore:segment.GNU_EH_FRAME*
 //#ExpectDynSym:sym_lto_strong_ref binding=global
 //#ExpectDynSym:sym_lto_weak_ref binding=weak
+// TODO: divergence unrelated to import bindings: when inputs have no
+// FDEs, wild omits .eh_frame_hdr and aligns .eh_frame to 8 while lld writes an
+// empty header aligned to 4. To be fixed separately.
 
 // The binding of an import written to .dynsym has to come from the referencing
 // objects, and the references here go through LTO: they're resolved from the

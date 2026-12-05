@@ -1361,7 +1361,16 @@ fn load_prelude<'scope, 'data, P: Platform>(
     for (def_info, definition_out) in prelude.symbol_definitions.iter().zip(definitions_out) {
         match &def_info.placement {
             SymbolPlacement::ForceUndefined => {
-                load_symbol_named(resources, definition_out, def_info.name, scope);
+                if let Some(symbol_id) =
+                    load_symbol_named(resources, definition_out, def_info.name, scope)
+                {
+                    // -u/--undefined creates a strong reference, import resolved due to it
+                    // must be global regardless of how the shared object defines it.
+                    resources
+                        .per_symbol_flags
+                        .get_atomic(symbol_id)
+                        .or_assign(ValueFlags::GLOBAL_UNDEFINED_REF);
+                }
             }
             SymbolPlacement::Redirect(redirect) => {
                 load_symbols_in_redirect(resources, scope, redirect);
