@@ -4837,6 +4837,14 @@ macro_rules! impl_section_header {
                     None
                 }
             }
+
+            fn link_order_target(&self) -> Option<object::SectionIndex> {
+                if !self.sh_flags(LittleEndian).contains(shf::LINK_ORDER) {
+                    return None;
+                }
+                let link = self.sh_link(LittleEndian);
+                (link != 0).then_some(object::SectionIndex(link as usize))
+            }
         }
     };
 }
