@@ -1357,7 +1357,16 @@ fn load_prelude<'scope, 'data, P: Platform>(
     for (def_info, definition_out) in prelude.symbol_definitions.iter().zip(definitions_out) {
         match &def_info.placement {
             SymbolPlacement::ForceUndefined => {
-                load_symbol_named(resources, definition_out, def_info.name, scope);
+                if let Some(symbol_id) =
+                    load_symbol_named(resources, definition_out, def_info.name, scope)
+                {
+                    // -u/--undefined creates a strong reference, import resolved due to it
+                    // must be global regardless of how the shared object defines it.
+                    resources
+                        .per_symbol_flags
+                        .get_atomic(symbol_id)
+                        .or_assign(ValueFlags::GLOBAL_UNDEFINED_REF);
+                }
             }
             SymbolPlacement::Redirect(redirect) => {
                 load_symbols_in_redirect(resources, scope, redirect);
@@ -2064,14 +2073,33 @@ pub(crate) fn resolve_symbol<'data, 'scope, P: Platform>(
                 }
             }
 
+            let symbol_file_id = resources.symbol_db.file_id_for_symbol(symbol_id);
+
+            // Record flags derived from this reference..
+            let mut flags_to_add = ValueFlags::empty();
             if !from_ir {
-                resources
-                    .per_symbol_flags
-                    .get_atomic(symbol_id)
-                    .or_assign(ValueFlags::HAS_NON_IR_REF);
+                flags_to_add.insert(ValueFlags::HAS_NON_IR_REF);
             }
 
-            let symbol_file_id = resources.symbol_db.file_id_for_symbol(symbol_id);
+            // The binding of an import written to .dynsym must come from the referencing
+            // objects, not from the definition in the shared object. A global undefined symbol
+            // fails at load time if it's missing, while a weak one resolves to
+            // zero, so we must record how strongly each reference wants this symbol.
+            // `write_dynamic_file` then uses the strongest binding observed (global if any
+            // reference is global, weak only if all references are weak), matching ld.lld and
+            // GNU ld.
+            if !is_dynamic {
+                flags_to_add.insert(if local_symbol_attributes.is_weak {
+                    ValueFlags::WEAK_UNDEFINED_REF
+                } else {
+                    ValueFlags::GLOBAL_UNDEFINED_REF
+                });
+            }
+
+            resources
+                .per_symbol_flags
+                .get_atomic(symbol_id)
+                .or_assign(flags_to_add);
 
             if symbol_file_id != file_id && !local_symbol_attributes.is_weak {
                 // Undefined symbols in shared objects should actually activate as-needed shared

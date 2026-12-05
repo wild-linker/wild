@@ -7568,8 +7568,22 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                             symbol.st_type()
                         };
 
+                        // The binding of an import must come from the referencing objects, not from
+                        // the definition in the shared object: `symbol` is the shared object's own
+                        // symbol, so its binding says nothing about how strongly our inputs want
+                        // this symbol.
+                        // `res.flags` is this symbol's ValueFlags as recorded during resolution,
+                        // so it already carries the reference-strength bits.
+                        let binding = if res.flags.has_global_undefined_ref() {
+                            object::elf::STB_GLOBAL
+                        } else if res.flags.has_weak_undefined_ref() {
+                            object::elf::STB_WEAK
+                        } else {
+                            symbol.st_bind()
+                        };
+
                         // Note, for undefined symbols, we always use default visibility.
-                        entry.set_binding_and_type(symbol.st_bind(), symbol_type);
+                        entry.set_binding_and_type(binding, symbol_type);
 
                         if let Some(versym) = table_writer.version_writer.versym.as_mut() {
                             copy_symbol_version(
