@@ -425,12 +425,19 @@ pub(crate) struct DebugSectionInput<'data> {
     /// The section name, e.g. `.debug_info`.
     pub(crate) name: &'data [u8],
     /// Index of this section within the input object's section list.
-    #[expect(dead_code)]
     pub(crate) section_index: u32,
     /// Index of the owning object within the object layout inputs.
     pub(crate) object_index: usize,
     /// The raw DWARF payload, excluding the custom section's name.
     pub(crate) data: &'data [u8],
+    /// Relocations targeting this section, as read from the input object.
+    pub(crate) relocations: &'data [object::wasm::Relocation],
+}
+
+#[derive(Default)]
+pub(crate) struct DebugSectionGroup<'data> {
+    pub(crate) sections: Vec<DebugSectionInput<'data>>,
+    pub(crate) total_len: u32,
 }
 
 macro_rules! wasm_section_reader {
@@ -465,6 +472,11 @@ impl<'data> File<'data> {
                 let name = self
                     .data
                     .get(name_range.start as usize..name_range.end as usize)?;
+                // Debug sections use their own concatenation path so that their relocations can
+                // be rebased against the merged output sections.
+                if is_debug_section_name(name) {
+                    return None;
+                }
                 let data = self
                     .data
                     .get(name_range.end as usize..header.payload_range.end as usize)?;
@@ -472,7 +484,7 @@ impl<'data> File<'data> {
             })
     }
 
-    fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
+    fn debug_sections(&'data self) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
         self.sections
             .iter()
             .enumerate()
@@ -492,6 +504,7 @@ impl<'data> File<'data> {
                     section_index: index as u32,
                     object_index: 0,
                     data,
+                    relocations: &header.relocations,
                 })
             })
     }
@@ -2719,9 +2732,8 @@ impl<'data> WasmObjectLayoutInput<'data> {
             )
         };
 
-        // TODO(wasm): Relocations targeting `.debug*` are not applied yet. The sections are
-        // emitted (see `build_debug_section`), but until their relocations are resolved, the
-        // emitted debug info points at stale offsets.
+        // Relocations targeting `.debug*` are applied while the debug sections are assembled, so
+        // they don't make the object unsupported. Any other relocation outside code/data does.
         let has_unsupported_non_code_relocs =
             file.sections.iter().enumerate().any(|(index, section)| {
                 if section.relocations.is_empty() {
