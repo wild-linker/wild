@@ -2091,7 +2091,8 @@ pub(crate) fn build_target_features_section<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wasm::{DebugSectionInput, WasmSymbol};
+    use crate::wasm::DebugSectionInput;
+    use crate::wasm::WasmSymbol;
     use std::collections::HashMap;
 
     fn parse_custom_sections(encoded: &[u8]) -> HashMap<String, Vec<u8>> {
