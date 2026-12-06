@@ -387,6 +387,9 @@ impl Config {
                 "wasm.export.extra.__tls_size",
                 "wasm.export.extra.__tls_align",
                 "wasm.export.extra.__wasm_init_tls",
+                // LLVM (wasm-ld) 23.1 can garbage collect __stack_pointer if unused - leading to
+                // missing 'Global' section in many test-cases.
+                "wasm.section.Global",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
