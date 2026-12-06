@@ -3554,6 +3554,7 @@ fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                 sym_index_map,
                 table_writer,
                 trace,
+                eh_frame_section_index,
                 eh_frame_section,
                 relocations.iter().copied().map(elf::ElfRela::new),
                 rela_out,
@@ -3566,6 +3567,7 @@ fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                 sym_index_map,
                 table_writer,
                 trace,
+                eh_frame_section_index,
                 eh_frame_section,
                 relocations.filter_map(|r| r.ok().map(elf::ElfCrel::new)),
                 rela_out,
@@ -3585,6 +3587,7 @@ fn write_eh_frame_relocations<
     sym_index_map: &[Option<u32>],
     table_writer: &mut TableWriter<'_, '_, C>,
     trace: &TraceOutput,
+    eh_frame_section_index: object::SectionIndex,
     eh_frame_section: &elf::SectionHeader<C>,
     relocations: impl Iterator<Item = R> + Clone,
     mut rela_out: Option<&mut [elf::Rela<C>]>,
@@ -3600,9 +3603,12 @@ fn write_eh_frame_relocations<
     let mut rela_idx = 0;
     let frame_info_ptr_base = table_writer.eh_frame_start_address;
     let eh_frame_hdr_address = layout.mem_address_of_built_in(output_section_id::EH_FRAME_HDR);
+    let shared_cies = layout.format_specific.shared_cies.for_file(object.file_id);
 
-    // Map from input offset to output offset of each CIE.
-    let mut cies_offset_conversion: HashMap<u32, u32> = HashMap::new();
+    // Map from input offset of each CIE to the output address of the CIE that our FDEs should
+    // reference instead. That's either where we write the CIE, or an identical CIE that comes
+    // earlier in the output.
+    let mut cie_addresses: HashMap<u32, u64> = HashMap::new();
 
     while input_pos + PREFIX_LEN <= data.len() {
         let prefix =
@@ -3621,10 +3627,35 @@ fn write_eh_frame_relocations<
         let mut should_keep = false;
         let mut output_cie_offset = None;
         if prefix.cie_id == 0 {
-            // This is a CIE. We only keep it if an FDE that we're keeping references it.
+            // This is a CIE. We only keep it if an FDE that we're keeping references it and we
+            // don't write an identical CIE earlier in the output.
             if live_cies.contains(&(input_pos as u32)) {
-                cies_offset_conversion.insert(input_pos as u32, output_pos as u32);
-                should_keep = true;
+                let address = table_writer.eh_frame_start_address + output_pos as u64;
+                let shared = shared_cies
+                    .binary_search_by_key(&(eh_frame_section_index.0, input_pos as u32), |cie| {
+                        (cie.eh_frame_section_index.0, cie.input_offset)
+                    })
+                    .ok()
+                    .map(|i| &shared_cies[i]);
+                match shared {
+                    Some(shared) if !shared.is_written_here => {
+                        cie_addresses.insert(input_pos as u32, shared_cie_address(layout, shared));
+                    }
+                    _ => {
+                        if let Some(shared) = shared {
+                            // FDEs in later objects point here, so layout must agree with us
+                            // about where this is.
+                            let expected = shared_cie_address(layout, shared);
+                            ensure!(
+                                expected == address,
+                                "Internal error: layout put a shared CIE at {expected:#x}, but \
+                                 it's being written at {address:#x}"
+                            );
+                        }
+                        cie_addresses.insert(input_pos as u32, address);
+                        should_keep = true;
+                    }
+                }
             }
         } else if let Some(target) =
             kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?
@@ -3652,12 +3683,22 @@ fn write_eh_frame_relocations<
             }
             // TODO: Experiment with skipping this lookup if the `input_cie_pos` is the same as the
             // previous entry.
-            let output_cie_pos = cies_offset_conversion
-                .get(&input_cie_pos)
-                .with_context(|| {
-                    format!("FDE referenced CIE at {input_cie_pos}, but no CIE at that position")
-                })?;
-            output_cie_offset = Some(output_pos as u32 + 4 - *output_cie_pos);
+            let cie_address = cie_addresses.get(&input_cie_pos).with_context(|| {
+                format!("FDE referenced CIE at {input_cie_pos}, but no CIE at that position")
+            })?;
+            // The CIE pointer is the distance back from the pointer itself to the CIE.
+            let cie_pointer_address = table_writer.eh_frame_start_address + output_pos as u64 + 4;
+            output_cie_offset = Some(
+                cie_pointer_address
+                    .checked_sub(*cie_address)
+                    .and_then(|distance| u32::try_from(distance).ok())
+                    .with_context(|| {
+                        format!(
+                            "CIE at {cie_address:#x} can't be referenced from FDE at \
+                             {cie_pointer_address:#x}"
+                        )
+                    })?,
+            );
         }
         if should_keep {
             let entry_out = table_writer.take_eh_frame_data(next_output_pos - output_pos)?;
@@ -3814,6 +3855,15 @@ fn kept_fde_target<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
         section_address,
         offset_in_section,
     }))
+}
+
+/// Returns the output address of the copy of a shared CIE that FDEs reference.
+fn shared_cie_address<C: ElfClass>(layout: &ElfLayout<'_, C>, cie: &elf::SharedCie) -> u64 {
+    let location = cie.location;
+    layout.group_layouts[location.group_index as usize]
+        .format_specific
+        .eh_frame_start_address
+        + location.offset_in_group
 }
 
 /// Returns the input offset of the CIE referenced by the FDE at `input_pos`.
