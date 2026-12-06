@@ -822,7 +822,7 @@ impl Display for Report {
         }
 
         for diff in &self.diffs {
-            writeln!(f, "{}", diff.key)?;
+            writeln!(f, "{}", self.config.colour.blue(&diff.key))?;
 
             match &diff.values {
                 DiffValues::PerObject(values) => {
