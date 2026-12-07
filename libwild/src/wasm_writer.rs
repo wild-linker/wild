@@ -10,7 +10,7 @@ use crate::platform::Arch;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
-use crate::wasm::DebugSectionGroup;
+use crate::wasm::DebugSectionInput;
 use crate::wasm::OutputDataChunk;
 use crate::wasm::OutputDataSegment;
 use crate::wasm::WASM_DEAD_INDEX;
@@ -1379,6 +1379,12 @@ pub(crate) fn encode_metadata_sections(
 /// Base offsets of input debug sections within the concatenated payload for their name.
 type DebugSectionBases = hashbrown::HashMap<(usize, u32), u32>;
 
+#[derive(Default)]
+pub(crate) struct DebugSectionGroup<'data> {
+    pub(crate) sections: Vec<DebugSectionInput<'data>>,
+    pub(crate) total_len: u32,
+}
+
 fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
     use wasm_encoder::Section as _;
 
@@ -1449,6 +1455,8 @@ fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
     }
 
     let function_offsets = output_function_offsets(&layout.function_bodies)?;
+    let function_imports =
+        u32::try_from(count_output_imports(layout).0).context("too many Wasm function imports")?;
 
     let mut out = Vec::new();
     for (name, group) in &by_name {
@@ -1469,6 +1477,7 @@ fn build_debug_sections(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
                     &bases,
                     name,
                     &function_offsets,
+                    function_imports,
                     section.object_index,
                     base,
                     reloc,
@@ -1554,6 +1563,7 @@ fn apply_debug_reloc(
     bases: &DebugSectionBases,
     section_name: &[u8],
     function_offsets: &[u32],
+    function_imports: u32,
     object_index: usize,
     input_base: u32,
     reloc: &object::wasm::Relocation,
@@ -1613,8 +1623,6 @@ fn apply_debug_reloc(
                 return Ok(());
             }
             let output_index = index_map.output_function_index(reloc.r_index as usize, sym)?;
-            let function_imports = u32::try_from(count_output_imports(layout).0)
-                .context("too many Wasm function imports")?;
             let Some(body_index) = output_index.checked_sub(function_imports) else {
                 // Imported functions have no body in the output.
                 return Ok(());
