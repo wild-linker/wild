@@ -8443,10 +8443,16 @@ const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
 
 /// Rules for input sections that the linker writes its own version of, which take precedence over
 /// linker script rules.
-const LINKER_REPLACED_SECTION_RULES: &[SectionRule<'static>] = &[SectionRule::exact(
-    secnames::NOTE_GNU_BUILD_ID_SECTION_NAME,
-    SectionRuleOutcome::Discard,
-)];
+const LINKER_REPLACED_SECTION_RULES: &[SectionRule<'static>] = &[
+    SectionRule::exact(
+        secnames::NOTE_GNU_BUILD_ID_SECTION_NAME,
+        SectionRuleOutcome::Discard,
+    ),
+    SectionRule::exact(
+        secnames::GDB_INDEX_SECTION_NAME,
+        SectionRuleOutcome::Discard,
+    ),
+];
 
 /// Rules for input sections that the linker processes itself instead of copying them into an output
 /// section.
