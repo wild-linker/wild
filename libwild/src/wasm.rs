@@ -2970,7 +2970,35 @@ impl<'data> WasmObjectLayoutInput<'data> {
 
         for (i, resolution) in resolutions.function_resolutions.iter().enumerate() {
             if !self.live_function_imports.get(i).copied().unwrap_or(false) {
-                index_map.function_indices.push(WASM_DEAD_INDEX);
+                // The import is unused by this object's code, but debug info may still reference
+                // it. Keep the output index when another object keeps the import alive.
+                let output_index = match *resolution {
+                    ImportResolution::Unresolved => {
+                        let import = &self.function_imports[i];
+                        shared_imports.function_output_index(import.module, import.name)
+                    }
+                    ImportResolution::ResolvedFunction {
+                        object_index,
+                        local_defined_index,
+                    } => {
+                        if local_defined_index == WASM_DEAD_INDEX {
+                            None
+                        } else {
+                            all_index_bases.get(object_index).and_then(|bases| {
+                                bases.defined_function_base.checked_add(local_defined_index)
+                            })
+                        }
+                    }
+                    ImportResolution::LinkerDefined(known) => indices.function_index(known),
+                    ImportResolution::WeakUndefStub { stub_index } => indices
+                        .weak_undef_stubs
+                        .get(stub_index as usize)
+                        .map(|stub| stub.function_index),
+                    _ => None,
+                };
+                index_map
+                    .function_indices
+                    .push(output_index.unwrap_or(WASM_DEAD_INDEX));
                 continue;
             }
             match *resolution {
@@ -3033,7 +3061,32 @@ impl<'data> WasmObjectLayoutInput<'data> {
 
         for (i, resolution) in resolutions.global_resolutions.iter().enumerate() {
             if !self.live_global_imports.get(i).copied().unwrap_or(false) {
-                index_map.global_indices.push(WASM_DEAD_INDEX);
+                // The import is unused by this object's code, but debug info may still reference
+                // it. Keep the output index when another object keeps the import alive.
+                let output_index = match *resolution {
+                    ImportResolution::Unresolved => {
+                        let import = &self.global_imports[i];
+                        shared_imports.global_output_index(import.module, import.name)
+                    }
+                    ImportResolution::ResolvedGlobal {
+                        object_index,
+                        local_defined_index,
+                    } => {
+                        if local_defined_index == WASM_DEAD_INDEX {
+                            None
+                        } else {
+                            all_index_bases.get(object_index).and_then(|bases| {
+                                bases.defined_global_base.checked_add(local_defined_index)
+                            })
+                        }
+                    }
+                    ImportResolution::DirectGlobal { output_index } => Some(output_index),
+                    ImportResolution::LinkerDefined(known) => indices.global_index(known),
+                    _ => None,
+                };
+                index_map
+                    .global_indices
+                    .push(output_index.unwrap_or(WASM_DEAD_INDEX));
                 continue;
             }
             match *resolution {
@@ -3240,6 +3293,25 @@ impl<'data> SharedUnresolvedImports<'data> {
             .get(local_import)
             .copied()
             .flatten()
+    }
+
+    /// Output index of a function import that is live in any object.
+    ///
+    /// The per-object maps only contain imports that are live for that object. Debug info may
+    /// reference an import that this object's code doesn't use, so look it up by module and name.
+    fn function_output_index(&self, module: &str, name: &str) -> Option<u32> {
+        self.functions
+            .iter()
+            .position(|import| import.module == module && import.name == name)
+            .and_then(|index| u32::try_from(index).ok())
+    }
+
+    /// Output index of a global import that is live in any object.
+    fn global_output_index(&self, module: &str, name: &str) -> Option<u32> {
+        self.globals
+            .iter()
+            .position(|import| import.module == module && import.name == name)
+            .and_then(|index| u32::try_from(index).ok())
     }
 
     fn to_output_imports(
@@ -3535,12 +3607,6 @@ fn resolve_import_symbols<'data>(
     ensure!(u32::try_from(import_count).is_ok(), "too many Wasm imports");
     let mut resolutions = vec![ImportResolution::Unresolved; import_count];
 
-    let live_imports = match kind {
-        object::wasm::SYM_TYPE_FUNCTION => input.live_function_imports.as_slice(),
-        object::wasm::SYM_TYPE_GLOBAL => input.live_global_imports.as_slice(),
-        _ => &[],
-    };
-
     for (sym_offset, sym) in input.symbols.iter().enumerate() {
         if !sym.is_undefined() || sym.kind != kind {
             continue;
@@ -3549,10 +3615,8 @@ fn resolve_import_symbols<'data>(
         if import_idx >= import_count {
             continue;
         }
-        // Dead import slots are not emitted.
-        if !live_imports.get(import_idx).copied().unwrap_or(false) {
-            continue;
-        }
+        // Dead import slots are not emitted, but debug info may still reference them, so resolve
+        // them too. `build_object_index_map` only keeps definitions that are actually live.
         let resolution = resolve_one_import(
             sym_offset,
             kind,
@@ -3574,9 +3638,6 @@ fn resolve_import_symbols<'data>(
         _ => Vec::new(),
     };
     for (import_idx, name) in import_names.iter().enumerate() {
-        if !live_imports.get(import_idx).copied().unwrap_or(false) {
-            continue;
-        }
         if !matches!(resolutions[import_idx], ImportResolution::Unresolved) {
             continue;
         }
@@ -8806,5 +8867,68 @@ mod tests {
         ));
         assert_eq!(with_data_reloc.types, [void_ty, data_only_ty]);
         assert_eq!(with_data_reloc.object_type_indices[0], [0, 1]);
+    }
+
+    #[test]
+    fn dead_local_import_keeps_shared_output_index() {
+        let ty = GlobalType {
+            content_type: wasmparser::ValType::I32,
+            mutable: true,
+            shared: false,
+        };
+        let mut input = layout_input_with_features(0, &[]);
+        input.types = vec![FuncType::new([], [])];
+        input.function_imports = vec![WasmFunctionImport {
+            module: "env",
+            name: "host_fn",
+            type_index: 0,
+        }];
+        input.live_function_imports = vec![false];
+        input.global_imports = vec![WasmGlobalImport {
+            module: "env",
+            name: "__stack_pointer",
+            ty,
+        }];
+        input.live_global_imports = vec![false];
+
+        let resolutions = ObjectImportResolutions {
+            function_resolutions: vec![ImportResolution::Unresolved],
+            global_resolutions: vec![ImportResolution::LinkerDefined(
+                WasmLinkerSymbol::StackPointer,
+            )],
+        };
+        let shared_imports = SharedUnresolvedImports {
+            functions: vec![SharedFunctionImport {
+                module: "env",
+                name: "host_fn",
+                first_object: 0,
+                local_type_index: 0,
+            }],
+            globals: Vec::new(),
+            function_indices: vec![vec![Some(0)]],
+            global_indices: vec![Vec::new()],
+        };
+        let indices = LinkerDefinedIndices {
+            stack_pointer_global: Some(0),
+            ..Default::default()
+        };
+
+        let index_map = input
+            .build_object_index_map(
+                0,
+                WasmObjectIndexBases {
+                    defined_function_base: 0,
+                    defined_global_base: 0,
+                },
+                &resolutions,
+                &[],
+                &indices,
+                &shared_imports,
+                &[0],
+            )
+            .unwrap();
+
+        assert_eq!(index_map.function_indices, [0]);
+        assert_eq!(index_map.global_indices, [0]);
     }
 }
