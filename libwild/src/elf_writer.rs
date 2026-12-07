@@ -2079,13 +2079,15 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                     .object
                     .symbol(object.symbol_id_range.id_to_input(symbol_id))?;
                 let name = object.object.symbol_name(symbol)?;
-                table_writer.dynsym_writer.copy_symbol_shndx(
+                let entry = table_writer.dynsym_writer.copy_symbol_shndx(
                     symbol,
                     name,
                     0,
                     0,
                     ValueFlags::empty(),
                 )?;
+                let binding = undefined_symbol_binding(res.flags, symbol.st_bind());
+                entry.set_binding_and_type(binding, symbol.st_type());
                 if layout.gnu_version_enabled() {
                     table_writer
                         .version_writer
@@ -3070,12 +3072,27 @@ fn write_symbols<'data, C: ElfClass>(
                         String::from_utf8_lossy(name)
                     )
                 })?;
-            entry.set_info(sym.st_info());
+            let binding =
+                undefined_symbol_binding(layout.flags_for_symbol(symbol_id), sym.st_bind());
+            entry.set_binding_and_type(binding, sym.st_type());
             entry.set_other(sym.st_other());
         }
     }
 
     Ok(())
+}
+
+fn undefined_symbol_binding(
+    flags: ValueFlags,
+    fallback: object::elf::SymbolBind,
+) -> object::elf::SymbolBind {
+    if flags.has_global_undefined_ref() {
+        object::elf::STB_GLOBAL
+    } else if flags.has_weak_undefined_ref() {
+        object::elf::STB_WEAK
+    } else {
+        fallback
+    }
 }
 
 fn apply_relocations<
@@ -7574,13 +7591,7 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                         // this symbol.
                         // `res.flags` is this symbol's ValueFlags as recorded during resolution,
                         // so it already carries the reference-strength bits.
-                        let binding = if res.flags.has_global_undefined_ref() {
-                            object::elf::STB_GLOBAL
-                        } else if res.flags.has_weak_undefined_ref() {
-                            object::elf::STB_WEAK
-                        } else {
-                            symbol.st_bind()
-                        };
+                        let binding = undefined_symbol_binding(res.flags, symbol.st_bind());
 
                         // Note, for undefined symbols, we always use default visibility.
                         entry.set_binding_and_type(binding, symbol_type);

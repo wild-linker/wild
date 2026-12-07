@@ -1462,15 +1462,15 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
             continue;
         }
 
-        let is_weak = symbol_db
-            .file(symbol_db.file_id_for_symbol(undefined.symbol_id))
-            .input_symbol_strength(undefined.symbol_id)
-            == SymbolStrength::Weak;
+        let referencing_file = symbol_db.file(symbol_db.file_id_for_symbol(undefined.symbol_id));
+        let is_weak =
+            referencing_file.input_symbol_strength(undefined.symbol_id) == SymbolStrength::Weak;
+        let is_from_dynamic = referencing_file.is_dynamic();
         if is_weak {
             per_symbol_flags.set_flag(undefined.symbol_id, ValueFlags::UNDEFINED_WEAK);
         }
 
-        match undefined.name {
+        let canonical_id = match undefined.name {
             PreHashedSymbolName::Unversioned(pre_hashed) => {
                 match name_to_id.entry(pre_hashed) {
                     hashbrown::hash_map::Entry::Vacant(entry) => {
@@ -1529,6 +1529,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                         let symbol_id = symbol_id.unwrap_or(undefined.symbol_id);
                         entry.insert(symbol_id);
                         symbol_db.replace_definition(undefined.symbol_id, symbol_id);
+                        symbol_id
                     }
                     hashbrown::hash_map::Entry::Occupied(entry) => {
                         let definition_id = symbol_db.definition(*entry.get());
@@ -1544,6 +1545,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                                 symbol_db.output_kind.is_partial_link(),
                             );
                         }
+                        definition_id
                     }
                 }
             }
@@ -1551,12 +1553,25 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                 match versioned_name_to_id.entry(pre_hashed) {
                     hashbrown::hash_map::Entry::Vacant(entry) => {
                         entry.insert(undefined.symbol_id);
+                        undefined.symbol_id
                     }
                     hashbrown::hash_map::Entry::Occupied(entry) => {
                         symbol_db.replace_definition(undefined.symbol_id, *entry.get());
+                        *entry.get()
                     }
                 }
             }
+        };
+
+        if !is_from_dynamic {
+            per_symbol_flags.set_flag(
+                canonical_id,
+                if is_weak {
+                    ValueFlags::WEAK_UNDEFINED_REF
+                } else {
+                    ValueFlags::GLOBAL_UNDEFINED_REF
+                },
+            );
         }
     }
 }

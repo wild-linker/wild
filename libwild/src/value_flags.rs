@@ -135,7 +135,10 @@ bitflags! {
         /// has global (strong) binding. References coming from other shared objects are
         /// excluded. Only meaningful for symbols defined by a shared object, where the
         /// binding of the import written to .dynsym has to come from the referencing objects
-        /// rather than from the definition in the shared object.
+        /// rather than from the definition in the shared object, and for the canonical symbol
+        /// of a symbol that stays undefined, where the binding written to `.dynsym` or, for a
+        /// partial link, `.symtab` has to come from all the references rather than just the
+        /// canonical one.
         const GLOBAL_UNDEFINED_REF = 1 << 24;
 
         /// At least one undefined reference to this symbol (in any non-shared input object)
