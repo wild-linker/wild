@@ -4793,7 +4793,7 @@ struct ObjectCieDedup<'a, 'data, C: ElfClass> {
     /// Where the object's part of .eh_frame starts, relative to the start of its group's part.
     offset_in_group: u64,
 
-    /// The CIEs that earlier objects write.
+    /// The CIEs that we write, from earlier objects and from earlier in this object.
     written: &'a mut HashMap<CieKey<'data>, CieLocation>,
 
     eh_frame_size: &'a mut u64,
@@ -4806,58 +4806,20 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
         &mut self,
         entries: &EhFrameEntries<'data, R>,
     ) -> SmallVec<[SharedCie; 2]> {
-        #[derive(Clone, Copy)]
-        enum Decision {
-            /// An earlier object writes an identical CIE.
-            UseEarlierObject(CieLocation),
+        let mut shared_cies = SmallVec::new();
 
-            /// An earlier CIE in this object is identical. It's at this index.
-            UseEarlierInObject(usize),
+        // We write the CIEs and FDEs that we keep in input order, one .eh_frame section after the
+        // other, so a CIE that we write goes at the size of what we keep before it. Whether we
+        // write a CIE and where it goes only depend on what comes before it, so we work both out
+        // as we go.
+        let mut offset = 0;
+        let mut next_frame = 0;
 
-            /// We write this CIE and later identical CIEs use it.
-            Write,
-        }
-
-        let mut decisions: SmallVec<[(usize, CieKey<'data>, Decision); 2]> = SmallVec::new();
-        let mut written_here: HashMap<CieKey<'data>, usize> = HashMap::new();
-
-        for (index, cie) in entries.cies.iter().enumerate() {
+        for cie in &entries.cies {
             if !cie.loaded {
                 continue;
             }
-            let key = self.key::<A, R>(cie);
-            let decision = if let Some(location) = self.written.get(&key) {
-                Decision::UseEarlierObject(*location)
-            } else if let Some(&earlier) = written_here.get(&key) {
-                Decision::UseEarlierInObject(earlier)
-            } else {
-                written_here.insert(key.clone(), index);
-                Decision::Write
-            };
-            if !matches!(decision, Decision::Write) {
-                // We allocated space for the CIE and its dynamic relocations when we loaded it.
-                // We're not writing it after all.
-                *self.eh_frame_size -= cie.cie.bytes.len() as u64;
-                self.unused_dynamic_relocations.add(cie.dynamic_relocations);
-            }
-            decisions.push((index, key, decision));
-        }
 
-        if decisions.is_empty() {
-            return SmallVec::new();
-        }
-
-        // Work out where the CIEs that we write end up. We write the CIEs and FDEs that we keep in
-        // input order, one .eh_frame section after the other, so a CIE's offset is the size of
-        // what we keep before it.
-        let mut written_offsets: SmallVec<[(usize, u64); 2]> = SmallVec::new();
-        let mut offset = 0;
-        let mut next_frame = 0;
-        let mut pending = decisions.iter().peekable();
-        for (index, cie) in entries.cies.iter().enumerate() {
-            if written_offsets.len() == written_here.len() {
-                break;
-            }
             let frames_before = cie.frames_before as usize;
             offset += entries.frames[next_frame..frames_before]
                 .iter()
@@ -4866,46 +4828,33 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
                 .sum::<u64>();
             next_frame = frames_before;
 
-            // Every CIE that we loaded has a decision, so we write a CIE only if it says so.
-            if let Some((_, _, Decision::Write)) = pending.next_if(|(i, ..)| *i == index) {
-                written_offsets.push((index, offset));
-                offset += cie.cie.bytes.len() as u64;
-            }
-        }
-        let group_index = self.group_index;
-        let object_offset_in_group = self.offset_in_group;
-        let location_of = |index: usize| {
-            let (_, offset) = written_offsets
-                .iter()
-                .find(|(i, _)| *i == index)
-                .expect("Every CIE that we write has an offset");
-            CieLocation {
-                group_index,
-                offset_in_group: object_offset_in_group + offset,
-            }
-        };
-
-        decisions
-            .into_iter()
-            .map(|(index, key, decision)| {
-                let (location, is_written_here) = match decision {
-                    Decision::UseEarlierObject(location) => (location, false),
-                    Decision::UseEarlierInObject(earlier) => (location_of(earlier), false),
-                    Decision::Write => {
-                        let location = location_of(index);
-                        self.written.insert(key, location);
-                        (location, true)
-                    }
+            let key = self.key::<A, R>(cie);
+            let (location, is_written_here) = if let Some(&location) = self.written.get(&key) {
+                // We write an identical CIE earlier, in this object or an earlier one. We allocated
+                // space for this CIE and its dynamic relocations when we loaded it, but we're not
+                // writing it after all.
+                *self.eh_frame_size -= cie.cie.bytes.len() as u64;
+                self.unused_dynamic_relocations.add(cie.dynamic_relocations);
+                (location, false)
+            } else {
+                let location = CieLocation {
+                    group_index: self.group_index,
+                    offset_in_group: self.offset_in_group + offset,
                 };
-                let cie = &entries.cies[index];
-                SharedCie {
-                    eh_frame_section_index: cie.eh_frame_section_index,
-                    input_offset: cie.offset,
-                    location,
-                    is_written_here,
-                }
-            })
-            .collect()
+                self.written.insert(key, location);
+                offset += cie.cie.bytes.len() as u64;
+                (location, true)
+            };
+
+            shared_cies.push(SharedCie {
+                eh_frame_section_index: cie.eh_frame_section_index,
+                input_offset: cie.offset,
+                location,
+                is_written_here,
+            });
+        }
+
+        shared_cies
     }
 
     fn key<A: Arch<Platform = Elf<C>>, R: Relocation<Platform = Elf<C>>>(
