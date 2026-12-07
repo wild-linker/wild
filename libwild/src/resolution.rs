@@ -1891,6 +1891,11 @@ fn resolve_section<'data, P: Platform>(
         }
         outcome @ (SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep) => {
             must_load |= matches!(outcome, SectionRuleOutcome::CustomKeep);
+            // Relocations in sections that are already kept should still keep their targets alive.
+            is_debug_info = !must_load
+                && args.should_gc_sections()
+                && !args.should_output_partial_object()
+                && P::retain_unreferenced_section(section_name, input_section);
             part_id = PartId::CUSTOM_PLACEHOLDER;
             unloaded_section = UnloadedSection::new();
             unloaded_section.start_stop_eligible = !section_name.starts_with(b".");
