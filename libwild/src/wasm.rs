@@ -170,9 +170,6 @@ const EMPTY_FUNCTION_BODY: &[u8] = &[0x00, 0x0b];
 /// Undefined weak function stubs.
 const UNREACHABLE_FUNCTION_BODY: &[u8] = &[0x00, 0x00, 0x0b];
 
-/// `i32.const` body for `LINKER_MEMORY_BASE`.
-const LINKER_MEMORY_BASE_INIT_EXPR: &[u8] = &[0x41, 0x80, 0x08];
-
 /// `i32.const 0` for `__tls_base` and GOT slots.
 const ZERO_I32_INIT_EXPR: &[u8] = &[0x41, 0x00];
 
@@ -1340,6 +1337,16 @@ fn data_start_address(
         return Ok(stack_size);
     }
     Ok(global_base.unwrap_or(memory_base))
+}
+
+/// Final linear-memory layout that linker-defined data symbols resolve against.
+#[derive(Debug, Clone, Copy)]
+struct MemoryLayout {
+    data_start: u32,
+    data_end: u32,
+    stack_size: u32,
+    heap_end: Option<u32>,
+    stack_first: bool,
 }
 
 /// Initial `__stack_pointer` value for the chosen stack layout.
@@ -2923,7 +2930,6 @@ impl<'data> WasmObjectLayoutInput<'data> {
                     index_map.function_indices.push(output_function_index);
                 }
                 ImportResolution::ResolvedGlobal { .. }
-                | ImportResolution::DirectGlobal { .. }
                 | ImportResolution::GotMemSlot(_)
                 | ImportResolution::GotFuncSlot(_)
                 | ImportResolution::UndefinedGlobal => {
@@ -2955,14 +2961,17 @@ impl<'data> WasmObjectLayoutInput<'data> {
                         .with_context(|| format!("missing reserved Wasm global for {known:?}"))?;
                     index_map.global_indices.push(index);
                 }
-                ImportResolution::DirectGlobal { output_index } => {
-                    index_map.global_indices.push(output_index);
+                ImportResolution::GotMemSlot(slot) => {
+                    let base = indices
+                        .got_mem_global_base
+                        .context("missing GOT.mem base")?;
+                    index_map.global_indices.push(base + slot);
                 }
-                ImportResolution::GotMemSlot(_) => {
-                    bail!("GOT.mem slot was not converted to a module global index");
-                }
-                ImportResolution::GotFuncSlot(_) => {
-                    bail!("GOT.func slot was not converted to a module global index");
+                ImportResolution::GotFuncSlot(slot) => {
+                    let base = indices
+                        .got_func_global_base
+                        .context("missing GOT.func base")?;
+                    index_map.global_indices.push(base + slot);
                 }
                 ImportResolution::ResolvedGlobal {
                     object_index,
@@ -3076,12 +3085,10 @@ enum ImportResolution {
     WeakUndefStub { stub_index: u32 },
     /// Unresolved global that is not imported. Its index relocates as `u32::MAX`.
     UndefinedGlobal,
-    /// Fixed module global index (GOT.mem / GOT.func entry).
-    DirectGlobal { output_index: u32 },
-    /// GOT.mem slot pending final module global index.
-    GotMemSlot(usize),
-    /// GOT.func slot pending final module global index.
-    GotFuncSlot(usize),
+    /// GOT.mem entry, numbered from `got_mem_global_base`.
+    GotMemSlot(u32),
+    /// GOT.func entry, numbered from `got_func_global_base`.
+    GotFuncSlot(u32),
 }
 
 #[derive(Debug, Default)]
@@ -3639,9 +3646,6 @@ struct LinkerDefinedIndices {
     tls_base_global: Option<u32>,
     tls_size_global: Option<u32>,
     tls_align_global: Option<u32>,
-    /// Index of `__stack_pointer` among the defined globals prepended by
-    /// `emit_reserved_linker_definitions` (not the Wasm module global index).
-    stack_pointer_defined_slot: Option<u32>,
     call_ctors_func: Option<u32>,
     init_tls_func: Option<u32>,
     init_memory_func: Option<u32>,
@@ -3654,16 +3658,12 @@ struct LinkerDefinedIndices {
     global_import_count: u32,
     /// First module global index for GOT.mem entries.
     got_mem_global_base: Option<u32>,
-    got_mem_count: u32,
     /// First module global index for GOT.func entries.
     got_func_global_base: Option<u32>,
-    got_func_count: u32,
     /// First module global index for `--export-dynamic` data address globals.
     dynamic_data_global_base: Option<u32>,
-    dynamic_data_count: u32,
     /// First module global index for `--export` data address globals.
     force_data_global_base: Option<u32>,
-    force_data_count: u32,
     data_address_globals: Vec<(WasmLinkerSymbol, u32)>,
     // Linker symbols named by `--export` / `--export-if-defined`.
     requested_exports: Vec<WasmLinkerSymbol>,
@@ -3694,13 +3694,21 @@ struct GotFuncEntry {
     symbol_offset: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct GotSlots<E> {
     entries: Vec<E>,
-    per_object_global_indices: Vec<Vec<Option<u32>>>,
+    // Per object, the slot each linking symbol uses, if any.
+    per_object_slots: Vec<Vec<Option<u32>>>,
 }
 
 impl<E> GotSlots<E> {
+    fn new(num_objects: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            per_object_slots: Vec::with_capacity(num_objects),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -3708,19 +3716,41 @@ impl<E> GotSlots<E> {
     fn len(&self) -> u32 {
         self.entries.len() as u32
     }
+
+    /// Adds one object's GOT relocation hits. Each definition gets a slot at its first hit.
+    fn add_object_hits(
+        &mut self,
+        def_to_slot: &mut HashMap<SymbolId, u32>,
+        symbol_count: usize,
+        hits: Vec<(usize, SymbolId)>,
+        mut new_entry: impl FnMut(SymbolId, usize) -> Result<E>,
+    ) -> Result {
+        let mut slots = if hits.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; symbol_count]
+        };
+        for (sym_idx, def_id) in hits {
+            let slot = match def_to_slot.entry(def_id) {
+                hashbrown::hash_map::Entry::Occupied(entry) => *entry.get(),
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    self.entries.push(new_entry(def_id, sym_idx)?);
+                    *entry.insert(self.len() - 1)
+                }
+            };
+            slots[sym_idx] = Some(slot);
+        }
+        self.per_object_slots.push(slots);
+        Ok(())
+    }
 }
 
 type GotMem = GotSlots<GotMemEntry>;
 type GotFunc = GotSlots<GotFuncEntry>;
 
-/// Per-object map of linking symbol index to provisional GOT slot.
-type GotSlotMap = Vec<Vec<Option<usize>>>;
-
 struct LayoutRelocScan {
     got_mem: GotMem,
     got_func: GotFunc,
-    per_object_got_mem_slots: GotSlotMap,
-    per_object_got_func_slots: GotSlotMap,
     needs_memory_base: bool,
     needs_table_base: bool,
     needs_table: bool,
@@ -3743,7 +3773,7 @@ fn setup_got_mem_and_indices<'data>(
 )> {
     timing_phase!("Setup Wasm GOT and indices");
 
-    let mut scan = scan_layout_relocations(layout_inputs, symbol_db, file_id_to_index)?;
+    let scan = scan_layout_relocations(layout_inputs, symbol_db, file_id_to_index)?;
 
     let mut weak_undef_stubs = {
         timing_phase!("Absorb Wasm GOT and weak-undef imports");
@@ -3777,64 +3807,33 @@ fn setup_got_mem_and_indices<'data>(
     }
     let shared_imports = collect_shared_unresolved_imports(layout_inputs, resolutions)?;
 
-    let indices =
-        {
-            timing_phase!("Reserve linker-defined Wasm indices");
-            let has_tls = layout_inputs.iter().any(input_has_tls_segments);
-            let indices = LinkerDefinedIndices::compute(
-                layout_inputs,
-                resolutions,
-                shared_imports.function_count(),
-                shared_imports.global_count(),
-                weak_undef_stubs,
-                &LinkerDefinedIndexRequest {
-                    has_init_funcs,
-                    export_symbols: requested_linker_export_symbols(symbol_db.args),
-                    // Executables always get a defined linear memory.
-                    has_memory: true,
-                    got_mem_count: scan.got_mem.len(),
-                    got_func_count: scan.got_func.len(),
-                    dynamic_data_count,
-                    force_data_count,
-                    needs_memory_base: scan.needs_memory_base,
-                    needs_table_base: scan.needs_table_base,
-                    shared_memory: symbol_db.args.shared_memory,
-                    has_tls,
-                    needs_init_memory: symbol_db.args.shared_memory
-                        && (has_tls || layout_inputs.iter().any(input_has_shared_init_segment)),
-                },
-            )?;
-
-            if !scan.got_mem.is_empty() {
-                let first_got = indices
-                    .got_mem_global_base
-                    .context("GOT.mem entries present but no global base reserved")?;
-                scan.got_mem.per_object_global_indices =
-                    assign_got_slot_global_indices(&scan.per_object_got_mem_slots, first_got)?;
-                finalize_got_import_resolutions(resolutions, first_got, |resolution| {
-                    match resolution {
-                        ImportResolution::GotMemSlot(slot) => Some(slot),
-                        _ => None,
-                    }
-                })?;
-            }
-
-            if !scan.got_func.is_empty() {
-                let first_got = indices
-                    .got_func_global_base
-                    .context("GOT.func entries present but no global base reserved")?;
-                scan.got_func.per_object_global_indices =
-                    assign_got_slot_global_indices(&scan.per_object_got_func_slots, first_got)?;
-                finalize_got_import_resolutions(resolutions, first_got, |resolution| {
-                    match resolution {
-                        ImportResolution::GotFuncSlot(slot) => Some(slot),
-                        _ => None,
-                    }
-                })?;
-            }
-
-            indices
-        };
+    let indices = {
+        timing_phase!("Reserve linker-defined Wasm indices");
+        let has_tls = layout_inputs.iter().any(input_has_tls_segments);
+        LinkerDefinedIndices::compute(
+            layout_inputs,
+            resolutions,
+            shared_imports.function_count(),
+            shared_imports.global_count(),
+            weak_undef_stubs,
+            &LinkerDefinedIndexRequest {
+                has_init_funcs,
+                export_symbols: requested_linker_export_symbols(symbol_db.args),
+                // Executables always get a defined linear memory.
+                has_memory: true,
+                got_mem_count: scan.got_mem.len(),
+                got_func_count: scan.got_func.len(),
+                dynamic_data_count,
+                force_data_count,
+                needs_memory_base: scan.needs_memory_base,
+                needs_table_base: scan.needs_table_base,
+                shared_memory: symbol_db.args.shared_memory,
+                has_tls,
+                needs_init_memory: symbol_db.args.shared_memory
+                    && (has_tls || layout_inputs.iter().any(input_has_shared_init_segment)),
+            },
+        )?
+    };
 
     Ok((indices, scan, shared_imports))
 }
@@ -4130,9 +4129,7 @@ fn note_undefined_data_from_reloc(
 
 /// Per-object scan of layout relocations.
 struct ObjectRelocScan {
-    got_mem_first: Vec<SymbolId>,
     got_mem_hits: Vec<(usize, SymbolId)>,
-    got_func_first: Vec<(SymbolId, usize)>,
     got_func_hits: Vec<(usize, SymbolId)>,
     table_syms: Vec<usize>,
     needs_memory_base: bool,
@@ -4148,11 +4145,7 @@ fn scan_object_layout_relocations(
 ) -> Result<ObjectRelocScan> {
     verbose_timing_phase!("Scan Wasm object layout relocations");
 
-    let mut got_mem_first = Vec::new();
-    let mut got_mem_seen = HashSet::new();
     let mut got_mem_hits = Vec::new();
-    let mut got_func_first = Vec::new();
-    let mut got_func_seen = HashSet::new();
     let mut got_func_hits = Vec::new();
     let mut table_syms = Vec::new();
     let mut table_sym_seen = HashSet::new();
@@ -4216,19 +4209,11 @@ fn scan_object_layout_relocations(
                 match sym.kind {
                     object::wasm::SYM_TYPE_DATA => {
                         let symbol_id = input.symbol_id_range.offset_to_id(sym_idx);
-                        let def_id = symbol_db.definition(symbol_id);
-                        if got_mem_seen.insert(def_id) {
-                            got_mem_first.push(def_id);
-                        }
-                        got_mem_hits.push((sym_idx, def_id));
+                        got_mem_hits.push((sym_idx, symbol_db.definition(symbol_id)));
                     }
                     object::wasm::SYM_TYPE_FUNCTION => {
                         let symbol_id = input.symbol_id_range.offset_to_id(sym_idx);
-                        let def_id = symbol_db.definition(symbol_id);
-                        if got_func_seen.insert(def_id) {
-                            got_func_first.push((def_id, sym_idx));
-                        }
-                        got_func_hits.push((sym_idx, def_id));
+                        got_func_hits.push((sym_idx, symbol_db.definition(symbol_id)));
                         // Ensure the function appears in the indirect table (null weak stubs
                         // are skipped later when assigning slots).
                         needs_table = true;
@@ -4244,9 +4229,7 @@ fn scan_object_layout_relocations(
     }
 
     Ok(ObjectRelocScan {
-        got_mem_first,
         got_mem_hits,
-        got_func_first,
         got_func_hits,
         table_syms,
         needs_memory_base,
@@ -4269,12 +4252,10 @@ fn scan_layout_relocations(
         .map(|input| scan_object_layout_relocations(input, symbol_db, check_undefined_data))
         .collect();
 
-    let mut mem_def_to_slot: HashMap<SymbolId, usize> = HashMap::new();
-    let mut mem_entries = Vec::new();
-    let mut per_object_got_mem_slots = vec![Vec::new(); layout_inputs.len()];
-    let mut func_def_to_slot: HashMap<SymbolId, usize> = HashMap::new();
-    let mut func_entries = Vec::new();
-    let mut per_object_got_func_slots = vec![Vec::new(); layout_inputs.len()];
+    let mut got_mem = GotMem::new(layout_inputs.len());
+    let mut mem_def_to_slot = HashMap::new();
+    let mut got_func = GotFunc::new(layout_inputs.len());
+    let mut func_def_to_slot = HashMap::new();
     let mut needs_memory_base = false;
     let mut needs_table_base = false;
     let mut needs_table = false;
@@ -4295,66 +4276,37 @@ fn scan_layout_relocations(
         }
         table_index_symbol_indices[obj_idx] = scan.table_syms;
 
-        for def_id in scan.got_mem_first {
-            if let hashbrown::hash_map::Entry::Vacant(entry) = mem_def_to_slot.entry(def_id) {
-                let def = resolve_got_mem_def(def_id, layout_inputs, symbol_db, file_id_to_index)?;
-                let slot = mem_entries.len();
-                entry.insert(slot);
-                mem_entries.push(GotMemEntry {
+        let symbol_count = layout_inputs[obj_idx].symbols.len();
+        got_mem.add_object_hits(
+            &mut mem_def_to_slot,
+            symbol_count,
+            scan.got_mem_hits,
+            |def_id, _| {
+                Ok(GotMemEntry {
                     def_symbol_id: def_id,
-                    def,
-                });
-            }
-        }
-        for (def_id, symbol_offset) in scan.got_func_first {
-            if let hashbrown::hash_map::Entry::Vacant(entry) = func_def_to_slot.entry(def_id) {
-                let slot = func_entries.len();
-                entry.insert(slot);
-                func_entries.push(GotFuncEntry {
+                    def: resolve_got_mem_def(def_id, layout_inputs, symbol_db, file_id_to_index)?,
+                })
+            },
+        )?;
+        got_func.add_object_hits(
+            &mut func_def_to_slot,
+            symbol_count,
+            scan.got_func_hits,
+            |def_id, symbol_offset| {
+                Ok(GotFuncEntry {
                     def_symbol_id: def_id,
                     object_index: obj_idx,
                     symbol_offset,
-                });
-            }
-        }
-
-        let got_mem_hits = scan
-            .got_mem_hits
-            .into_iter()
-            .map(|(sym_idx, def_id)| (sym_idx, mem_def_to_slot[&def_id]))
-            .collect();
-        let got_func_hits = scan
-            .got_func_hits
-            .into_iter()
-            .map(|(sym_idx, def_id)| (sym_idx, func_def_to_slot[&def_id]))
-            .collect();
-        assign_got_hits(
-            &mut per_object_got_mem_slots,
-            obj_idx,
-            layout_inputs[obj_idx].symbols.len(),
-            got_mem_hits,
-        );
-        assign_got_hits(
-            &mut per_object_got_func_slots,
-            obj_idx,
-            layout_inputs[obj_idx].symbols.len(),
-            got_func_hits,
-        );
+                })
+            },
+        )?;
     }
 
     emit_unresolved_symbol_diagnostics(undefined_data_errors, symbol_db)?;
 
     Ok(LayoutRelocScan {
-        got_mem: GotMem {
-            entries: mem_entries,
-            per_object_global_indices: Vec::new(),
-        },
-        got_func: GotFunc {
-            entries: func_entries,
-            per_object_global_indices: Vec::new(),
-        },
-        per_object_got_mem_slots,
-        per_object_got_func_slots,
+        got_mem,
+        got_func,
         needs_memory_base,
         needs_table_base,
         needs_table,
@@ -4362,59 +4314,19 @@ fn scan_layout_relocations(
     })
 }
 
-fn assign_got_slot_global_indices(
-    per_object_slots: &GotSlotMap,
-    first_global_index: u32,
-) -> Result<Vec<Vec<Option<u32>>>> {
-    let mut per_object = Vec::with_capacity(per_object_slots.len());
-    for obj_map in per_object_slots {
-        if obj_map.is_empty() {
-            per_object.push(Vec::new());
-            continue;
-        }
-        let mut out = Vec::with_capacity(obj_map.len());
-        for slot in obj_map {
-            out.push(match slot {
-                Some(s) => Some(
-                    first_global_index
-                        .checked_add(*s as u32)
-                        .context("Wasm global index overflow")?,
-                ),
-                None => None,
-            });
-        }
-        per_object.push(out);
-    }
-    Ok(per_object)
-}
-
-fn assign_got_hits(
-    dst: &mut [Vec<Option<usize>>],
-    obj_idx: usize,
-    symbol_count: usize,
-    hits: Vec<(usize, usize)>,
-) {
-    if hits.is_empty() {
-        return;
-    }
-    let mut obj_map = vec![None; symbol_count];
-    for (sym_idx, slot) in hits {
-        obj_map[sym_idx] = Some(slot);
-    }
-    dst[obj_idx] = obj_map;
-}
-
 fn apply_got_to_index_maps<'a, E>(
     dsts: impl Iterator<Item = &'a mut Vec<Option<u32>>>,
     got: &GotSlots<E>,
+    base: Option<u32>,
 ) {
-    if got.is_empty() {
+    let Some(base) = base else {
         return;
-    }
-    for (dst, src) in dsts.zip(got.per_object_global_indices.iter()) {
-        if !src.is_empty() {
-            *dst = src.clone();
-        }
+    };
+    for (dst, slots) in dsts.zip(&got.per_object_slots) {
+        *dst = slots
+            .iter()
+            .map(|slot| slot.map(|slot| base + slot))
+            .collect();
     }
 }
 
@@ -4463,7 +4375,7 @@ fn absorb_got_imports<E>(
     got: &GotSlots<E>,
     module: &str,
     def_symbol_id: impl Fn(&E) -> SymbolId,
-    to_resolution: impl Fn(usize) -> ImportResolution,
+    to_resolution: impl Fn(u32) -> ImportResolution,
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     resolutions: &mut [ObjectImportResolutions],
     symbol_db: &SymbolDb<'_, Wasm>,
@@ -4472,22 +4384,15 @@ fn absorb_got_imports<E>(
         return Ok(());
     }
 
-    let names: Vec<UnversionedSymbolName<'_>> = got
-        .entries
-        .iter()
-        .map(|entry| {
-            let id = def_symbol_id(entry);
-            symbol_db.symbol_name(id).with_context(|| {
-                format!(
-                    "{module} entry missing symbol name for `{}`",
-                    symbol_db.symbol_name_for_display(id)
-                )
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let mut name_to_slot: HashMap<&[u8], usize> = HashMap::new();
-    for (slot, name) in names.iter().enumerate() {
+    let mut name_to_slot = HashMap::new();
+    for (slot, entry) in (0..).zip(&got.entries) {
+        let id = def_symbol_id(entry);
+        let name = symbol_db.symbol_name(id).with_context(|| {
+            format!(
+                "{module} entry missing symbol name for `{}`",
+                symbol_db.symbol_name_for_display(id)
+            )
+        })?;
         name_to_slot.entry(name.bytes()).or_insert(slot);
     }
 
@@ -4508,114 +4413,12 @@ fn absorb_got_imports<E>(
     Ok(())
 }
 
-fn finalize_got_import_resolutions(
-    resolutions: &mut [ObjectImportResolutions],
-    first_got: u32,
-    take_slot: impl Fn(ImportResolution) -> Option<usize>,
-) -> Result {
-    for res in resolutions.iter_mut() {
-        for resolution in &mut res.global_resolutions {
-            let Some(slot) = take_slot(*resolution) else {
-                continue;
-            };
-            let output_index = first_got
-                .checked_add(slot as u32)
-                .context("Wasm global index overflow")?;
-            *resolution = ImportResolution::DirectGlobal { output_index };
-        }
-    }
-    Ok(())
-}
-
-fn fill_got_mem_inits(
-    layout: &mut WasmLayout<'_>,
-    indices: &LinkerDefinedIndices,
-    got_mem: &GotMem,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
-    stack_first: bool,
-) -> Result {
-    let Some(got_base) = indices.got_mem_global_base else {
-        return Ok(());
-    };
-    let defined_slot = (got_base - indices.global_import_count) as usize;
-
-    for (i, entry) in got_mem.entries.iter().enumerate() {
-        let global_slot = defined_slot + i;
-        let global = layout
-            .globals
-            .get_mut(global_slot)
-            .with_context(|| format!("GOT.mem global slot {global_slot} out of range"))?;
-        let addr = match entry.def {
-            GotMemDef::Object {
-                object_index,
-                symbol_offset,
-            } => layout.object_index_maps[object_index]
-                .data_addresses
-                .get(symbol_offset)
-                .copied()
-                .context("GOT.mem missing data address for definition")?,
-            GotMemDef::LinkerDefined(known) => WasmDataAddress::Placed(
-                known
-                    .data_address(data_start, data_end, stack_size, heap_end, stack_first)?
-                    .with_context(|| {
-                        format!(
-                            "GOT.mem linker-defined symbol `{}` has no data address",
-                            std::str::from_utf8(known.name()).unwrap_or("?")
-                        )
-                    })?,
-            ),
-        };
-        // Shared-memory TLS has no single address. `__wasm_init_tls` writes this mutable slot.
-        if matches!(addr, WasmDataAddress::TlsOffset(_)) {
-            global.ty.mutable = true;
-            global.init_expr_body = Cow::Borrowed(ZERO_I32_INIT_EXPR);
-            continue;
-        }
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(
-            memory_address_base(addr)?.unwrap_or(0),
-        ));
-    }
-    Ok(())
-}
-
-fn fill_exported_data_global_inits(
-    layout: &mut WasmLayout<'_>,
-    indices: &LinkerDefinedIndices,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
-    stack_first: bool,
-) -> Result {
-    for &(known, global_index) in &indices.data_address_globals {
-        let addr = known
-            .data_address(data_start, data_end, stack_size, heap_end, stack_first)?
-            .with_context(|| {
-                format!(
-                    "linker-defined symbol `{}` has no address to export",
-                    std::str::from_utf8(known.name()).unwrap_or("?")
-                )
-            })?;
-        let defined_slot = (global_index - indices.global_import_count) as usize;
-        let global = layout
-            .globals
-            .get_mut(defined_slot)
-            .with_context(|| format!("exported data global slot {defined_slot} out of range"))?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(addr));
-    }
-    Ok(())
-}
-
 /// Fill GOT.func globals with table indices. Requires the indirect function table first. Undefined
 /// weak targets resolve through `function_indices` to unreachable stubs.
 fn fill_got_func_inits(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
     got_func: &GotFunc,
-    layout_inputs: &[WasmObjectLayoutInput<'_>],
 ) -> Result {
     let Some(got_base) = indices.got_func_global_base else {
         return Ok(());
@@ -4623,19 +4426,7 @@ fn fill_got_func_inits(
     let defined_slot = (got_base - indices.global_import_count) as usize;
 
     for (i, entry) in got_func.entries.iter().enumerate() {
-        let input = layout_inputs.get(entry.object_index).with_context(|| {
-            format!("GOT.func object index {} out of range", entry.object_index)
-        })?;
-        let sym = input.symbols.get(entry.symbol_offset).with_context(|| {
-            format!(
-                "GOT.func symbol offset {} out of range",
-                entry.symbol_offset
-            )
-        })?;
-        ensure!(
-            sym.kind == object::wasm::SYM_TYPE_FUNCTION,
-            "GOT.func symbol is not a function"
-        );
+        let sym = &layout.per_object_symbols[entry.object_index][entry.symbol_offset];
         let func_out = layout.object_index_maps[entry.object_index]
             .output_function_index(entry.symbol_offset, sym)?;
         let slot = layout
@@ -4648,13 +4439,9 @@ fn fill_got_func_inits(
             "GOT.func function {func_out} has no indirect table slot"
         );
 
-        let global_slot = defined_slot + i;
-        let global = layout
-            .globals
-            .get_mut(global_slot)
-            .with_context(|| format!("GOT.func global slot {global_slot} out of range"))?;
         let table_i32 = i32::try_from(slot).context("GOT.func table index out of i32 range")?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_body(table_i32));
+        layout.globals[defined_slot + i].init_expr_body =
+            Cow::Owned(encode_i32_const_body(table_i32));
     }
     Ok(())
 }
@@ -4759,9 +4546,6 @@ impl LinkerDefinedIndices {
         }
 
         let mut next_global = global_import_count;
-        // Defined-global slot before `__stack_pointer` (used for its init expression).
-        let stack_pointer_defined_slot =
-            Some(u32::from(needs_memory_base) + u32::from(needs_table_base));
         let memory_base_global = take_index(&mut next_global, needs_memory_base);
         let table_base_global = take_index(&mut next_global, needs_table_base);
         let stack_pointer_global = take_index(&mut next_global, true);
@@ -4801,7 +4585,6 @@ impl LinkerDefinedIndices {
             tls_base_global,
             tls_size_global,
             tls_align_global,
-            stack_pointer_defined_slot,
             call_ctors_func,
             init_tls_func,
             init_memory_func,
@@ -4811,13 +4594,9 @@ impl LinkerDefinedIndices {
             num_defined_functions,
             global_import_count,
             got_mem_global_base,
-            got_mem_count: request.got_mem_count,
             got_func_global_base,
-            got_func_count: request.got_func_count,
             dynamic_data_global_base,
-            dynamic_data_count: request.dynamic_data_count,
             force_data_global_base,
-            force_data_count: request.force_data_count,
             data_address_globals,
             requested_exports: request.export_symbols.clone(),
             memory_base_init,
@@ -5178,22 +4957,120 @@ fn collect_sorted_init_function_calls(
         .collect())
 }
 
-fn push_i32_global<'data>(
-    dst: &mut Vec<OutputGlobal<'data>>,
+fn i32_global<'data>(
     mutable: bool,
-    init_expr_body: Cow<'data, [u8]>,
-) {
-    dst.push(OutputGlobal {
+    init_expr_body: impl Into<Cow<'data, [u8]>>,
+) -> OutputGlobal<'data> {
+    OutputGlobal {
         ty: GlobalType {
             content_type: wasmparser::ValType::I32,
             mutable,
             shared: false,
         },
-        init_expr_body,
-    });
+        init_expr_body: init_expr_body.into(),
+    }
 }
 
-fn emit_reserved_linker_definitions(
+fn emit_linker_defined_globals(
+    layout: &mut WasmLayout<'_>,
+    indices: &LinkerDefinedIndices,
+    memory: &MemoryLayout,
+    got_mem: &GotMem,
+    got_func: &GotFunc,
+    dynamic_data_exports: &[DynamicExport<'_>],
+    force_data_exports: &[DynamicExport<'_>],
+) -> Result {
+    let constant = |value| i32_global(false, encode_i32_const_u32(value));
+    let mut globals = Vec::with_capacity(indices.num_defined_globals as usize);
+    if indices.memory_base_global.is_some() {
+        globals.push(constant(indices.memory_base_init));
+    }
+    if indices.table_base_global.is_some() {
+        globals.push(constant(layout.table_base));
+    }
+    if indices.stack_pointer_global.is_some() {
+        let sp = stack_pointer_init(memory.data_end, memory.stack_size, memory.stack_first)?;
+        globals.push(i32_global(true, encode_i32_const_u32(sp)));
+    }
+    if indices.tls_base_global.is_some() {
+        globals.push(if layout.shared_memory_tls {
+            i32_global(true, ZERO_I32_INIT_EXPR)
+        } else {
+            constant(layout.tls_base)
+        });
+    }
+    if indices.tls_size_global.is_some() {
+        globals.push(i32_global(false, i32_const_for_u32(layout.tls_size)?));
+    }
+    if indices.tls_align_global.is_some() {
+        globals.push(i32_global(false, i32_const_for_u32(layout.tls_align)?));
+    }
+    // Address globals are immutable, like wasm-ld's static `GOT.data.internal.*`.
+    for &(known, _) in &indices.data_address_globals {
+        let addr = known.data_address(memory)?.with_context(|| {
+            format!(
+                "linker-defined symbol `{}` has no address to export",
+                std::str::from_utf8(known.name()).unwrap_or("?")
+            )
+        })?;
+        globals.push(constant(addr));
+    }
+    for entry in &got_mem.entries {
+        let addr = match entry.def {
+            GotMemDef::Object {
+                object_index,
+                symbol_offset,
+            } => layout.object_index_maps[object_index]
+                .data_addresses
+                .get(symbol_offset)
+                .copied()
+                .context("GOT.mem missing data address for definition")?,
+            GotMemDef::LinkerDefined(known) => {
+                WasmDataAddress::Placed(known.data_address(memory)?.with_context(|| {
+                    format!(
+                        "GOT.mem linker-defined symbol `{}` has no data address",
+                        std::str::from_utf8(known.name()).unwrap_or("?")
+                    )
+                })?)
+            }
+        };
+        // Shared-memory TLS has no single address. `__wasm_init_tls` writes this mutable slot.
+        globals.push(if matches!(addr, WasmDataAddress::TlsOffset(_)) {
+            i32_global(true, ZERO_I32_INIT_EXPR)
+        } else {
+            constant(memory_address_base(addr)?.unwrap_or(0))
+        });
+    }
+    globals.extend((0..got_func.len()).map(|_| i32_global(false, ZERO_I32_INIT_EXPR)));
+    for (exports, what) in [
+        (dynamic_data_exports, "--export-dynamic"),
+        (force_data_exports, "--export"),
+    ] {
+        for export in exports {
+            let sym = layout.per_object_symbols[export.object_index][export.symbol_offset];
+            let addr = layout.object_index_maps[export.object_index]
+                .data_addresses
+                .get(export.symbol_offset)
+                .copied()
+                .with_context(|| format!("{what} missing data address for definition"))?;
+            ensure!(
+                !matches!(addr, WasmDataAddress::Missing),
+                "{what} data symbol `{}` has no address",
+                export.name
+            );
+            globals.push(constant(if sym.flags.contains(object::wasm::SYM_TLS) {
+                tls_reloc_value(addr, layout.tls_base, 0)?
+            } else {
+                memory_address_base(addr)?.unwrap_or(0)
+            }));
+        }
+    }
+    debug_assert_eq!(globals.len(), indices.num_defined_globals as usize);
+    layout.globals.splice(0..0, globals);
+    Ok(())
+}
+
+fn emit_linker_defined_functions(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
     call_ctors_body: Option<Vec<u8>>,
@@ -5201,74 +5078,6 @@ fn emit_reserved_linker_definitions(
     tls_pointer_fixups: &[TlsPointerFixup],
     tls_got_fixups: &[TlsGotFixup],
 ) -> Result {
-    let mut linker_globals = Vec::with_capacity(indices.num_defined_globals as usize);
-    if indices.memory_base_global.is_some() {
-        push_i32_global(
-            &mut linker_globals,
-            false,
-            Cow::Owned(encode_i32_const_u32(indices.memory_base_init)),
-        );
-    }
-    if indices.table_base_global.is_some() {
-        push_i32_global(
-            &mut linker_globals,
-            false,
-            Cow::Owned(encode_i32_const_u32(layout.table_base)),
-        );
-    }
-    if indices.stack_pointer_global.is_some() {
-        push_i32_global(
-            &mut linker_globals,
-            true,
-            Cow::Borrowed(LINKER_MEMORY_BASE_INIT_EXPR),
-        );
-    }
-    if indices.tls_base_global.is_some() {
-        if layout.shared_memory_tls {
-            push_i32_global(&mut linker_globals, true, Cow::Borrowed(ZERO_I32_INIT_EXPR));
-        } else {
-            push_i32_global(
-                &mut linker_globals,
-                false,
-                Cow::Owned(encode_i32_const_u32(layout.tls_base)),
-            );
-        }
-    }
-    if indices.tls_size_global.is_some() {
-        push_i32_global(
-            &mut linker_globals,
-            false,
-            Cow::Owned(i32_const_for_u32(layout.tls_size)?),
-        );
-    }
-    if indices.tls_align_global.is_some() {
-        push_i32_global(
-            &mut linker_globals,
-            false,
-            Cow::Owned(i32_const_for_u32(layout.tls_align)?),
-        );
-    }
-    // Immutable i32 placeholders, as wasm-ld does for static GOT.data.internal.*.
-    // Exported data addresses, GOT.mem, GOT.func, and data symbols exported by
-    // `--export` / `--export-dynamic` are filled once their addresses or table slots are known.
-    let placeholder_globals = indices.data_address_globals.len()
-        + indices.got_mem_count as usize
-        + indices.got_func_count as usize
-        + indices.dynamic_data_count as usize
-        + indices.force_data_count as usize;
-    for _ in 0..placeholder_globals {
-        push_i32_global(
-            &mut linker_globals,
-            false,
-            Cow::Borrowed(ZERO_I32_INIT_EXPR),
-        );
-    }
-    if !linker_globals.is_empty() {
-        let mut rest = std::mem::take(&mut layout.globals);
-        linker_globals.append(&mut rest);
-        layout.globals = linker_globals;
-    }
-
     if indices.num_defined_functions > 0 {
         let void_void = FuncType::new([], []);
         let mut type_indices = Vec::with_capacity(indices.num_defined_functions as usize);
@@ -5442,29 +5251,6 @@ fn ensure_memory_covers(
 fn heap_end_from_initial_pages(initial_pages: u64) -> Result<u32> {
     u32::try_from(initial_pages.saturating_mul(wasm_page_size()))
         .context("Wasm initial memory size overflow")
-}
-
-/// Write stack-pointer init after static data layout.
-fn fill_stack_pointer_init(
-    layout: &mut WasmLayout<'_>,
-    indices: &LinkerDefinedIndices,
-    stack_size: u32,
-    stack_first: bool,
-) -> Result {
-    let Some(defined_slot) = indices.stack_pointer_defined_slot else {
-        return Ok(());
-    };
-    let sp = stack_pointer_init(layout.data_end, stack_size, stack_first)?;
-    let global = layout
-        .globals
-        .get_mut(defined_slot as usize)
-        .context("Wasm stack pointer global missing")?;
-    ensure!(
-        global.ty.mutable && global.ty.content_type == wasmparser::ValType::I32,
-        "Wasm stack pointer global has unexpected type"
-    );
-    global.init_expr_body = Cow::Owned(encode_i32_const_u32(sp));
-    Ok(())
 }
 
 fn i32_const_for_u32(value: u32) -> Result<Vec<u8>> {
@@ -6110,44 +5896,6 @@ fn exported_data_global_index(
         .or_else(|| find(dynamic_data, indices.dynamic_data_global_base))
 }
 
-fn fill_data_export_global_inits(
-    layout: &mut WasmLayout<'_>,
-    global_import_count: u32,
-    base: Option<u32>,
-    exports: &[DynamicExport<'_>],
-    what: &str,
-) -> Result {
-    let Some(base) = base else {
-        return Ok(());
-    };
-    let defined_slot = (base - global_import_count) as usize;
-    for (i, export) in exports.iter().enumerate() {
-        let sym = layout.per_object_symbols[export.object_index][export.symbol_offset];
-        let addr = layout.object_index_maps[export.object_index]
-            .data_addresses
-            .get(export.symbol_offset)
-            .copied()
-            .with_context(|| format!("{what} missing data address for definition"))?;
-        ensure!(
-            !matches!(addr, WasmDataAddress::Missing),
-            "{what} data symbol `{}` has no address",
-            export.name
-        );
-        let value = if sym.flags.contains(object::wasm::SYM_TLS) {
-            tls_reloc_value(addr, layout.tls_base, 0)?
-        } else {
-            memory_address_base(addr)?.unwrap_or(0)
-        };
-        let global_slot = defined_slot + i;
-        let global = layout
-            .globals
-            .get_mut(global_slot)
-            .with_context(|| format!("{what} global slot {global_slot} out of range"))?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(value));
-    }
-    Ok(())
-}
-
 /// Export symbols requested via `--export-dynamic`. Runs after the entry and `--export`, which win
 /// name clashes.
 fn ensure_dynamic_exports<'data>(
@@ -6383,6 +6131,7 @@ where
                     .iter_mut()
                     .map(|map| &mut map.got_mem_globals),
                 got_mem,
+                indices.got_mem_global_base,
             );
             apply_got_to_index_maps(
                 layout
@@ -6390,6 +6139,7 @@ where
                     .iter_mut()
                     .map(|map| &mut map.got_func_globals),
                 got_func,
+                indices.got_func_global_base,
             );
             fill_function_symbol_redirects(
                 &mut layout.object_index_maps,
@@ -6520,7 +6270,13 @@ where
                 });
             }
         }
-        let data_end = layout.data_end;
+        let memory = MemoryLayout {
+            data_start,
+            data_end: layout.data_end,
+            stack_size,
+            heap_end,
+            stack_first,
+        };
         compute_data_addresses(
             &mut layout.object_index_maps,
             &layout.per_object_symbols,
@@ -6528,11 +6284,7 @@ where
             &layout_inputs,
             symbol_db,
             &file_id_to_index,
-            data_start,
-            data_end,
-            stack_size,
-            heap_end,
-            stack_first,
+            &memory,
         )?;
         let tls_pointer_fixups = collect_tls_pointer_fixups(&layout)?;
         let tls_got_fixups = match indices.got_mem_global_base {
@@ -6555,7 +6307,16 @@ where
                 .init_tls_func
                 .context("shared-memory TLS GOT is missing __wasm_init_tls")?;
         }
-        emit_reserved_linker_definitions(
+        emit_linker_defined_globals(
+            &mut layout,
+            &indices,
+            &memory,
+            got_mem,
+            got_func,
+            &dynamic_exports.data,
+            &force_data_exports,
+        )?;
+        emit_linker_defined_functions(
             &mut layout,
             &indices,
             call_ctors_body,
@@ -6563,40 +6324,6 @@ where
             &tls_pointer_fixups,
             &tls_got_fixups,
         )?;
-        fill_got_mem_inits(
-            &mut layout,
-            &indices,
-            got_mem,
-            data_start,
-            data_end,
-            stack_size,
-            heap_end,
-            stack_first,
-        )?;
-        fill_exported_data_global_inits(
-            &mut layout,
-            &indices,
-            data_start,
-            data_end,
-            stack_size,
-            heap_end,
-            stack_first,
-        )?;
-        fill_data_export_global_inits(
-            &mut layout,
-            indices.global_import_count,
-            indices.dynamic_data_global_base,
-            &dynamic_exports.data,
-            "--export-dynamic",
-        )?;
-        fill_data_export_global_inits(
-            &mut layout,
-            indices.global_import_count,
-            indices.force_data_global_base,
-            &force_data_exports,
-            "--export",
-        )?;
-        fill_stack_pointer_init(&mut layout, &indices, stack_size, stack_first)?;
         if let Some(entry) = entry.as_ref() {
             push_export(
                 &mut layout.exports,
@@ -6672,7 +6399,7 @@ where
             export_indirect_function_table(&mut layout.exports)?;
         }
         // GOT.func inits need table slots assigned above.
-        fill_got_func_inits(&mut layout, &indices, got_func, &layout_inputs)?;
+        fill_got_func_inits(&mut layout, &indices, got_func)?;
     }
     let emit_name = symbol_db.args.emit_stripped_section("name");
     let emit_target_features = symbol_db
@@ -7130,20 +6857,17 @@ impl WasmLinkerSymbol {
     }
 
     /// Data-symbol address after memory layout. `None` for non-data variants or absent memory.
-    fn data_address(
-        self,
-        data_start: u32,
-        data_end: u32,
-        stack_size: u32,
-        heap_end: Option<u32>,
-        stack_first: bool,
-    ) -> Result<Option<u32>> {
+    fn data_address(self, memory: &MemoryLayout) -> Result<Option<u32>> {
         Ok(match self {
-            Self::DataEnd => Some(data_end),
-            Self::GlobalBase | Self::DsoHandle => Some(data_start),
-            Self::HeapBase => Some(heap_base_address(data_end, stack_size, stack_first)?),
+            Self::DataEnd => Some(memory.data_end),
+            Self::GlobalBase | Self::DsoHandle => Some(memory.data_start),
+            Self::HeapBase => Some(heap_base_address(
+                memory.data_end,
+                memory.stack_size,
+                memory.stack_first,
+            )?),
             Self::WasmFirstPageEnd => Some(u32::try_from(wasm_page_size())?),
-            Self::HeapEnd => heap_end,
+            Self::HeapEnd => memory.heap_end,
             Self::MemoryBase
             | Self::TableBase
             | Self::StackPointer
@@ -7163,11 +6887,7 @@ fn compute_data_addresses(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
-    stack_first: bool,
+    memory: &MemoryLayout,
 ) -> Result {
     object_index_maps
         .par_iter_mut()
@@ -7200,13 +6920,7 @@ fn compute_data_addresses(
                 if let Some(def_info) = symbol_db.prelude_symbol_def(def_id)
                     && let crate::parsing::SymbolPlacement::PlatformSpecific(known) =
                         &def_info.placement
-                    && let Some(address) = known.data_address(
-                        data_start,
-                        data_end,
-                        stack_size,
-                        heap_end,
-                        stack_first,
-                    )?
+                    && let Some(address) = known.data_address(memory)?
                 {
                     data_addresses[sym_idx] = WasmDataAddress::Placed(address);
                 }
@@ -8365,50 +8079,33 @@ mod tests {
         let data_end = 1024u32;
         let page = wasm_page_size();
         let heap_end = heap_end_from_initial_pages(2).unwrap();
+        let memory = MemoryLayout {
+            data_start,
+            data_end,
+            stack_size: DEFAULT_STACK_SIZE,
+            heap_end: Some(heap_end),
+            stack_first: false,
+        };
         let de = WasmLinkerSymbol::DataEnd
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__data_end");
         assert_eq!(de, data_end);
 
         let gb = WasmLinkerSymbol::GlobalBase
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__global_base");
         assert_eq!(gb, data_start);
 
         let dso = WasmLinkerSymbol::DsoHandle
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__dso_handle");
         assert_eq!(dso, data_start);
 
         let hb = WasmLinkerSymbol::HeapBase
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__heap_base");
         assert_eq!(
@@ -8417,25 +8114,13 @@ mod tests {
         );
 
         let page_end = WasmLinkerSymbol::WasmFirstPageEnd
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__wasm_first_page_end");
         assert_eq!(u64::from(page_end), page);
 
         let he = WasmLinkerSymbol::HeapEnd
-            .data_address(
-                data_start,
-                data_end,
-                DEFAULT_STACK_SIZE,
-                Some(heap_end),
-                false,
-            )
+            .data_address(&memory)
             .unwrap()
             .expect("__heap_end");
         assert_eq!(he, heap_end);
@@ -8443,15 +8128,19 @@ mod tests {
         assert_eq!(u64::from(he) % page, 0);
 
         // If there is no output memory, `__heap_end` is not synthesised.
+        let memory = MemoryLayout {
+            heap_end: None,
+            ..memory
+        };
         assert!(
             WasmLinkerSymbol::HeapEnd
-                .data_address(data_start, data_end, DEFAULT_STACK_SIZE, None, false)
+                .data_address(&memory)
                 .unwrap()
                 .is_none()
         );
         assert!(
             WasmLinkerSymbol::WasmFirstPageEnd
-                .data_address(data_start, data_end, DEFAULT_STACK_SIZE, None, false)
+                .data_address(&memory)
                 .unwrap()
                 .is_some()
         );
@@ -8462,19 +8151,26 @@ mod tests {
         let data_start = 1_048_576u32;
         let data_end = 1_048_576 + 100;
         let stack_size = 1_048_576u32;
+        let memory = MemoryLayout {
+            data_start,
+            data_end,
+            stack_size,
+            heap_end: Some(2 * 65_536),
+            stack_first: true,
+        };
         let hb = WasmLinkerSymbol::HeapBase
-            .data_address(data_start, data_end, stack_size, Some(2 * 65_536), true)
+            .data_address(&memory)
             .unwrap()
             .expect("__heap_base");
         assert_eq!(hb, heap_base_after_data(data_end).unwrap());
         assert!(hb - data_end < 16);
         let gb = WasmLinkerSymbol::GlobalBase
-            .data_address(data_start, data_end, stack_size, Some(2 * 65_536), true)
+            .data_address(&memory)
             .unwrap()
             .expect("__global_base");
         assert_eq!(gb, data_start);
         let dso = WasmLinkerSymbol::DsoHandle
-            .data_address(data_start, data_end, stack_size, Some(2 * 65_536), true)
+            .data_address(&memory)
             .unwrap()
             .expect("__dso_handle");
         assert_eq!(dso, data_start);
