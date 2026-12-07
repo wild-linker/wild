@@ -3467,6 +3467,15 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         SectionRuleOutcome::Custom
     }
 
+    fn retain_unreferenced_section(section_name: &[u8], section: &Self::SectionHeader) -> bool {
+        // Other types, e.g. SHT_GNU_ATTRIBUTES, can't simply be concatenated. GNU ld consumes
+        // `.gnu.warning.*` rather than copying it to the output.
+        !section.is_alloc()
+            && section.is_prog_bits()
+            && section.link_order_target().is_none()
+            && !section_name.starts_with(b".gnu.warning.")
+    }
+
     fn requires_symtab_shndx(num_sections: usize) -> bool {
         num_sections >= object::elf::SHN_LORESERVE as usize
     }
