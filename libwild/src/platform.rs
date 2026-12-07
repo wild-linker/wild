@@ -1664,6 +1664,10 @@ pub(crate) trait SectionHeader: std::fmt::Debug + Send + Sync + 'static {
     fn relocation_target(&self) -> Option<object::SectionIndex> {
         None
     }
+
+    fn link_order_target(&self) -> Option<object::SectionIndex> {
+        None
+    }
 }
 
 pub(crate) trait SectionType:

@@ -387,6 +387,9 @@ impl Config {
                 "wasm.export.extra.__tls_size",
                 "wasm.export.extra.__tls_align",
                 "wasm.export.extra.__wasm_init_tls",
+                // LLVM (wasm-ld) 23.1 can garbage collect __stack_pointer if unused - leading to
+                // missing 'Global' section in many test-cases.
+                "wasm.section.Global",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
@@ -822,7 +825,7 @@ impl Display for Report {
         }
 
         for diff in &self.diffs {
-            writeln!(f, "{}", diff.key)?;
+            writeln!(f, "{}", self.config.colour.blue(&diff.key))?;
 
             match &diff.values {
                 DiffValues::PerObject(values) => {
@@ -920,7 +923,15 @@ fn short_file_display_names(config: &Config) -> Result<Vec<String>> {
     if names.len() > 1 {
         // We'll stop when we get to the length of the first name. This check is here to avoid
         // infinitely looping if all the names are equal.
-        let first_len = names.first().map_or(0, |n| n.len());
+        let first_len = names.first().map_or(0, |n| {
+            // Distinguish linker names properly given there are typically the last component of a
+            // name. Eg. 'wasm32/foo.c.wild' and 'wasm32/foo.c.wasm-ld'.
+            if let Some((prefix, _)) = n.rsplit_once('.') {
+                prefix.len() + 1
+            } else {
+                n.len()
+            }
+        });
 
         // This is not quite right, since we might split in the middle of a multibyte character.
         // But this is a dev tool, so we'll punt on that for now.

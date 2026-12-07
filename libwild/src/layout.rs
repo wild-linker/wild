@@ -1270,6 +1270,7 @@ impl SectionResolution {
     }
 }
 
+#[expect(clippy::large_enum_variant)]
 pub(crate) enum FileLayoutState<'data, P: Platform> {
     Prelude(PreludeLayoutState<'data, P>),
     Object(ObjectLayoutState<'data, P>),
@@ -1816,6 +1817,9 @@ pub(crate) struct ObjectLayoutState<'data, P: Platform> {
 
     /// Info about each of our sections. Indexed the same as the sections in the input object.
     pub(crate) sections: Vec<SectionSlot>,
+
+    /// (linked-to section, `SHF_LINK_ORDER` section) pairs, sorted by linked-to section.
+    link_order_dependents: Vec<(SectionIndex, SectionIndex)>,
 
     /// Mapping from sections to their corresponding relocation section.
     pub(crate) relocations: P::RelocationSections,
@@ -3746,7 +3750,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         {
             // Allocate space to store the identity of the linker in the .comment section.
             common.allocate(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -3843,7 +3847,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 common.allocate(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }
@@ -4243,7 +4247,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             && let Some(comment_section_id) = P::COMMENT_SECTION_ID
         {
             memory_offsets.increment(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -4251,7 +4255,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         resources.merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 memory_offsets.increment(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }
@@ -4767,6 +4771,7 @@ fn new_object_layout_state<P: Platform>(
         object: input_state.common.object,
         section_groups: input_state.section_groups,
         sections: input_state.sections,
+        link_order_dependents: Vec::new(),
         relocations: input_state.relocations,
         format_specific: P::new_object_layout_state_ext(input_state.format_specific),
         section_relax_deltas: RelaxDeltaMap::new(),
@@ -4885,6 +4890,15 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                             resources,
                             scope,
                         );
+                    } else if !no_gc
+                        && matches!(section, SectionSlot::Unloaded(_))
+                        && let Some(linked_to) = self
+                            .object
+                            .section(object::SectionIndex(i))?
+                            .link_order_target()
+                    {
+                        self.link_order_dependents
+                            .push((linked_to, object::SectionIndex(i)));
                     }
                 }
                 SectionSlot::MergeStrings(_) => {
@@ -4919,6 +4933,9 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                 _ => (),
             }
         }
+
+        self.link_order_dependents
+            .sort_unstable_by_key(|&(linked_to, _)| linked_to.0);
 
         for frame_data_section_index in frame_section_indices {
             <A::Platform as Platform>::load_exception_frame_data::<A>(
@@ -5018,6 +5035,26 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                         )));
                 }
             });
+
+        if !self.link_order_dependents.is_empty() {
+            let start = self
+                .link_order_dependents
+                .partition_point(|&(linked_to, _)| linked_to.0 < section_index.0);
+            for &(_, dependent) in self.link_order_dependents[start..]
+                .iter()
+                .take_while(|&&(linked_to, _)| linked_to == section_index)
+            {
+                if matches!(self.sections[dependent.0], SectionSlot::Unloaded(_)) {
+                    queue
+                        .local_work
+                        .push(WorkItem::LoadGcUnit(GcLoadRequest::new(
+                            self.file_id,
+                            P::gc_unit_for_section(dependent),
+                        )));
+                }
+            }
+        }
+
         match &self.sections[section_index.0] {
             SectionSlot::Unloaded(unloaded) | SectionSlot::MustLoad(unloaded) => {
                 self.load_section::<A>(common, queue, *unloaded, section_index, resources, scope)?;

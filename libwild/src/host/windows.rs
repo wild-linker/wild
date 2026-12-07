@@ -12,6 +12,11 @@ pub(crate) mod fs {
 
     pub(crate) type InputBytes = memmap2::Mmap;
 
+    pub(crate) fn is_same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+        // std::os::windows::fs::MetadataExt::{volume_serial_number, file_index} are unstable.
+        false
+    }
+
     pub(crate) fn may_have_multiple_links(_metadata: &std::fs::Metadata) -> bool {
         // std::os::windows::fs::MetadataExt::number_of_links is unstable.
         true

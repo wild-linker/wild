@@ -299,6 +299,12 @@ pub trait FileSystem: Send + Sync + 'static {
 
     /// Writes a complete auxiliary output.
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result;
+
+    /// Returns a function that reports whether an input is the same file as `path`, or false if
+    /// that's unknown.
+    fn same_file_checker(&self, _path: &Path) -> impl Fn(&Self::Input) -> bool {
+        |_| false
+    }
 }
 
 /// The normal host operating-system filesystem.
@@ -319,6 +325,7 @@ pub struct OsInputFile {
     /// The modification timestamp of the input file just before we opened it. We expect our input
     /// files not to change while we're running.
     modification_time: std::time::SystemTime,
+    metadata: std::fs::Metadata,
 }
 
 impl InputFileData for OsInputFile {
@@ -442,12 +449,12 @@ impl FileSystem for OsFileSystem {
         let file = File::open(path)
             .with_context(|| format!("Failed to open input file `{}`", path.display()))?;
 
-        let modification_time = file
+        let metadata = file
             .metadata()
-            .and_then(|meta| meta.modified())
-            .with_context(|| {
-                format!("Failed to read file modification time `{}`", path.display())
-            })?;
+            .with_context(|| format!("Failed to stat input file `{}`", path.display()))?;
+        let modification_time = metadata.modified().with_context(|| {
+            format!("Failed to read file modification time `{}`", path.display())
+        })?;
 
         let bytes = crate::host::fs::read_input(&file, path, prepopulate_maps)?;
 
@@ -456,6 +463,7 @@ impl FileSystem for OsFileSystem {
                 bytes,
                 path: path.to_owned(),
                 modification_time,
+                metadata,
             },
             Some(Arc::new(file)),
         ))
@@ -604,6 +612,17 @@ impl FileSystem for OsFileSystem {
         let file = File::create(path)?;
         (&file).write_all(bytes)?;
         Ok(())
+    }
+
+    fn same_file_checker(&self, path: &Path) -> impl Fn(&Self::Input) -> bool {
+        let output = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        move |input| {
+            output
+                .as_ref()
+                .is_some_and(|output| crate::host::fs::is_same_file(output, &input.metadata))
+        }
     }
 }
 

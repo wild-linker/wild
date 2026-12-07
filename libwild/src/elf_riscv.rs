@@ -87,11 +87,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     }
 
     fn is_disallowed_for_interposable_symbols(r_type: object::elf::RelocationType) -> bool {
-        if C::ADDRESS_SIZE == 8 {
-            matches!(r_type, object::elf::R_RISCV_32)
-        } else {
-            false
-        }
+        C::ADDRESS_SIZE == 8 && matches!(r_type, object::elf::R_RISCV_32)
     }
 
     fn get_dynamic_relocation_type(

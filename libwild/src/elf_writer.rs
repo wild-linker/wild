@@ -2079,13 +2079,15 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                     .object
                     .symbol(object.symbol_id_range.id_to_input(symbol_id))?;
                 let name = object.object.symbol_name(symbol)?;
-                table_writer.dynsym_writer.copy_symbol_shndx(
+                let entry = table_writer.dynsym_writer.copy_symbol_shndx(
                     symbol,
                     name,
                     0,
                     0,
                     ValueFlags::empty(),
                 )?;
+                let binding = undefined_symbol_binding(res.flags, symbol.st_bind());
+                entry.set_binding_and_type(binding, symbol.st_type());
                 if layout.gnu_version_enabled() {
                     table_writer
                         .version_writer
@@ -3070,12 +3072,27 @@ fn write_symbols<'data, C: ElfClass>(
                         String::from_utf8_lossy(name)
                     )
                 })?;
-            entry.set_info(sym.st_info());
+            let binding =
+                undefined_symbol_binding(layout.flags_for_symbol(symbol_id), sym.st_bind());
+            entry.set_binding_and_type(binding, sym.st_type());
             entry.set_other(sym.st_other());
         }
     }
 
     Ok(())
+}
+
+fn undefined_symbol_binding(
+    flags: ValueFlags,
+    fallback: object::elf::SymbolBind,
+) -> object::elf::SymbolBind {
+    if flags.has_global_undefined_ref() {
+        object::elf::STB_GLOBAL
+    } else if flags.has_weak_undefined_ref() {
+        object::elf::STB_WEAK
+    } else {
+        fallback
+    }
 }
 
 fn apply_relocations<
@@ -3506,115 +3523,6 @@ fn record_debug_relocations<C: ElfClass>(
         .fetch_add(relocation_count as u64, Relaxed);
 }
 
-#[cfg(test)]
-mod debug_relocation_shard_tests {
-    use super::DebugRelocationShardRange;
-    use super::debug_relocation_shard_ranges_parallel;
-
-    #[test]
-    fn preflight_splits_sorted_non_overlapping_relocations() {
-        let offsets = [0, 4, 8, 12, 16, 20, 24, 28];
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            32,
-            4,
-            |index| offsets[index],
-            |_| Ok(4),
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(
-            ranges,
-            [
-                DebugRelocationShardRange {
-                    relocations: 0..2,
-                    output: 0..8,
-                },
-                DebugRelocationShardRange {
-                    relocations: 2..4,
-                    output: 8..16,
-                },
-                DebugRelocationShardRange {
-                    relocations: 4..6,
-                    output: 16..24,
-                },
-                DebugRelocationShardRange {
-                    relocations: 6..8,
-                    output: 24..32,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn preflight_rejects_unsorted_or_overlapping_ranges() {
-        for offsets in [[0, 8, 4, 12], [0, 4, 12, 8], [0, 4, 12, 20], [0, 4, 8, 14]] {
-            assert!(
-                debug_relocation_shard_ranges_parallel(
-                    offsets.len(),
-                    16,
-                    2,
-                    |index| offsets[index],
-                    |_| Ok(4),
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
-
-        let crossing_boundary = [0, 4, 8, 12];
-        assert!(
-            debug_relocation_shard_ranges_parallel(
-                crossing_boundary.len(),
-                16,
-                2,
-                |index| crossing_boundary[index],
-                |index| Ok(if index == 1 { 8 } else { 4 }),
-            )
-            .unwrap()
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn preflight_falls_back_when_relocation_size_cannot_be_decoded() {
-        let offsets = [0, 4, 8, 12];
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            16,
-            2,
-            |index| offsets[index],
-            |_| Err(crate::error::Error::with_message("malformed relocation")),
-        )
-        .unwrap();
-
-        assert!(ranges.is_none());
-    }
-
-    #[test]
-    fn preflight_only_decodes_boundary_tail_relocation_sizes() {
-        let offsets = (0..32).map(|index| index * 4).collect::<Vec<_>>();
-        let size_queries = std::sync::atomic::AtomicUsize::new(0);
-
-        let ranges = debug_relocation_shard_ranges_parallel(
-            offsets.len(),
-            128,
-            4,
-            |index| offsets[index],
-            |_| {
-                size_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(4)
-            },
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(ranges.len(), 4);
-        assert_eq!(size_queries.load(std::sync::atomic::Ordering::Relaxed), 12);
-    }
-}
-
 fn write_eh_frame_data<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     eh_frame_section_index: object::SectionIndex,
@@ -3700,9 +3608,10 @@ fn write_eh_frame_relocations<
 ) -> std::result::Result<(), error::Error> {
     let data = object.object.raw_section_data(eh_frame_section)?;
     const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
-    let e = LittleEndian;
     let section_flags = eh_frame_section.sh_flags(LittleEndian);
-    let mut relocations = elf::ordered_eh_frame_relocations(relocations).peekable();
+    let relocations = elf::ordered_eh_frame_relocations(relocations);
+    let live_cies = live_cie_offsets(object, data, relocations.clone())?;
+    let mut relocations = relocations.peekable();
     let mut input_pos = 0;
     let mut output_pos = 0;
     let mut rela_idx = 0;
@@ -3729,75 +3638,43 @@ fn write_eh_frame_relocations<
         let mut should_keep = false;
         let mut output_cie_offset = None;
         if prefix.cie_id == 0 {
-            // This is a CIE
-            cies_offset_conversion.insert(input_pos as u32, output_pos as u32);
-            should_keep = true;
-        } else {
-            // This is an FDE
-            if let Some(rel) = relocations.peek() {
-                let rel_offset = rel.offset();
-                if rel_offset < next_input_pos as u64 {
-                    let is_pc_begin = (rel_offset as usize - input_pos) == elf::FDE_PC_BEGIN_OFFSET;
-
-                    if is_pc_begin {
-                        let Some(index) = rel.symbol() else {
-                            bail!("Unexpected absolute relocation in .eh_frame pc-begin");
-                        };
-                        let elf_symbol = &object.object.symbol(index)?;
-                        let Some(section_index) =
-                            object.object.symbol_section(elf_symbol, index)?
-                        else {
-                            bail!(".eh_frame pc-begin refers to symbol that's not defined in file");
-                        };
-                        let offset_in_section = (Into::<u64>::into(elf_symbol.st_value(e)) as i64
-                            + rel.addend()) as u64;
-                        if let Some(section_address) =
-                            object.section_resolutions[section_index.0].address()
-                            && object
-                                .object
-                                .section(section_index)?
-                                .sh_size(LittleEndian)
-                                .into()
-                                != 0
-                        {
-                            should_keep = true;
-                            let cie_pointer_pos = input_pos as u32 + 4;
-                            let input_cie_pos = cie_pointer_pos
-                                .checked_sub(prefix.cie_id)
-                                .with_context(|| {
-                                    format!(
-                                        "CIE pointer is {}, but we're at offset {}",
-                                        prefix.cie_id, cie_pointer_pos
-                                    )
-                                })?;
-
-                            if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
-                                // When relaxation has deleted bytes from the target section, the
-                                // symbol's input offset no longer matches the output position.
-                                let output_offset_in_section = opt_input_to_output(
-                                    object.section_relax_deltas.get(section_index.0),
-                                    offset_in_section,
-                                );
-                                let frame_ptr = (section_address + output_offset_in_section) as i64
-                                    - eh_frame_hdr_address as i64;
-                                let frame_info_ptr = (frame_info_ptr_base + output_pos as u64)
-                                    as i64
-                                    - eh_frame_hdr_address as i64;
-                                *hdr_out = EhFrameHdrEntry {
-                                    frame_ptr: i32::try_from(frame_ptr)
-                                        .context("32 bit overflow in frame_ptr")?,
-                                    frame_info_ptr: i32::try_from(frame_info_ptr)
-                                        .context("32 bit overflow when computing frame_info_ptr")?,
-                                };
-                            }
-                            // TODO: Experiment with skipping this lookup if the `input_cie_pos`
-                            // is the same as the previous entry.
-                            let output_cie_pos = cies_offset_conversion.get(&input_cie_pos).with_context(|| format!("FDE referenced CIE at {input_cie_pos}, but no CIE at that position"))?;
-                            output_cie_offset = Some(output_pos as u32 + 4 - *output_cie_pos);
-                        }
-                    }
-                }
+            // This is a CIE. We only keep it if an FDE that we're keeping references it.
+            if live_cies.contains(&(input_pos as u32)) {
+                cies_offset_conversion.insert(input_pos as u32, output_pos as u32);
+                should_keep = true;
             }
+        } else if let Some(target) =
+            kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?
+        {
+            // This is an FDE for a section that we're keeping.
+            should_keep = true;
+            let input_cie_pos = input_cie_position(input_pos, prefix.cie_id)?;
+
+            if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
+                // When relaxation has deleted bytes from the target section, the symbol's input
+                // offset no longer matches the output position.
+                let output_offset_in_section = opt_input_to_output(
+                    object.section_relax_deltas.get(target.section_index.0),
+                    target.offset_in_section,
+                );
+                let frame_ptr = (target.section_address + output_offset_in_section) as i64
+                    - eh_frame_hdr_address as i64;
+                let frame_info_ptr =
+                    (frame_info_ptr_base + output_pos as u64) as i64 - eh_frame_hdr_address as i64;
+                *hdr_out = EhFrameHdrEntry {
+                    frame_ptr: i32::try_from(frame_ptr).context("32 bit overflow in frame_ptr")?,
+                    frame_info_ptr: i32::try_from(frame_info_ptr)
+                        .context("32 bit overflow when computing frame_info_ptr")?,
+                };
+            }
+            // TODO: Experiment with skipping this lookup if the `input_cie_pos` is the same as the
+            // previous entry.
+            let output_cie_pos = cies_offset_conversion
+                .get(&input_cie_pos)
+                .with_context(|| {
+                    format!("FDE referenced CIE at {input_cie_pos}, but no CIE at that position")
+                })?;
+            output_cie_offset = Some(output_pos as u32 + 4 - *output_cie_pos);
         }
         if should_keep {
             let entry_out = table_writer.take_eh_frame_data(next_output_pos - output_pos)?;
@@ -3900,6 +3777,103 @@ fn write_eh_frame_relocations<
     table_writer.eh_frame_start_address += output_pos as u64;
 
     Ok(())
+}
+
+/// Where the pc-begin of an FDE that we're keeping points.
+struct KeptFdeTarget {
+    section_index: object::SectionIndex,
+    section_address: u64,
+    offset_in_section: u64,
+}
+
+/// Returns where the FDE at `input_pos` points if we're keeping it, or `None` if the section that
+/// it describes wasn't loaded. `rel` should be the first relocation that hasn't yet been consumed.
+/// Layout decides which FDEs and CIEs to allocate space for based on which sections it loaded, so
+/// this needs to agree with it.
+fn kept_fde_target<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'_, elf::Elf<C>>,
+    rel: Option<&R>,
+    input_pos: usize,
+    next_input_pos: usize,
+) -> Result<Option<KeptFdeTarget>> {
+    let Some(rel) = rel else {
+        return Ok(None);
+    };
+    let rel_offset = rel.offset();
+    if rel_offset >= next_input_pos as u64
+        || (rel_offset as usize - input_pos) != elf::FDE_PC_BEGIN_OFFSET
+    {
+        return Ok(None);
+    }
+    let Some(index) = rel.symbol() else {
+        bail!("Unexpected absolute relocation in .eh_frame pc-begin");
+    };
+    let elf_symbol = &object.object.symbol(index)?;
+    let Some(section_index) = object.object.symbol_section(elf_symbol, index)? else {
+        bail!(".eh_frame pc-begin refers to symbol that's not defined in file");
+    };
+    let Some(section_address) = object.section_resolutions[section_index.0].address() else {
+        return Ok(None);
+    };
+    if object
+        .object
+        .section(section_index)?
+        .sh_size(LittleEndian)
+        .into()
+        == 0
+    {
+        return Ok(None);
+    }
+    let offset_in_section =
+        (Into::<u64>::into(elf_symbol.st_value(LittleEndian)) as i64 + rel.addend()) as u64;
+    Ok(Some(KeptFdeTarget {
+        section_index,
+        section_address,
+        offset_in_section,
+    }))
+}
+
+/// Returns the input offset of the CIE referenced by the FDE at `input_pos`.
+fn input_cie_position(input_pos: usize, cie_pointer: u32) -> Result<u32> {
+    let cie_pointer_pos = input_pos as u32 + 4;
+    cie_pointer_pos.checked_sub(cie_pointer).with_context(|| {
+        format!("CIE pointer is {cie_pointer}, but we're at offset {cie_pointer_pos}")
+    })
+}
+
+/// Returns the input offsets of the CIEs in `data` that are referenced by at least one FDE that
+/// we're keeping. We leave the other CIEs out of the output.
+fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'_, elf::Elf<C>>,
+    data: &[u8],
+    relocations: impl Iterator<Item = R>,
+) -> Result<HashSet<u32>> {
+    const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
+    let mut relocations = relocations.peekable();
+    let mut live_cies = HashSet::new();
+    let mut input_pos = 0;
+
+    while input_pos + PREFIX_LEN <= data.len() {
+        let prefix =
+            elf::EhFrameEntryPrefix::read_from_bytes(&data[input_pos..input_pos + PREFIX_LEN])
+                .unwrap();
+        if prefix.length == 0 {
+            break;
+        }
+        let next_input_pos = input_pos + size_of_val(&prefix.length) + prefix.length as usize;
+        if prefix.cie_id != 0
+            && kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?.is_some()
+        {
+            live_cies.insert(input_cie_position(input_pos, prefix.cie_id)?);
+        }
+        while relocations
+            .next_if(|rel| rel.offset() < next_input_pos as u64)
+            .is_some()
+        {}
+        input_pos = next_input_pos;
+    }
+
+    Ok(live_cies)
 }
 
 fn write_eh_frame_reloc<'data, C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
@@ -5321,8 +5295,8 @@ fn write_merged_strings<C: ElfClass>(
             {
                 return;
             }
-            let buffer = buffers
-                .get_mut(section_id.part_id_with_alignment::<elf::Elf<C>>(crate::alignment::MIN));
+            let buffer =
+                buffers.get_mut(section_id.regular_part_id::<elf::Elf<C>>(crate::alignment::MIN));
 
             crate::string_merging::write_merged_strings_to_buffer(merged, buffer);
         }
@@ -5330,9 +5304,8 @@ fn write_merged_strings<C: ElfClass>(
 
     if layout.args().should_write_linker_identity {
         // Write linker identity into .comment section.
-        let comment_buffer = buffers.get_mut(
-            output_section_id::COMMENT.part_id_with_alignment::<elf::Elf<C>>(alignment::MIN),
-        );
+        let comment_buffer = buffers
+            .get_mut(output_section_id::COMMENT.regular_part_id::<elf::Elf<C>>(alignment::MIN));
         comment_buffer
             .split_off_mut(..prelude.identity.len())
             .unwrap()
@@ -5734,7 +5707,7 @@ fn write_compressed_debug_sections<C: ElfClass>(
 
     for (section_id, _section_info) in layout.output_sections.ids_with_info() {
         if let Some(compressed_section) = layout.compressed_debug_sections.get(section_id) {
-            let part_id = section_id.part_id_with_alignment::<elf::Elf<C>>(alignment::MIN);
+            let part_id = section_id.regular_part_id::<elf::Elf<C>>(alignment::MIN);
             let buffer = buffers.get_mut(part_id);
             for chunk in &compressed_section.compressed_chunks {
                 let out = buffer.split_off_mut(..chunk.len()).unwrap();
@@ -7612,8 +7585,16 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                             symbol.st_type()
                         };
 
+                        // The binding of an import must come from the referencing objects, not from
+                        // the definition in the shared object: `symbol` is the shared object's own
+                        // symbol, so its binding says nothing about how strongly our inputs want
+                        // this symbol.
+                        // `res.flags` is this symbol's ValueFlags as recorded during resolution,
+                        // so it already carries the reference-strength bits.
+                        let binding = undefined_symbol_binding(res.flags, symbol.st_bind());
+
                         // Note, for undefined symbols, we always use default visibility.
-                        entry.set_binding_and_type(symbol.st_bind(), symbol_type);
+                        entry.set_binding_and_type(binding, symbol_type);
 
                         if let Some(versym) = table_writer.version_writer.versym.as_mut() {
                             copy_symbol_version(
@@ -7915,5 +7896,114 @@ fn fill_section_padding<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         }
     } else {
         A::fill_section_padding(padding, section_info.section_attributes.flags);
+    }
+}
+
+#[cfg(test)]
+mod debug_relocation_shard_tests {
+    use super::DebugRelocationShardRange;
+    use super::debug_relocation_shard_ranges_parallel;
+
+    #[test]
+    fn preflight_splits_sorted_non_overlapping_relocations() {
+        let offsets = [0, 4, 8, 12, 16, 20, 24, 28];
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            32,
+            4,
+            |index| offsets[index],
+            |_| Ok(4),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            ranges,
+            [
+                DebugRelocationShardRange {
+                    relocations: 0..2,
+                    output: 0..8,
+                },
+                DebugRelocationShardRange {
+                    relocations: 2..4,
+                    output: 8..16,
+                },
+                DebugRelocationShardRange {
+                    relocations: 4..6,
+                    output: 16..24,
+                },
+                DebugRelocationShardRange {
+                    relocations: 6..8,
+                    output: 24..32,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_unsorted_or_overlapping_ranges() {
+        for offsets in [[0, 8, 4, 12], [0, 4, 12, 8], [0, 4, 12, 20], [0, 4, 8, 14]] {
+            assert!(
+                debug_relocation_shard_ranges_parallel(
+                    offsets.len(),
+                    16,
+                    2,
+                    |index| offsets[index],
+                    |_| Ok(4),
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        let crossing_boundary = [0, 4, 8, 12];
+        assert!(
+            debug_relocation_shard_ranges_parallel(
+                crossing_boundary.len(),
+                16,
+                2,
+                |index| crossing_boundary[index],
+                |index| Ok(if index == 1 { 8 } else { 4 }),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn preflight_falls_back_when_relocation_size_cannot_be_decoded() {
+        let offsets = [0, 4, 8, 12];
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            16,
+            2,
+            |index| offsets[index],
+            |_| Err(crate::error::Error::with_message("malformed relocation")),
+        )
+        .unwrap();
+
+        assert!(ranges.is_none());
+    }
+
+    #[test]
+    fn preflight_only_decodes_boundary_tail_relocation_sizes() {
+        let offsets = (0..32).map(|index| index * 4).collect::<Vec<_>>();
+        let size_queries = std::sync::atomic::AtomicUsize::new(0);
+
+        let ranges = debug_relocation_shard_ranges_parallel(
+            offsets.len(),
+            128,
+            4,
+            |index| offsets[index],
+            |_| {
+                size_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(4)
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(size_queries.load(std::sync::atomic::Ordering::Relaxed), 12);
     }
 }
