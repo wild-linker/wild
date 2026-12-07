@@ -1784,6 +1784,19 @@ impl<'data, P: Platform> CommonGroupState<'data, P> {
         self.mem_sizes.increment(part_id, size);
     }
 
+    /// Returns the number of bytes allocated so far in this group for `part_id`.
+    pub(crate) fn allocated(&self, part_id: PartId) -> u64 {
+        self.mem_sizes.get(part_id)
+    }
+
+    /// Gives back `size` bytes that were allocated for `part_id` but that we won't use.
+    pub(crate) fn deallocate(&mut self, part_id: PartId, size: u64) {
+        let allocated = self.mem_sizes.get_mut(part_id);
+        *allocated = allocated
+            .checked_sub(size)
+            .expect("Deallocated more than was allocated");
+    }
+
     fn store_section_attributes(
         &mut self,
         part_id: PartId,
