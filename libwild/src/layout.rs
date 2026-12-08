@@ -4836,14 +4836,17 @@ pub(crate) fn export_symbols_mode<P: Platform>(
     symbol_db: &SymbolDb<P>,
     input: &InputRef,
 ) -> Option<ExportSymbolsMode> {
-    if symbol_db.output_kind == OutputKind::SharedObject
-        && (!input.has_archive_semantics()
-            || symbol_db.args.should_export_dynamic(input.lib_name()))
-    {
+    let may_export_automatically =
+        || !input.has_archive_semantics() || symbol_db.args.should_export_dynamic(input.lib_name());
+
+    if symbol_db.output_kind == OutputKind::SharedObject && may_export_automatically() {
         return Some(ExportSymbolsMode::All);
     }
 
-    if symbol_db.output_kind.needs_dynsym() && symbol_db.args.should_export_all_dynamic_symbols() {
+    if symbol_db.output_kind.needs_dynsym()
+        && symbol_db.args.should_export_all_dynamic_symbols()
+        && may_export_automatically()
+    {
         return Some(ExportSymbolsMode::All);
     }
 
