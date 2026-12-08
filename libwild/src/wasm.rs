@@ -3542,16 +3542,11 @@ fn resolve_one_import<'data>(
                 .get(local_defined_index as usize)
                 .and_then(|&type_index| def_input.types.get(type_index as usize))
                 .context("Wasm defined function type out of range")?;
-            ensure!(
-                import_ty == def_ty,
-                "Function type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
-                demangle_symbol_name(
-                    &symbol_db.symbol_name_for_display(symbol_id).to_string(),
-                    symbol_db.args.common().demangle,
-                ),
-                symbol_db.file(def_input.file_id),
-                symbol_db.file(input.file_id),
-            );
+            if import_ty != def_ty {
+                return Err(type_mismatch_error(
+                    "Function", symbol_id, def_input, input, symbol_db,
+                ));
+            }
             Ok(ImportResolution::ResolvedFunction {
                 object_index: def_obj_idx,
                 local_defined_index,
@@ -3574,17 +3569,12 @@ fn resolve_one_import<'data>(
                 .get(local_defined_index as usize)
                 .context("Wasm defined global index out of range")?
                 .ty;
-            ensure!(
-                import_ty.content_type == def_ty.content_type
-                    && import_ty.mutable == def_ty.mutable,
-                "Global type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
-                demangle_symbol_name(
-                    &symbol_db.symbol_name_for_display(symbol_id).to_string(),
-                    symbol_db.args.common().demangle,
-                ),
-                symbol_db.file(def_input.file_id),
-                symbol_db.file(input.file_id),
-            );
+            if import_ty.content_type != def_ty.content_type || import_ty.mutable != def_ty.mutable
+            {
+                return Err(type_mismatch_error(
+                    "Global", symbol_id, def_input, input, symbol_db,
+                ));
+            }
             Ok(ImportResolution::ResolvedGlobal {
                 object_index: def_obj_idx,
                 local_defined_index,
@@ -3592,6 +3582,25 @@ fn resolve_one_import<'data>(
         }
         _ => Ok(ImportResolution::Unresolved),
     }
+}
+
+#[cold]
+fn type_mismatch_error(
+    kind: &str,
+    symbol_id: crate::symbol_db::SymbolId,
+    def_input: &WasmObjectLayoutInput<'_>,
+    input: &WasmObjectLayoutInput<'_>,
+    symbol_db: &SymbolDb<'_, Wasm>,
+) -> crate::error::Error {
+    crate::error!(
+        "{kind} type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
+        demangle_symbol_name(
+            &symbol_db.symbol_name_for_display(symbol_id).to_string(),
+            symbol_db.args.common().demangle,
+        ),
+        symbol_db.file(def_input.file_id),
+        symbol_db.file(input.file_id),
+    )
 }
 
 fn linker_defined_from_prelude_def(
