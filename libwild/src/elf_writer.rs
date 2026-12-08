@@ -3846,8 +3846,10 @@ fn kept_fde_target<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
     {
         return Ok(None);
     }
+    // A relocatable link can leave a relocation without a symbol (or R_NONE) at pc-begin of an FDE
+    // for a discarded section. Layout doesn't load such FDEs, so we drop them too.
     let Some(index) = rel.symbol() else {
-        bail!("Unexpected absolute relocation in .eh_frame pc-begin");
+        return Ok(None);
     };
     let elf_symbol = &object.object.symbol(index)?;
     let Some(section_index) = object.object.symbol_section(elf_symbol, index)? else {
