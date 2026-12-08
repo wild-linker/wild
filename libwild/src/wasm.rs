@@ -29,6 +29,7 @@ use crate::wasm_writer::OutputImport;
 use crate::wasm_writer::OutputImportEntity;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use indexmap::IndexMap;
 use leb128::write::unsigned_len as uleb128_size;
 use linker_utils::utils::u32_from_slice;
 use linker_utils::wasm::RelocationKindInfo;
@@ -383,6 +384,34 @@ pub(crate) struct OutputDataSegment<'data> {
     pub(crate) shared_init: bool,
     pub(crate) zero_filled_bss: bool,
     pub(crate) chunk_range: Range<u32>,
+}
+
+impl<'data> OutputDataSegment<'data> {
+    fn new(
+        name: Option<&'data str>,
+        output_memory_offset: u32,
+        size: u32,
+        passive: bool,
+        chunk_range: Range<u32>,
+    ) -> Result<Self> {
+        Ok(Self {
+            name,
+            output_memory_index: 0,
+            output_memory_offset,
+            size,
+            encoded_output_size: crate::wasm_writer::output_data_segment_encoded_size(
+                size as usize,
+                output_memory_offset,
+                0,
+                passive,
+            )?,
+            passive,
+            tls_template: false,
+            shared_init: false,
+            zero_filled_bss: false,
+            chunk_range,
+        })
+    }
 }
 
 /// Linear memory range zero-initialized by `memory.fill` in `__wasm_init_memory`.
@@ -1431,20 +1460,12 @@ pub(crate) fn tls_reloc_value(addr: WasmDataAddress, tls_base: u32, addend: i64)
     Ok(value as u32)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-enum BuiltInSegmentKind {
-    Rodata = 0,
-    Data = 1,
-    Tdata = 2,
-    Tbss = 3,
-    Bss = 4,
-}
-
-const NUM_BUILTIN_SEGMENT_KINDS: usize = 5;
-
 enum SegmentBucket<'data> {
-    BuiltIn(BuiltInSegmentKind),
+    Rodata,
+    Data,
+    Tdata,
+    Tbss,
+    Bss,
     Custom { name: &'data str },
     BssNamed { name: &'data str },
     Unmerged,
@@ -1452,6 +1473,7 @@ enum SegmentBucket<'data> {
 }
 
 struct ClassifiedInputSegment<'data> {
+    object_index: u32,
     original_index: u32,
     data: &'data [u8],
     reloc_range: Range<u32>,
@@ -1460,13 +1482,24 @@ struct ClassifiedInputSegment<'data> {
     bucket: SegmentBucket<'data>,
 }
 
-struct ObjectClassifiedSegments<'data> {
-    entries: Vec<ClassifiedInputSegment<'data>>,
-    builtin_counts: [usize; NUM_BUILTIN_SEGMENT_KINDS],
-    has_tls: bool,
-    max_tls_align: Alignment,
-    table_len: usize,
+impl<'data> ClassifiedInputSegment<'data> {
+    fn size(&self) -> Result<u32> {
+        u32::try_from(self.data.len()).context("Wasm data segment too large")
+    }
+
+    fn chunk(&self, offset_in_segment: u32) -> OutputDataChunk<'data> {
+        OutputDataChunk {
+            object_index: self.object_index,
+            data: self.data,
+            reloc_range: self.reloc_range.clone(),
+            payload_start: self.payload_start,
+            offset_in_segment,
+        }
+    }
 }
+
+type NamedSegmentGroups<'data> =
+    IndexMap<&'data str, Vec<ClassifiedInputSegment<'data>>, hashbrown::DefaultHashBuilder>;
 
 struct DataSegmentLayoutResult<'data> {
     output_segments: Vec<OutputDataSegment<'data>>,
@@ -1480,22 +1513,136 @@ struct DataSegmentLayoutResult<'data> {
     main_thread_tls: Option<u32>,
 }
 
+impl<'data> DataSegmentLayoutResult<'data> {
+    fn chunk_count(&self) -> Result<u32> {
+        u32::try_from(self.output_chunks.len()).context("Wasm data chunk overflow")
+    }
+
+    fn next_segment_index(&self) -> Result<u32> {
+        u32::try_from(self.output_segments.len()).context("Wasm data segment count overflow")
+    }
+
+    fn next_segment_index_for(
+        &self,
+        group: &[ClassifiedInputSegment<'data>],
+    ) -> Result<Option<u32>> {
+        group
+            .iter()
+            .any(|segment| !segment.data.is_empty())
+            .then(|| self.next_segment_index())
+            .transpose()
+    }
+
+    fn record_place(
+        &mut self,
+        segment: &ClassifiedInputSegment<'data>,
+        place: SegmentPlace,
+        output_segment: Option<u32>,
+    ) {
+        let object = segment.object_index as usize;
+        let index = segment.original_index as usize;
+        self.per_object_segment_places[object][index] = place;
+        self.per_object_output_segment_indices[object][index] = output_segment;
+    }
+
+    /// Places `group` contiguously and returns its start and size.
+    fn place_group(
+        &mut self,
+        group: &[ClassifiedInputSegment<'data>],
+        output_segment: Option<u32>,
+        memory_cursor: &mut u32,
+    ) -> Result<(u32, u32)> {
+        let max_align = group
+            .iter()
+            .map(|segment| segment.alignment)
+            .max()
+            .unwrap_or(crate::alignment::MIN);
+        let start = align_data_offset(max_align, *memory_cursor)?;
+        let mut size = 0u32;
+        for segment in group {
+            size = align_data_offset(segment.alignment, size)?;
+            let addr = start
+                .checked_add(size)
+                .context("Wasm output memory offset overflow")?;
+            self.record_place(segment, SegmentPlace::Active(addr), output_segment);
+            if output_segment.is_some() && !segment.data.is_empty() {
+                self.output_chunks.push(segment.chunk(size));
+            }
+            size = size
+                .checked_add(segment.size()?)
+                .context("Wasm data segment size overflow")?;
+        }
+        *memory_cursor = start
+            .checked_add(size)
+            .context("Wasm output memory offset overflow")?;
+        Ok((start, size))
+    }
+
+    fn place_active_group(
+        &mut self,
+        name: Option<&'data str>,
+        group: &[ClassifiedInputSegment<'data>],
+        shared_memory: bool,
+        memory_cursor: &mut u32,
+    ) -> Result {
+        let output_segment = self.next_segment_index_for(group)?;
+        let chunk_start = self.chunk_count()?;
+        let (start, size) = self.place_group(group, output_segment, memory_cursor)?;
+        if size > 0 {
+            let chunks = chunk_start..self.chunk_count()?;
+            self.output_segments.push(OutputDataSegment {
+                shared_init: shared_memory,
+                ..OutputDataSegment::new(name, start, size, shared_memory, chunks)?
+            });
+        }
+        Ok(())
+    }
+
+    fn place_bss_group(
+        &mut self,
+        name: &'data str,
+        group: &[ClassifiedInputSegment<'data>],
+        shared_memory: bool,
+        omit_bss: bool,
+        memory_cursor: &mut u32,
+    ) -> Result {
+        let (start, size) = self.place_group(group, None, memory_cursor)?;
+        if size == 0 {
+            return Ok(());
+        }
+        if shared_memory {
+            self.shared_bss_fills.push(MemoryFillRange {
+                offset: start,
+                len: size,
+            });
+        } else if !omit_bss {
+            self.output_segments.push(OutputDataSegment {
+                zero_filled_bss: true,
+                ..OutputDataSegment::new(Some(name), start, size, false, 0..0)?
+            });
+        }
+        Ok(())
+    }
+}
+
+fn align_data_offset(alignment: Alignment, offset: u32) -> Result<u32> {
+    u32::try_from(alignment.align_up(u64::from(offset)))
+        .context("Wasm data segment alignment overflow")
+}
+
 fn classify_object_data_segments<'data>(
+    object_index: usize,
     input: &WasmObjectLayoutInput<'data>,
     index_map: &WasmObjectIndexMap,
     merge_data_segments: bool,
-) -> Result<ObjectClassifiedSegments<'data>> {
+) -> Result<Vec<ClassifiedInputSegment<'data>>> {
+    let object_index = u32::try_from(object_index).context("too many Wasm objects")?;
     let segment_reloc_ranges =
         classify_data_reloc_ranges(&input.data_segments, &input.data_relocations);
-    let mut entries = Vec::with_capacity(input.data_segments.len());
-    let mut builtin_counts = [0usize; NUM_BUILTIN_SEGMENT_KINDS];
-    let mut has_tls = false;
-    let mut max_tls_align = crate::alignment::MIN;
-    let mut max_original_index = 0usize;
+    let mut segments = Vec::with_capacity(input.data_segments.len());
 
     for (filtered_idx, segment) in input.data_segments.iter().enumerate() {
         let original_index = data_segment_original_index(input, filtered_idx);
-        max_original_index = max_original_index.max(original_index as usize);
         let (reloc_range, payload_start) = segment_reloc_ranges
             .get(filtered_idx)
             .cloned()
@@ -1505,15 +1652,11 @@ fn classify_object_data_segments<'data>(
         let raw_name = info.map(|i| i.name).filter(|n| !n.is_empty());
 
         let bucket = if data_segment_is_tls(input, original_index) {
-            has_tls = true;
-            max_tls_align = max_tls_align.max(alignment);
-            let kind = if info.is_some_and(WasmSegmentInfo::is_tbss) && reloc_range.is_empty() {
-                BuiltInSegmentKind::Tbss
+            if info.is_some_and(WasmSegmentInfo::is_tbss) && reloc_range.is_empty() {
+                SegmentBucket::Tbss
             } else {
-                BuiltInSegmentKind::Tdata
-            };
-            builtin_counts[kind as usize] += 1;
-            SegmentBucket::BuiltIn(kind)
+                SegmentBucket::Tdata
+            }
         } else {
             match segment.kind {
                 DataKind::Passive => SegmentBucket::InputPassive { name: raw_name },
@@ -1526,25 +1669,31 @@ fn classify_object_data_segments<'data>(
                     );
                     if info.is_some_and(WasmSegmentInfo::is_bss) && reloc_range.is_empty() {
                         if merge_data_segments {
-                            builtin_counts[BuiltInSegmentKind::Bss as usize] += 1;
-                            SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss)
+                            SegmentBucket::Bss
                         } else {
                             SegmentBucket::BssNamed {
                                 name: raw_name.unwrap_or(".bss"),
                             }
                         }
-                    } else if merge_data_segments {
-                        classify_merged_active_segment(raw_name, &mut builtin_counts)
-                    } else if let Some(name) = raw_name {
-                        SegmentBucket::Custom { name }
                     } else {
-                        SegmentBucket::Unmerged
+                        match raw_name {
+                            None => SegmentBucket::Unmerged,
+                            Some(name) if !merge_data_segments => SegmentBucket::Custom { name },
+                            Some(name) if name == ".rodata" || name.starts_with(".rodata.") => {
+                                SegmentBucket::Rodata
+                            }
+                            Some(name) if name == ".data" || name.starts_with(".data.") => {
+                                SegmentBucket::Data
+                            }
+                            Some(name) => SegmentBucket::Custom { name },
+                        }
                     }
                 }
             }
         };
 
-        entries.push(ClassifiedInputSegment {
+        segments.push(ClassifiedInputSegment {
+            object_index,
             original_index,
             data: segment.data,
             reloc_range,
@@ -1554,199 +1703,7 @@ fn classify_object_data_segments<'data>(
         });
     }
 
-    let table_len = if entries.is_empty() {
-        0
-    } else {
-        max_original_index + 1
-    };
-
-    Ok(ObjectClassifiedSegments {
-        entries,
-        builtin_counts,
-        has_tls,
-        max_tls_align,
-        table_len,
-    })
-}
-
-fn classify_merged_active_segment<'data>(
-    raw_name: Option<&'data str>,
-    builtin_counts: &mut [usize; NUM_BUILTIN_SEGMENT_KINDS],
-) -> SegmentBucket<'data> {
-    let Some(name) = raw_name else {
-        return SegmentBucket::Unmerged;
-    };
-    if name == ".rodata" || name.starts_with(".rodata.") {
-        builtin_counts[BuiltInSegmentKind::Rodata as usize] += 1;
-        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata);
-    }
-    if name == ".data" || name.starts_with(".data.") {
-        builtin_counts[BuiltInSegmentKind::Data as usize] += 1;
-        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Data);
-    }
-    SegmentBucket::Custom { name }
-}
-
-fn emit_merged_active_group<'data>(
-    name: Option<&'data str>,
-    group: Vec<(u32, ClassifiedInputSegment<'data>)>,
-    shared_memory: bool,
-    memory_cursor: &mut u32,
-    output_segments: &mut Vec<OutputDataSegment<'data>>,
-    output_chunks: &mut Vec<OutputDataChunk<'data>>,
-    per_object_segment_places: &mut [Vec<SegmentPlace>],
-    per_object_output_segment_indices: &mut [Vec<Option<u32>>],
-) -> Result {
-    if group.is_empty() {
-        return Ok(());
-    }
-
-    let max_align = group
-        .iter()
-        .map(|(_, item)| item.alignment)
-        .max()
-        .unwrap_or(crate::alignment::MIN);
-    *memory_cursor = u32::try_from(max_align.align_up(u64::from(*memory_cursor)))
-        .context("Wasm data segment alignment overflow")?;
-    let seg_start = *memory_cursor;
-
-    let has_bytes = group.iter().any(|(_, item)| !item.data.is_empty());
-    let output_seg_idx = has_bytes
-        .then(|| u32::try_from(output_segments.len()).context("Wasm data segment count overflow"))
-        .transpose()?;
-
-    let chunk_start = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-    let mut offset_in_seg = 0u32;
-    for (obj_idx, item) in group {
-        offset_in_seg = u32::try_from(item.alignment.align_up(u64::from(offset_in_seg)))
-            .context("Wasm data segment alignment overflow")?;
-        let addr = seg_start
-            .checked_add(offset_in_seg)
-            .context("Wasm output memory offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        if let Some(seg_idx) = output_seg_idx {
-            per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-                Some(seg_idx);
-        }
-        if !item.data.is_empty() {
-            let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: offset_in_seg,
-            });
-            offset_in_seg = offset_in_seg
-                .checked_add(len)
-                .context("Wasm data segment size overflow")?;
-        }
-    }
-
-    *memory_cursor = seg_start
-        .checked_add(offset_in_seg)
-        .context("Wasm output memory offset overflow")?;
-
-    if offset_in_seg > 0 {
-        let chunk_end = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        let passive = shared_memory;
-        let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-            offset_in_seg as usize,
-            seg_start,
-            0,
-            passive,
-        )?;
-        output_segments.push(OutputDataSegment {
-            name,
-            output_memory_index: 0,
-            output_memory_offset: seg_start,
-            size: offset_in_seg,
-            encoded_output_size,
-            passive,
-            tls_template: false,
-            shared_init: shared_memory,
-            zero_filled_bss: false,
-            chunk_range: chunk_start..chunk_end,
-        });
-    }
-
-    Ok(())
-}
-
-fn layout_bss_group<'data>(
-    name: &'data str,
-    group: Vec<(u32, ClassifiedInputSegment<'data>)>,
-    shared_memory: bool,
-    omit_bss_from_data: bool,
-    memory_cursor: &mut u32,
-    output_segments: &mut Vec<OutputDataSegment<'data>>,
-    shared_bss_fills: &mut Vec<MemoryFillRange>,
-    per_object_segment_places: &mut [Vec<SegmentPlace>],
-) -> Result {
-    if group.is_empty() {
-        return Ok(());
-    }
-
-    let max_align = group
-        .iter()
-        .map(|(_, item)| item.alignment)
-        .max()
-        .unwrap_or(crate::alignment::MIN);
-    *memory_cursor = u32::try_from(max_align.align_up(u64::from(*memory_cursor)))
-        .context("Wasm BSS alignment overflow")?;
-    let bss_start = *memory_cursor;
-
-    let mut offset_in_seg = 0u32;
-    for (obj_idx, item) in group {
-        offset_in_seg = u32::try_from(item.alignment.align_up(u64::from(offset_in_seg)))
-            .context("Wasm BSS alignment overflow")?;
-        let addr = bss_start
-            .checked_add(offset_in_seg)
-            .context("Wasm BSS offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        let len = u32::try_from(item.data.len()).context("Wasm BSS segment too large")?;
-        offset_in_seg = offset_in_seg
-            .checked_add(len)
-            .context("Wasm BSS size overflow")?;
-    }
-
-    *memory_cursor = bss_start
-        .checked_add(offset_in_seg)
-        .context("Wasm BSS offset overflow")?;
-
-    if offset_in_seg == 0 {
-        return Ok(());
-    }
-
-    if shared_memory {
-        shared_bss_fills.push(MemoryFillRange {
-            offset: bss_start,
-            len: offset_in_seg,
-        });
-    } else if !omit_bss_from_data {
-        let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-            offset_in_seg as usize,
-            bss_start,
-            0,
-            false,
-        )?;
-        output_segments.push(OutputDataSegment {
-            name: Some(name),
-            output_memory_index: 0,
-            output_memory_offset: bss_start,
-            size: offset_in_seg,
-            encoded_output_size,
-            passive: false,
-            tls_template: false,
-            shared_init: false,
-            zero_filled_bss: true,
-            chunk_range: 0..0,
-        });
-    }
-
-    Ok(())
+    Ok(segments)
 }
 
 #[derive(Clone, Copy)]
@@ -1770,366 +1727,155 @@ fn layout_data_segments<'data>(
         shared_memory_tls,
         import_memory,
     } = config;
-    let classified: Vec<ObjectClassifiedSegments<'data>> = {
+    let classified: Vec<Vec<ClassifiedInputSegment<'data>>> = {
         verbose_timing_phase!("Classify Wasm data segments");
         layout_inputs
             .par_iter()
             .zip(object_index_maps.par_iter())
-            .map(|(input, index_map)| {
-                classify_object_data_segments(input, index_map, merge_data_segments)
+            .enumerate()
+            .map(|(object_index, (input, index_map))| {
+                classify_object_data_segments(object_index, input, index_map, merge_data_segments)
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<_>>()?
     };
 
-    let mut total_builtin = [0usize; NUM_BUILTIN_SEGMENT_KINDS];
-    let mut has_tls = false;
-    let mut max_tls_align = crate::alignment::MIN;
-    let mut total_entries = 0usize;
-    let mut per_object_segment_places = Vec::with_capacity(classified.len());
-    let mut per_object_output_segment_indices = Vec::with_capacity(classified.len());
+    let mut out = DataSegmentLayoutResult {
+        output_segments: Vec::new(),
+        output_chunks: Vec::with_capacity(classified.iter().map(Vec::len).sum()),
+        shared_bss_fills: Vec::new(),
+        per_object_segment_places: Vec::with_capacity(classified.len()),
+        per_object_output_segment_indices: Vec::with_capacity(classified.len()),
+        tls_base: data_start,
+        tls_size: 0,
+        tls_align: u32::from(shared_memory_tls),
+        main_thread_tls: None,
+    };
+    let mut rodata = Vec::new();
+    let mut data = Vec::new();
+    let mut tdata = Vec::new();
+    let mut tbss = Vec::new();
+    let mut bss = Vec::new();
+    let mut custom_groups = NamedSegmentGroups::default();
+    let mut bss_named_groups = NamedSegmentGroups::default();
+    let mut unmerged = Vec::new();
+    let mut input_passive = Vec::new();
 
-    for obj in &classified {
-        for (dst, &count) in total_builtin.iter_mut().zip(&obj.builtin_counts) {
-            *dst += count;
-        }
-        has_tls |= obj.has_tls;
-        if obj.has_tls {
-            max_tls_align = max_tls_align.max(obj.max_tls_align);
-        }
-        total_entries += obj.entries.len();
-        per_object_segment_places.push(vec![SegmentPlace::Absent; obj.table_len]);
-        per_object_output_segment_indices.push(vec![None; obj.table_len]);
-    }
-
-    let mut rodata = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Rodata as usize]);
-    let mut data = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Data as usize]);
-    let mut tdata = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Tdata as usize]);
-    let mut tbss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Tbss as usize]);
-    let mut bss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Bss as usize]);
-    type ClassifiedSegmentEntry<'a> = (u32, ClassifiedInputSegment<'a>);
-    let mut custom_group_indices: HashMap<&'data str, usize> = HashMap::new();
-    let mut custom_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
-    let mut bss_named_indices: HashMap<&'data str, usize> = HashMap::new();
-    let mut bss_named_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
-    let mut bss_named_count = 0usize;
-    let mut unmerged: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
-    let mut input_passive: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
-
-    for (obj_idx, obj) in classified.into_iter().enumerate() {
-        let obj_idx = u32::try_from(obj_idx).context("too many Wasm objects")?;
-        for item in obj.entries {
-            match item.bucket {
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata) => rodata.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Data) => data.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Tdata) => tdata.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Tbss) => tbss.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss) => bss.push((obj_idx, item)),
-                SegmentBucket::Custom { name } => {
-                    if let Some(&idx) = custom_group_indices.get(name) {
-                        custom_groups[idx].1.push((obj_idx, item));
-                    } else {
-                        let idx = custom_groups.len();
-                        custom_group_indices.insert(name, idx);
-                        custom_groups.push((name, vec![(obj_idx, item)]));
-                    }
-                }
-                SegmentBucket::BssNamed { name } => {
-                    bss_named_count += 1;
-                    if let Some(&idx) = bss_named_indices.get(name) {
-                        bss_named_groups[idx].1.push((obj_idx, item));
-                    } else {
-                        let idx = bss_named_groups.len();
-                        bss_named_indices.insert(name, idx);
-                        bss_named_groups.push((name, vec![(obj_idx, item)]));
-                    }
-                }
-                SegmentBucket::Unmerged => unmerged.push((obj_idx, item)),
-                SegmentBucket::InputPassive { .. } => input_passive.push((obj_idx, item)),
-            }
+    for segments in classified {
+        let table_len = segments
+            .iter()
+            .map(|segment| segment.original_index as usize + 1)
+            .max()
+            .unwrap_or(0);
+        out.per_object_segment_places
+            .push(vec![SegmentPlace::Absent; table_len]);
+        out.per_object_output_segment_indices
+            .push(vec![None; table_len]);
+        for segment in segments {
+            let group = match segment.bucket {
+                SegmentBucket::Rodata => &mut rodata,
+                SegmentBucket::Data => &mut data,
+                SegmentBucket::Tdata => &mut tdata,
+                SegmentBucket::Tbss => &mut tbss,
+                SegmentBucket::Bss => &mut bss,
+                SegmentBucket::Custom { name } => custom_groups.entry(name).or_default(),
+                SegmentBucket::BssNamed { name } => bss_named_groups.entry(name).or_default(),
+                SegmentBucket::Unmerged => &mut unmerged,
+                SegmentBucket::InputPassive { .. } => &mut input_passive,
+            };
+            group.push(segment);
         }
     }
 
-    let omit_bss_from_data = shared_memory || !import_memory;
-    let estimated_chunks = total_entries.saturating_sub(bss.len() + bss_named_count + tbss.len());
-    let mut output_segments = Vec::new();
-    let mut output_chunks = Vec::with_capacity(estimated_chunks);
-    let mut shared_bss_fills = Vec::new();
+    let omit_bss = shared_memory || !import_memory;
 
-    emit_merged_active_group(
-        Some(".rodata"),
-        rodata,
-        shared_memory,
-        memory_cursor,
-        &mut output_segments,
-        &mut output_chunks,
-        &mut per_object_segment_places,
-        &mut per_object_output_segment_indices,
-    )?;
-    emit_merged_active_group(
-        Some(".data"),
-        data,
-        shared_memory,
-        memory_cursor,
-        &mut output_segments,
-        &mut output_chunks,
-        &mut per_object_segment_places,
-        &mut per_object_output_segment_indices,
-    )?;
+    out.place_active_group(Some(".rodata"), &rodata, shared_memory, memory_cursor)?;
+    out.place_active_group(Some(".data"), &data, shared_memory, memory_cursor)?;
     for (name, group) in custom_groups {
-        emit_merged_active_group(
-            Some(name),
-            group,
-            shared_memory,
-            memory_cursor,
-            &mut output_segments,
-            &mut output_chunks,
-            &mut per_object_segment_places,
-            &mut per_object_output_segment_indices,
-        )?;
+        out.place_active_group(Some(name), &group, shared_memory, memory_cursor)?;
+    }
+    for segment in &unmerged {
+        let group = std::slice::from_ref(segment);
+        out.place_active_group(None, group, shared_memory, memory_cursor)?;
     }
 
-    for (obj_idx, item) in unmerged {
-        *memory_cursor = u32::try_from(item.alignment.align_up(u64::from(*memory_cursor)))
-            .context("Wasm data segment alignment overflow")?;
-        let addr = *memory_cursor;
-        let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-        *memory_cursor = memory_cursor
-            .checked_add(len)
-            .context("Wasm output memory offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        if len > 0 {
-            let seg_idx =
-                u32::try_from(output_segments.len()).context("Wasm data segment count overflow")?;
-            per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-                Some(seg_idx);
-            let chunk_start =
-                u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: 0,
-            });
-            let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-                len as usize,
-                addr,
-                0,
-                shared_memory,
-            )?;
-            output_segments.push(OutputDataSegment {
-                name: None,
-                output_memory_index: 0,
-                output_memory_offset: addr,
-                size: len,
-                encoded_output_size,
-                passive: shared_memory,
-                tls_template: false,
-                shared_init: shared_memory,
-                zero_filled_bss: false,
-                chunk_range: chunk_start..chunk_start + 1,
-            });
-        }
-    }
-
-    let mut tls_base = data_start;
-    let mut tls_size = 0u32;
-    let mut tls_align = u32::from(shared_memory_tls);
-    let mut main_thread_tls = None;
-
-    if has_tls {
+    let max_tls_align = tdata.iter().chain(&tbss).map(|s| s.alignment).max();
+    if let Some(max_tls_align) = max_tls_align {
         if shared_memory_tls {
-            tls_align =
+            out.tls_align =
                 u32::try_from(max_tls_align.value()).context("Wasm TLS alignment overflow")?;
-            tls_base = 0;
+            out.tls_base = 0;
+
+            // Unlike other groups, empty segments are not aligned.
+            let tdata_segment = out.next_segment_index_for(&tdata)?;
+            let chunk_start = out.chunk_count()?;
             let mut tls_cursor = 0u32;
-
-            let has_tdata_bytes = tdata.iter().any(|(_, item)| !item.data.is_empty());
-            let tdata_seg_idx = has_tdata_bytes
-                .then(|| {
-                    u32::try_from(output_segments.len()).context("Wasm data segment count overflow")
-                })
-                .transpose()?;
-            let chunk_start =
-                u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-
-            for (obj_idx, item) in tdata {
-                if !item.data.is_empty() {
-                    tls_cursor = u32::try_from(item.alignment.align_up(u64::from(tls_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+            for segment in &tdata {
+                if !segment.data.is_empty() {
+                    tls_cursor = align_data_offset(segment.alignment, tls_cursor)?;
+                    out.output_chunks.push(segment.chunk(tls_cursor));
                 }
-                let offset = tls_cursor;
-                per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-                    SegmentPlace::Tls(offset);
-                if let Some(seg_idx) = tdata_seg_idx {
-                    per_object_output_segment_indices[obj_idx as usize]
-                        [item.original_index as usize] = Some(seg_idx);
-                }
-                if !item.data.is_empty() {
-                    let len =
-                        u32::try_from(item.data.len()).context("Wasm TLS segment too large")?;
-                    output_chunks.push(OutputDataChunk {
-                        object_index: obj_idx,
-                        data: item.data,
-                        reloc_range: item.reloc_range,
-                        payload_start: item.payload_start,
-                        offset_in_segment: offset,
-                    });
-                    tls_cursor = tls_cursor
-                        .checked_add(len)
-                        .context("Wasm TLS size overflow")?;
-                }
+                out.record_place(segment, SegmentPlace::Tls(tls_cursor), tdata_segment);
+                tls_cursor = tls_cursor
+                    .checked_add(segment.size()?)
+                    .context("Wasm TLS size overflow")?;
             }
-
-            let tdata_size = tls_cursor;
-            if tdata_size > 0 {
-                let chunk_end =
-                    u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-                let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-                    tdata_size as usize,
-                    0,
-                    0,
-                    true,
-                )?;
-                output_segments.push(OutputDataSegment {
-                    name: Some(".tdata"),
-                    output_memory_index: 0,
-                    output_memory_offset: 0,
-                    size: tdata_size,
-                    encoded_output_size,
-                    passive: true,
+            if tls_cursor > 0 {
+                let chunks = chunk_start..out.chunk_count()?;
+                out.output_segments.push(OutputDataSegment {
                     tls_template: true,
-                    shared_init: false,
-                    zero_filled_bss: false,
-                    chunk_range: chunk_start..chunk_end,
+                    ..OutputDataSegment::new(Some(".tdata"), 0, tls_cursor, true, chunks)?
                 });
             }
 
             // Trailing .tbss is omitted from the passive template because `__wasm_init_tls`
             // zeroes `0..tls_size` with `memory.fill` before copying `.tdata`.
-            for (obj_idx, item) in tbss {
-                if !item.data.is_empty() {
-                    tls_cursor = u32::try_from(item.alignment.align_up(u64::from(tls_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+            for segment in &tbss {
+                if !segment.data.is_empty() {
+                    tls_cursor = align_data_offset(segment.alignment, tls_cursor)?;
                 }
-                let offset = tls_cursor;
-                per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-                    SegmentPlace::Tls(offset);
-                let len = u32::try_from(item.data.len()).context("Wasm TLS segment too large")?;
+                out.record_place(segment, SegmentPlace::Tls(tls_cursor), None);
                 tls_cursor = tls_cursor
-                    .checked_add(len)
+                    .checked_add(segment.size()?)
                     .context("Wasm TLS size overflow")?;
             }
 
-            tls_size = tls_cursor;
+            out.tls_size = tls_cursor;
             // The main thread exists before any code that could allocate its block runs,
             // so reserve it in static memory.
-            *memory_cursor = u32::try_from(max_tls_align.align_up(u64::from(*memory_cursor)))
-                .context("Wasm TLS alignment overflow")?;
-            main_thread_tls = Some(*memory_cursor);
+            *memory_cursor = align_data_offset(max_tls_align, *memory_cursor)?;
+            out.main_thread_tls = Some(*memory_cursor);
             *memory_cursor = memory_cursor
-                .checked_add(tls_size)
+                .checked_add(tls_cursor)
                 .context("Wasm TLS block overflow")?;
         } else {
-            *memory_cursor = u32::try_from(max_tls_align.align_up(u64::from(*memory_cursor)))
-                .context("Wasm TLS alignment overflow")?;
-            tls_base = *memory_cursor;
-            emit_merged_active_group(
-                Some(".tdata"),
-                tdata,
-                false,
-                memory_cursor,
-                &mut output_segments,
-                &mut output_chunks,
-                &mut per_object_segment_places,
-                &mut per_object_output_segment_indices,
-            )?;
-            layout_bss_group(
-                ".tbss",
-                tbss,
-                false,
-                omit_bss_from_data,
-                memory_cursor,
-                &mut output_segments,
-                &mut shared_bss_fills,
-                &mut per_object_segment_places,
-            )?;
+            *memory_cursor = align_data_offset(max_tls_align, *memory_cursor)?;
+            out.tls_base = *memory_cursor;
+            out.place_active_group(Some(".tdata"), &tdata, false, memory_cursor)?;
+            out.place_bss_group(".tbss", &tbss, false, omit_bss, memory_cursor)?;
         }
     }
 
-    layout_bss_group(
-        ".bss",
-        bss,
-        shared_memory,
-        omit_bss_from_data,
-        memory_cursor,
-        &mut output_segments,
-        &mut shared_bss_fills,
-        &mut per_object_segment_places,
-    )?;
+    out.place_bss_group(".bss", &bss, shared_memory, omit_bss, memory_cursor)?;
     for (name, group) in bss_named_groups {
-        layout_bss_group(
-            name,
-            group,
-            shared_memory,
-            omit_bss_from_data,
-            memory_cursor,
-            &mut output_segments,
-            &mut shared_bss_fills,
-            &mut per_object_segment_places,
-        )?;
+        out.place_bss_group(name, &group, shared_memory, omit_bss, memory_cursor)?;
     }
 
-    for (obj_idx, item) in input_passive {
-        let SegmentBucket::InputPassive { name } = item.bucket else {
+    for segment in &input_passive {
+        let SegmentBucket::InputPassive { name } = segment.bucket else {
             unreachable!()
         };
-        let seg_idx =
-            u32::try_from(output_segments.len()).context("Wasm data segment count overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Passive;
-        per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-            Some(seg_idx);
-        let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-        let chunk_start = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        if len > 0 {
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: 0,
-            });
+        let chunk_start = out.chunk_count()?;
+        let output_segment = out.next_segment_index()?;
+        out.record_place(segment, SegmentPlace::Passive, Some(output_segment));
+        if !segment.data.is_empty() {
+            out.output_chunks.push(segment.chunk(0));
         }
-        let chunk_end = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        let encoded_output_size =
-            crate::wasm_writer::output_data_segment_encoded_size(len as usize, 0, 0, true)?;
-        output_segments.push(OutputDataSegment {
-            name,
-            output_memory_index: 0,
-            output_memory_offset: 0,
-            size: len,
-            encoded_output_size,
-            passive: true,
-            tls_template: false,
-            shared_init: false,
-            zero_filled_bss: false,
-            chunk_range: chunk_start..chunk_end,
-        });
+        let chunks = chunk_start..out.chunk_count()?;
+        let output = OutputDataSegment::new(name, 0, segment.size()?, true, chunks)?;
+        out.output_segments.push(output);
     }
 
-    Ok(DataSegmentLayoutResult {
-        output_segments,
-        output_chunks,
-        shared_bss_fills,
-        per_object_segment_places,
-        per_object_output_segment_indices,
-        tls_base,
-        tls_size,
-        tls_align,
-        main_thread_tls,
-    })
+    Ok(out)
 }
 
 struct DataIndexImm {
