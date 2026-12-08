@@ -62,7 +62,7 @@ jobs:
 
     container:
       # Note: when updating this image hash, update the other occurrences in this file too.
-      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
 
     steps:
       # https://github.com/actions/runner/issues/3210
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258"
+      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -147,7 +147,7 @@ jobs:
             target: powerpc64le-unknown-linux-gnu
             config: .cargo/config.toml.cross-ppc64le
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
     steps:
       - name: Setup Wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -214,7 +214,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
     steps:
       - uses: actions/checkout@v7
         with:
@@ -228,7 +228,7 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.12
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
           tool: wasm-tools
@@ -282,14 +282,14 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --profile ci --workspace --no-default-features
+      - run: cargo build --profile ci --workspace --all-targets --no-default-features
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
 
   minimal-versions:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-73d1e446536b3ab6dbdff2d21887f2bd3f977258
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
     steps:
       - uses: actions/checkout@v7
         with:
@@ -297,7 +297,7 @@ jobs:
       - run: rm rust-toolchain.toml
       - uses: dtolnay/rust-toolchain@1.99.1
         id: rust-toolchain
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-hack,cargo-minimal-versions,taplo
       - uses: Swatinem/rust-cache@v2
@@ -402,7 +402,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Spell Check Repo
-        uses: crate-ci/typos@v1.52.2
+        uses: crate-ci/typos@v1.53.0
 
   nix-checks:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
@@ -426,7 +426,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v35
+        uses: nixbuild/nix-quick-install-action@v36
 
       - name: Restore Nix store
         uses: nix-community/cache-nix-action/restore@v7

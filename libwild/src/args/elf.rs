@@ -127,7 +127,7 @@ pub struct ElfArgs {
     pub(crate) error_execstack: bool,
     pub(crate) rwx_segment_report: RwxSegmentReport,
     pub(crate) text_relocation_mode: TextRelocationMode,
-    pub(crate) got_plt_syms: bool,
+    got_plt_syms: bool,
     pub(crate) b_symbolic: BSymbolicKind,
     pub(crate) relax: bool,
     pub(crate) fix_cortex_a53_843419: bool,
@@ -318,6 +318,8 @@ const DEFAULT_FLAGS: &[&str] = &[
     "no-fatal-warnings",
 ];
 const DEFAULT_SHORT_FLAGS: &[&str] = &[];
+
+const DEFAULT_Z_FLAGS: &[&str] = &["separate-loadable-segments"];
 
 pub(crate) const LDEMULATION_ENV: &str = "LDEMULATION";
 
@@ -1064,7 +1066,9 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             },
         )
         .execute(|args, _modifier_stack, value| {
-            args.warn_unsupported(&(format!("-z {value}")))?;
+            if !DEFAULT_Z_FLAGS.contains(&value) {
+                args.warn_unsupported(&(format!("-z {value}")))?;
+            }
             Ok(())
         });
 
@@ -2543,7 +2547,7 @@ impl platform::Args for ElfArgs {
     }
 
     fn should_emit_got_plt_syms(&self) -> bool {
-        self.got_plt_syms
+        self.got_plt_syms && !self.should_strip_all()
     }
 
     fn orphan_handling(&self) -> OrphanHandling {

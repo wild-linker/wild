@@ -9,6 +9,7 @@ use crate::layout::Layout;
 use crate::platform::Arch;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
+use crate::wasm::CustomSectionInput;
 use crate::wasm::DebugSectionInput;
 use crate::wasm::OutputDataChunk;
 use crate::wasm::OutputDataSegment;
@@ -463,6 +464,10 @@ fn write_metadata_sections(
     copy_encoded_section(
         encoded.target_features.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_TARGET_FEATURES),
+    )?;
+    copy_encoded_section(
+        encoded.custom.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_CUSTOM),
     )?;
     copy_encoded_section(
         encoded.debug.as_ref(),
@@ -1148,6 +1153,7 @@ pub(crate) struct EncodedMetadata {
     start: Option<Vec<u8>>,
     name: Option<Vec<u8>>,
     target_features: Option<Vec<u8>>,
+    custom: Option<Vec<u8>>,
     debug: Option<Vec<u8>>,
 }
 
@@ -1200,6 +1206,11 @@ impl EncodedMetadata {
             sizes,
             crate::wasm::part_id::WASM_TARGET_FEATURES,
             self.target_features.as_ref(),
+        );
+        add_encoded_section_size(
+            sizes,
+            crate::wasm::part_id::WASM_CUSTOM,
+            self.custom.as_ref(),
         );
         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_DEBUG, self.debug.as_ref());
     }
@@ -1335,12 +1346,54 @@ pub(crate) fn encode_metadata_sections(
         }));
     }
 
+    {
+        timing_phase!("Encode Wasm custom sections");
+        encoded.custom = build_custom_sections(&layout.custom_sections)?;
+    }
+
     // TODO(wasm): Enable this when full debug info lands
     if false {
         encoded.debug = build_debug_section(&layout.debug_sections)?;
     }
 
     Ok(encoded)
+}
+
+fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
+    use wasm_encoder::Section as _;
+
+    let mut by_name: indexmap::IndexMap<&[u8], Vec<&[u8]>> = indexmap::IndexMap::new();
+    for section in sections {
+        if section.data.is_empty() {
+            continue;
+        }
+        by_name.entry(section.name).or_default().push(section.data);
+    }
+
+    if by_name.is_empty() {
+        return Ok(None);
+    }
+
+    let mut out = Vec::new();
+    for (name, chunks) in &by_name {
+        let name = std::str::from_utf8(name).context("custom section name is not valid UTF-8")?;
+        let data: Cow<'_, [u8]> = if chunks.len() == 1 {
+            Cow::Borrowed(chunks[0])
+        } else {
+            let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+            let mut merged = Vec::with_capacity(total);
+            for chunk in chunks {
+                merged.extend_from_slice(chunk);
+            }
+            Cow::Owned(merged)
+        };
+        let section = wasm_encoder::CustomSection {
+            name: name.into(),
+            data,
+        };
+        section.append_to(&mut out);
+    }
+    Ok(Some(out))
 }
 
 fn build_debug_section(sections: &[DebugSectionInput<'_>]) -> Result<Option<Vec<u8>>> {

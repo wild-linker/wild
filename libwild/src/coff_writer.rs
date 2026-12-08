@@ -1115,6 +1115,7 @@ fn populate_nt_header<A: Arch<Platform = Coff>>(
         .optional_header
         .win32_version_value
         .set(e, Default::default());
+    // TODO: PE binaries (and this value) have to be aligned, but we don't that yet
     header.optional_header.size_of_image.set(
         e,
         va_to_rva(

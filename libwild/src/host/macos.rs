@@ -6,6 +6,7 @@ pub(crate) mod fs {
     pub(crate) use crate::host::common::preallocate_unsupported as preallocate;
     pub(crate) use crate::host::unix::fs::InputBytes;
     pub(crate) use crate::host::unix::fs::create_symlink;
+    pub(crate) use crate::host::unix::fs::is_same_file;
     pub(crate) use crate::host::unix::fs::make_executable;
     pub(crate) use crate::host::unix::fs::may_have_multiple_links;
     pub(crate) use crate::host::unix::fs::path_from_bytes;

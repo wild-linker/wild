@@ -1,4 +1,5 @@
 use fixedbitset::FixedBitSet;
+use memchr::memmem::Finder;
 use regex_automata::Input;
 use regex_automata::meta::Cache;
 use regex_automata::meta::Regex;
@@ -33,21 +34,35 @@ pub(crate) struct Pattern {
 struct PatternInner {
     #[cfg(test)]
     source: Vec<u8>,
-    regex: Regex,
-    cache: ThreadLocal<RefCell<Cache>>,
+    pattern: PatternType,
+}
+
+#[derive(Debug)]
+enum PatternType {
+    Regex {
+        regex: Regex,
+        cache: Box<ThreadLocal<RefCell<Cache>>>,
+    },
+    Any,
+    Prefix(Box<[u8]>),
+    Suffix(Box<[u8]>),
+    Contains(Box<Finder<'static>>),
 }
 
 impl Pattern {
     pub(crate) fn matches(&self, name: &[u8]) -> bool {
-        // Keep one cache per pattern per thread: a cache created from an empty regex
-        // cannot reliably be reused across patterns (https://github.com/rust-lang/regex/issues/1155).
-        let cache = self
-            .inner
-            .cache
-            .get_or(|| RefCell::new(self.inner.regex.create_cache()));
-        self.inner
-            .regex
-            .is_match_with(&mut cache.borrow_mut(), &Input::new(name))
+        match &self.inner.pattern {
+            PatternType::Regex { regex, cache } => {
+                // Keep one cache per pattern per thread: a cache created from an empty regex
+                // cannot reliably be reused across patterns (https://github.com/rust-lang/regex/issues/1155).
+                let cache = cache.get_or(|| RefCell::new(regex.create_cache()));
+                regex.is_match_with(&mut cache.borrow_mut(), &Input::new(name))
+            }
+            PatternType::Any => true,
+            PatternType::Prefix(literal) => name.starts_with(literal),
+            PatternType::Suffix(literal) => name.ends_with(literal),
+            PatternType::Contains(finder) => finder.find(name).is_some(),
+        }
     }
 
     #[cfg(test)]
@@ -216,18 +231,65 @@ fn parse_brackets(
     Ok(members)
 }
 
+fn specialize_pattern(items: &[Hir]) -> Option<PatternType> {
+    let is_star = |hir: &Hir| {
+        let HirKind::Repetition(Repetition {
+            min: 0,
+            max: None,
+            sub,
+            ..
+        }) = hir.kind()
+        else {
+            return false;
+        };
+        let HirKind::Class(Class::Bytes(class)) = sub.kind() else {
+            return false;
+        };
+        class.ranges() == [ClassBytesRange::new(u8::MIN, u8::MAX)]
+    };
+
+    // parse_glob always inserts start and end anchors.
+    match &items[1..items.len() - 1] {
+        [star] if is_star(star) => Some(PatternType::Any),
+        [literal, star] if is_star(star) => match literal.kind() {
+            HirKind::Literal(bytes) => Some(PatternType::Prefix(bytes.0.clone())),
+            _ => None,
+        },
+        [star, literal] if is_star(star) => match literal.kind() {
+            HirKind::Literal(bytes) => Some(PatternType::Suffix(bytes.0.clone())),
+            _ => None,
+        },
+        [leading, literal, trailing] if is_star(leading) && is_star(trailing) => {
+            match literal.kind() {
+                HirKind::Literal(bytes) => Some(PatternType::Contains(Box::new(
+                    Finder::new(&bytes.0).into_owned(),
+                ))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn compile_pattern(token: &[u8], syntax: GlobSyntax) -> Result<Pattern, &'static str> {
     let items = parse_glob(token, syntax)?;
-    let regex = Regex::builder()
-        .configure(Regex::config().utf8_empty(false))
-        .build_from_hir(&Hir::concat(items))
-        .map_err(|_| "Failed to compile glob pattern")?;
+    let pattern_type = if let Some(pattern_type) = specialize_pattern(&items) {
+        pattern_type
+    } else {
+        let regex = Regex::builder()
+            .configure(Regex::config().utf8_empty(false))
+            .build_from_hir(&Hir::concat(items))
+            .map_err(|_| "Failed to compile glob pattern")?;
+        PatternType::Regex {
+            regex,
+            cache: Box::new(ThreadLocal::new()),
+        }
+    };
     Ok(Pattern {
         inner: Arc::new(PatternInner {
             #[cfg(test)]
             source: token.into(),
-            regex,
-            cache: ThreadLocal::new(),
+            pattern: pattern_type,
         }),
     })
 }
@@ -288,5 +350,31 @@ mod tests {
         assert!(parse_glob(b"[a-z", GlobSyntax::Gnu).is_err());
         assert!(parse_glob(br"[\", GlobSyntax::Gnu).is_err());
         assert!(parse_glob(br"[a-\", GlobSyntax::Gnu).is_err());
+    }
+
+    #[test]
+    fn specializes_any_prefix_suffix_and_contains() {
+        let any = compile_pattern(b"***", GlobSyntax::Gnu).unwrap();
+        assert!(matches!(&any.inner.pattern, PatternType::Any));
+        assert!(any.matches(b""));
+        assert!(any.matches(b"\n\xff"));
+
+        let prefix = compile_pattern(br"pre\***", GlobSyntax::Gnu).unwrap();
+        assert!(matches!(&prefix.inner.pattern, PatternType::Prefix(_)));
+        assert!(prefix.matches(b"pre*"));
+        assert!(prefix.matches(b"pre*\xff"));
+        assert!(!prefix.matches(b"xpre*"));
+
+        let suffix = compile_pattern(b"**suffix", GlobSyntax::Gnu).unwrap();
+        assert!(matches!(&suffix.inner.pattern, PatternType::Suffix(_)));
+        assert!(suffix.matches(b"suffix"));
+        assert!(suffix.matches(b"\nsuffix"));
+        assert!(!suffix.matches(b"suffixx"));
+
+        let contains = compile_pattern(b"**foo**", GlobSyntax::Gnu).unwrap();
+        assert!(matches!(&contains.inner.pattern, PatternType::Contains(_)));
+        assert!(contains.matches(b"foo"));
+        assert!(contains.matches(b"xfooy"));
+        assert!(!contains.matches(b"xfoyo"));
     }
 }
