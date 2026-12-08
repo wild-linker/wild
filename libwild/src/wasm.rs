@@ -3544,7 +3544,7 @@ fn resolve_one_import<'data>(
                 .context("Wasm defined function type out of range")?;
             if import_ty != def_ty {
                 return Err(type_mismatch_error(
-                    "Function", symbol_id, def_input, input, symbol_db,
+                    "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
                 ));
             }
             Ok(ImportResolution::ResolvedFunction {
@@ -3572,7 +3572,13 @@ fn resolve_one_import<'data>(
             if import_ty.content_type != def_ty.content_type || import_ty.mutable != def_ty.mutable
             {
                 return Err(type_mismatch_error(
-                    "Global", symbol_id, def_input, input, symbol_db,
+                    "Global",
+                    symbol_id,
+                    def_input,
+                    &DisplayGlobalType(def_ty),
+                    input,
+                    &DisplayGlobalType(import_ty),
+                    symbol_db,
                 ));
             }
             Ok(ImportResolution::ResolvedGlobal {
@@ -3589,15 +3595,32 @@ fn type_mismatch_error(
     kind: &str,
     symbol_id: crate::symbol_db::SymbolId,
     def_input: &WasmObjectLayoutInput<'_>,
+    def_ty: &dyn std::fmt::Display,
     input: &WasmObjectLayoutInput<'_>,
+    import_ty: &dyn std::fmt::Display,
     symbol_db: &SymbolDb<'_, Wasm>,
 ) -> crate::error::Error {
     crate::error!(
-        "{kind} type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
-        &symbol_db.symbol_name_for_display(symbol_id).to_string(),
+        "{kind} type mismatch for symbol {}, defined by\n    {} as {def_ty}\nused by\n    {} as \
+         {import_ty}",
+        symbol_db.symbol_name_for_display(symbol_id),
         symbol_db.file(def_input.file_id),
         symbol_db.file(input.file_id),
     )
+}
+
+/// Formats a global type using WAT syntax, e.g. `(global (mut i32))`.
+struct DisplayGlobalType(GlobalType);
+
+impl std::fmt::Display for DisplayGlobalType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ty = self.0.content_type;
+        if self.0.mutable {
+            write!(f, "(global (mut {ty}))")
+        } else {
+            write!(f, "(global {ty})")
+        }
+    }
 }
 
 fn linker_defined_from_prelude_def(
