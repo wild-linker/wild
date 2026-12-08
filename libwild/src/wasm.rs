@@ -3594,10 +3594,7 @@ fn type_mismatch_error(
 ) -> crate::error::Error {
     crate::error!(
         "{kind} type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
-        demangle_symbol_name(
-            &symbol_db.symbol_name_for_display(symbol_id).to_string(),
-            symbol_db.args.common().demangle,
-        ),
+        &symbol_db.symbol_name_for_display(symbol_id).to_string(),
         symbol_db.file(def_input.file_id),
         symbol_db.file(input.file_id),
     )
