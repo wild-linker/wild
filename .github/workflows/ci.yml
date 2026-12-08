@@ -185,6 +185,7 @@ jobs:
         id: rust-toolchain
         with:
           targets: wasm32-wasip1
+          components: clippy
       - run: cp -f .cargo/config.toml.cross-wasm32p1 .cargo/config.toml
       - uses: Swatinem/rust-cache@v2
         id: rust-cache
@@ -203,6 +204,8 @@ jobs:
           status=0
           ./smoke || status=$?
           test "$status" -eq 42
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+      - run: cargo clippy --target wasm32-wasip1
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
       # -p libwild prevents integration tests from running. they depend on
       # spawning processes, which isn't supported on wasi.

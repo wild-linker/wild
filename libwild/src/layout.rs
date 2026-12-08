@@ -1270,7 +1270,10 @@ impl SectionResolution {
     }
 }
 
-#[expect(clippy::large_enum_variant)]
+// The large variant is Object. It doesn't matter that it's a lot larger than the others because
+// it's also the most common, so there's not actually much wasted space. Note that we can't use
+// expect here because the warning doesn't occur on all builds (e.g. wasm).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum FileLayoutState<'data, P: Platform> {
     Prelude(PreludeLayoutState<'data, P>),
     Object(ObjectLayoutState<'data, P>),
