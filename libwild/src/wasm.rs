@@ -233,11 +233,7 @@ impl WasmSegmentInfo<'_> {
 }
 
 /// One entry of the Wasm tool-conventions `target_features` custom section.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WasmTargetFeature<'data> {
-    pub(crate) prefix: u8,
-    pub(crate) name: &'data str,
-}
+pub(crate) type WasmTargetFeature<'data> = object::wasm::TargetFeature<'data>;
 
 /// A single section of a Wasm module.
 #[derive(Debug, Default, Clone)]
@@ -1253,31 +1249,6 @@ fn validate_shared_memory_features(
         }
     }
     Ok(())
-}
-
-fn parse_target_features_payload<'data>(
-    data: &'data [u8],
-) -> Result<Vec<WasmTargetFeature<'data>>> {
-    let mut reader = BinaryReader::new(data, 0);
-    let count = reader
-        .read_var_u32()
-        .context("invalid target_features feature count")?;
-    let mut features = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let prefix = reader
-            .read_u8()
-            .context("truncated target_features feature prefix")?;
-        let name = reader
-            .read_string()
-            .context("invalid target_features feature name")?;
-        features.push(WasmTargetFeature { prefix, name });
-    }
-    ensure!(
-        reader.eof(),
-        "trailing bytes in target_features section after {} features",
-        features.len()
-    );
-    Ok(features)
 }
 
 impl<'data> WasmLayout<'data> {
@@ -7066,7 +7037,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
     let mut sections: Vec<SectionHeader> = Vec::new();
     let mut segment_infos: Vec<WasmSegmentInfo<'data>> = Vec::new();
     let mut segment_addresses: Vec<u64> = Vec::new();
-    let mut target_features: Vec<WasmTargetFeature<'data>> = Vec::new();
+    let target_features: Vec<WasmTargetFeature<'data>> = parsed.wasm_target_features().to_vec();
     let mut standard_section_index = [None; STANDARD_SECTION_LOOKUP_LEN];
 
     for section in parsed.sections() {
@@ -7080,17 +7051,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
         };
         let id = id.0;
         let (payload_range, name_range) = section_ranges(input, &section)?;
-        if id == object::wasm::SEC_CUSTOM.0 {
-            let name = section
-                .name()
-                .map_err(|err| crate::error!("invalid Wasm section name: {err}"))?;
-            if name == object::wasm::TARGET_FEATURES_SECTION_NAME {
-                let data = section
-                    .data()
-                    .map_err(|err| crate::error!("invalid Wasm target_features section: {err}"))?;
-                target_features.extend(parse_target_features_payload(data)?);
-            }
-        } else if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_DATA_COUNT.0).contains(&id) {
+        if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_DATA_COUNT.0).contains(&id) {
             standard_section_index[id as usize] = Some(sections.len() as u32);
         }
 
@@ -7655,14 +7616,18 @@ mod tests {
     }
 
     fn emitted_feature_names(section: &wasm_encoder::CustomSection<'_>) -> Vec<String> {
-        let parsed = parse_target_features_payload(section.data.as_ref()).unwrap();
+        let mut module = wasm_encoder::Module::new();
+        module.section(section);
+        let bytes = module.finish();
+
+        let features = parse_wasm_module(&bytes).unwrap().target_features;
         assert!(
-            parsed
+            features
                 .iter()
                 .all(|f| f.prefix == object::wasm::FEATURE_PREFIX_USED),
             "output must only contain used (+) prefixes"
         );
-        parsed.iter().map(|f| f.name.to_owned()).collect()
+        features.iter().map(|f| f.name.to_owned()).collect()
     }
 
     #[test]
@@ -7749,7 +7714,15 @@ mod tests {
             2, b'+', 11, b'b', b'u', b'l', b'k', b'-', b'm', b'e', b'm', b'o', b'r', b'y', b'-', 7,
             b'a', b't', b'o', b'm', b'i', b'c', b's',
         ];
-        let features = parse_target_features_payload(payload).unwrap();
+        let section = wasm_encoder::CustomSection {
+            name: object::wasm::TARGET_FEATURES_SECTION_NAME.into(),
+            data: payload.into(),
+        };
+        let mut module = wasm_encoder::Module::new();
+        module.section(&section);
+
+        let bytes = module.finish();
+        let features = parse_wasm_module(&bytes).unwrap().target_features;
         assert_eq!(features.len(), 2);
         assert_eq!(features[0].prefix, object::wasm::FEATURE_PREFIX_USED);
         assert_eq!(features[0].name, "bulk-memory");
