@@ -1373,17 +1373,30 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             if header.sh_type(LittleEndian) == object::elf::SHT_CREL {
                 bail!("CREL with partial linking isn't yet supported: {state}");
             }
-            if !resources.symbol_db.args.discard_none() {
+            let gc_sections = resources.symbol_db.args.should_gc_sections();
+            if !resources.symbol_db.args.discard_none() || gc_sections {
                 match state.relocations(section_index)? {
                     RelocationList::Rela(relocations) => {
                         for raw in relocations {
                             let rel = ElfRela::<C>::new(*raw);
                             if let Some(s) = rel.symbol() {
-                                let symbol_id = state.symbol_id_range.input_to_id(s);
-                                resources
-                                    .per_symbol_flags
-                                    .get_atomic(symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
+                                let local_symbol_id = state.symbol_id_range.input_to_id(s);
+                                if !resources.symbol_db.args.discard_none() {
+                                    resources
+                                        .per_symbol_flags
+                                        .get_atomic(local_symbol_id)
+                                        .fetch_or(ValueFlags::DIRECT);
+                                }
+                                if gc_sections {
+                                    let symbol_id = resources.symbol_db.definition(local_symbol_id);
+                                    let prev = resources
+                                        .per_symbol_flags
+                                        .get_atomic(symbol_id)
+                                        .fetch_or(ValueFlags::DIRECT);
+                                    if !prev.has_resolution() {
+                                        queue.send_symbol_request::<A>(symbol_id, resources, scope);
+                                    }
+                                }
                             }
                         }
                     }
