@@ -1557,6 +1557,13 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             .add_symbol(InternalSymDefInfo::new(SymbolPlacement::Undefined, b""))
             .hide();
 
+        // relocatable object has no file header, GOT, etc. for these symbols to refer to. Compilers
+        // emit refs to some of them, so for a partial link we leave them undefined and let final
+        // link to resolve them.
+        if output_kind == OutputKind::PartialLink {
+            return;
+        }
+
         symbols
             .section_start(output_section_id::GOT, "_GLOBAL_OFFSET_TABLE_")
             .hide();
