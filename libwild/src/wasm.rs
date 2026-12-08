@@ -3523,6 +3523,7 @@ fn resolve_one_import<'data>(
     if def_sym.is_undefined() || def_sym.kind != expected_kind {
         return Ok(ImportResolution::Unresolved);
     }
+    let sym = &input.symbols[sym_offset];
     match expected_kind {
         object::wasm::SYM_TYPE_FUNCTION => {
             ensure!(
@@ -3530,9 +3531,30 @@ fn resolve_one_import<'data>(
                 "defined Wasm function symbol index {} is within import range",
                 def_sym.index
             );
+            let local_defined_index = local_defined_function_index(def_input, def_sym)?;
+            let import_ty = input
+                .function_imports
+                .get(sym.index as usize)
+                .and_then(|import| input.types.get(import.type_index as usize))
+                .context("Wasm function import type out of range")?;
+            let def_ty = def_input
+                .module_functions
+                .get(local_defined_index as usize)
+                .and_then(|&type_index| def_input.types.get(type_index as usize))
+                .context("Wasm defined function type out of range")?;
+            ensure!(
+                import_ty == def_ty,
+                "Function type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
+                demangle_symbol_name(
+                    &symbol_db.symbol_name_for_display(symbol_id).to_string(),
+                    symbol_db.args.common().demangle,
+                ),
+                symbol_db.file(def_input.file_id),
+                symbol_db.file(input.file_id),
+            );
             Ok(ImportResolution::ResolvedFunction {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_function_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         object::wasm::SYM_TYPE_GLOBAL => {
@@ -3541,9 +3563,31 @@ fn resolve_one_import<'data>(
                 "defined Wasm global symbol index {} is within import range",
                 def_sym.index
             );
+            let local_defined_index = local_defined_global_index(def_input, def_sym)?;
+            let import_ty = input
+                .global_imports
+                .get(sym.index as usize)
+                .context("Wasm global import index out of range")?
+                .ty;
+            let def_ty = def_input
+                .globals
+                .get(local_defined_index as usize)
+                .context("Wasm defined global index out of range")?
+                .ty;
+            ensure!(
+                import_ty.content_type == def_ty.content_type
+                    && import_ty.mutable == def_ty.mutable,
+                "Global type mismatch for symbol {}, defined by\n    {}\nused by\n    {}",
+                demangle_symbol_name(
+                    &symbol_db.symbol_name_for_display(symbol_id).to_string(),
+                    symbol_db.args.common().demangle,
+                ),
+                symbol_db.file(def_input.file_id),
+                symbol_db.file(input.file_id),
+            );
             Ok(ImportResolution::ResolvedGlobal {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_global_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         _ => Ok(ImportResolution::Unresolved),
