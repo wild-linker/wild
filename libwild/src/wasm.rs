@@ -200,7 +200,7 @@ pub(crate) struct File<'data> {
 
     /// Entries from the `target_features` custom section, if present.
     #[debug(skip)]
-    pub(crate) target_features: Vec<WasmTargetFeature<'data>>,
+    pub(crate) target_features: Vec<object::wasm::TargetFeature<'data>>,
 
     pub(crate) num_function_imports: u32,
     pub(crate) num_global_imports: u32,
@@ -231,9 +231,6 @@ impl WasmSegmentInfo<'_> {
         self.name == ".tbss" || self.name.starts_with(".tbss.")
     }
 }
-
-/// One entry of the Wasm tool-conventions `target_features` custom section.
-pub(crate) type WasmTargetFeature<'data> = object::wasm::TargetFeature<'data>;
 
 /// A single section of a Wasm module.
 #[derive(Debug, Default, Clone)]
@@ -1123,7 +1120,7 @@ pub(crate) struct WasmNameInputs<'data> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WasmInputTargetFeature<'data> {
     pub(crate) file_id: crate::input_data::FileId,
-    pub(crate) feature: WasmTargetFeature<'data>,
+    pub(crate) feature: object::wasm::TargetFeature<'data>,
 }
 
 pub(crate) fn demangle_symbol_name(name: &str, demangle: bool) -> Cow<'_, str> {
@@ -1168,7 +1165,12 @@ pub(crate) fn wasm_symbol_name_str<'data>(
 
 /// Collect used / disallowed `target_features` entries from an iterator of `(FileId, feature)`.
 pub(crate) fn collect_target_feature_sets<'data>(
-    entries: impl IntoIterator<Item = (crate::input_data::FileId, WasmTargetFeature<'data>)>,
+    entries: impl IntoIterator<
+        Item = (
+            crate::input_data::FileId,
+            object::wasm::TargetFeature<'data>,
+        ),
+    >,
 ) -> Result<(
     HashSet<&'data str>,
     HashMap<&'data str, crate::input_data::FileId>,
@@ -1199,7 +1201,12 @@ pub(crate) fn collect_target_feature_sets<'data>(
 
 fn layout_input_target_features<'a, 'data>(
     layout_inputs: &'a [WasmObjectLayoutInput<'data>],
-) -> impl Iterator<Item = (crate::input_data::FileId, WasmTargetFeature<'data>)> + 'a {
+) -> impl Iterator<
+    Item = (
+        crate::input_data::FileId,
+        object::wasm::TargetFeature<'data>,
+    ),
+> + 'a {
     layout_inputs.iter().flat_map(|input| {
         input
             .target_features
@@ -2298,7 +2305,7 @@ struct WasmObjectLayoutInput<'data> {
     data_relocations: Vec<object::wasm::Relocation>,
     symbols: &'data [WasmSymbol],
     init_funcs: &'data [object::wasm::InitFunc],
-    target_features: &'data [WasmTargetFeature<'data>],
+    target_features: &'data [object::wasm::TargetFeature<'data>],
     symbol_id_range: crate::symbol_db::SymbolIdRange,
     file_id: crate::input_data::FileId,
     defined_function_live_ordinal: Vec<u32>,
@@ -7037,7 +7044,8 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
     let mut sections: Vec<SectionHeader> = Vec::new();
     let mut segment_infos: Vec<WasmSegmentInfo<'data>> = Vec::new();
     let mut segment_addresses: Vec<u64> = Vec::new();
-    let target_features: Vec<WasmTargetFeature<'data>> = parsed.wasm_target_features().to_vec();
+    let target_features: Vec<object::wasm::TargetFeature<'data>> =
+        parsed.wasm_target_features().to_vec();
     let mut standard_section_index = [None; STANDARD_SECTION_LOOKUP_LEN];
 
     for section in parsed.sections() {
@@ -7567,7 +7575,7 @@ mod tests {
 
     fn layout_input_with_features<'data>(
         file: u32,
-        features: &'data [WasmTargetFeature<'data>],
+        features: &'data [object::wasm::TargetFeature<'data>],
     ) -> WasmObjectLayoutInput<'data> {
         WasmObjectLayoutInput {
             data: &[],
@@ -7603,7 +7611,7 @@ mod tests {
 
     fn target_feature_records<'a>(
         file: u32,
-        features: &'a [WasmTargetFeature<'a>],
+        features: &'a [object::wasm::TargetFeature<'a>],
     ) -> Vec<WasmInputTargetFeature<'a>> {
         features
             .iter()
@@ -7661,20 +7669,20 @@ mod tests {
     fn target_features_deduplicates_used_features_across_objects() {
         // Both objects use sign-ext. Only the first also uses bulk-memory.
         let features_a = [
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "sign-ext",
             },
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "bulk-memory",
             },
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "sign-ext",
             },
         ];
-        let features_b = [WasmTargetFeature {
+        let features_b = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_USED,
             name: "sign-ext",
         }];
@@ -7688,11 +7696,11 @@ mod tests {
 
     #[test]
     fn target_features_errors_when_used_and_disallowed_conflict() {
-        let used = [WasmTargetFeature {
+        let used = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_USED,
             name: "atomics",
         }];
-        let disallowed = [WasmTargetFeature {
+        let disallowed = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_DISALLOWED,
             name: "atomics",
         }];
