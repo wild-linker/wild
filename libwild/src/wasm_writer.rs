@@ -1575,6 +1575,19 @@ fn apply_debug_reloc(
         }
     }
 
+    // Shared-memory TLS symbols have no absolute address. wasm-ld writes the offset relative to
+    // `__tls_base` for them (`DefinedData::getVA()` returns the output segment offset for TLS
+    // symbols), which is exactly what `TlsOffset` holds.
+    if reloc.r_type == object::wasm::R_WASM_MEMORY_ADDR_I32
+        && let Some(addr @ WasmDataAddress::TlsOffset(_)) = index_map
+            .data_addresses
+            .get(reloc.r_index as usize)
+            .copied()
+    {
+        let value = tls_reloc_value(addr, 0, reloc.r_addend)?;
+        return apply_relocation(buf, &reloc, value);
+    }
+
     match reloc.r_type {
         object::wasm::R_WASM_SECTION_OFFSET_I32 => {
             let sym = symbols

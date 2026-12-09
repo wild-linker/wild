@@ -64,9 +64,9 @@
 //! ExpectSym:symbol-name [Symbol properties...] Checks that the specified symbol is defined in the
 //! output file. Can also assert some properties of that symbol. See Symbol properties below.
 //! For Wasm modules, this checks that the name is present in the export section. The `address`
-//! property, if set, is the `i32.const` initializer of a global export. The `line` property, if set,
-//! reads the exported function's address from the code section and verifies it against the DWARF
-//! line program. Other properties are not supported for Wasm.
+//! property, if set, is the `i32.const` initializer of a global export. The `line` property, if
+//! set, reads the exported function's address from the code section and verifies it against the
+//! DWARF line program. Other properties are not supported for Wasm.
 //!
 //! ExpectDynSym:symbol-name As for ExpectSym, but for dynamic symbols. For Mach-O, checks the
 //! exports trie. `reexport=N` checks that the export forwards the same name to dylib ordinal N.
