@@ -118,7 +118,6 @@
 
 //#Config:phdrs_base_too_small:default
 //#LinkerScript:phdrs-base-too-small.ld
-//#ReferenceLinkers:
 //#ExpectErrorWild:(?i-u)base address \(0x10\) is less than the size of headers
 //#CompArgs:-fPIE
 //#LinkArgs:-no-pie
