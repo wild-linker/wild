@@ -6,15 +6,21 @@ use crate::header_diff::DiffMode;
 use crate::header_diff::FieldValues;
 use crate::header_diff::diff_fields_generic;
 use anyhow::Context as _;
+use itertools::Itertools as _;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::path::Path;
 use wasmparser::CompositeInnerType;
+use wasmparser::CustomSectionReader;
 use wasmparser::Encoding;
 use wasmparser::ExternalKind;
 use wasmparser::FuncType;
 use wasmparser::GlobalType;
+use wasmparser::KnownCustom;
 use wasmparser::MemoryType;
+use wasmparser::Name;
 use wasmparser::Parser;
 use wasmparser::Payload;
 use wasmparser::TableType;
@@ -26,11 +32,12 @@ pub(crate) fn is_wasm(bytes: &[u8]) -> bool {
     bytes.starts_with(WASM_MAGIC)
 }
 
-pub(crate) struct WasmBinary {
-    module: Result<WasmModule>,
+pub(crate) struct WasmBinary<'data> {
+    file_name: Option<OsString>,
+    module: Result<WasmModule<'data>>,
 }
 
-struct WasmModule {
+struct WasmModule<'data> {
     version: u16,
     encoding: Encoding,
     standard_sections: BTreeSet<&'static str>,
@@ -48,6 +55,7 @@ struct WasmModule {
     imports: Vec<WasmImport>,
     exports: Vec<WasmExport>,
     start_func: Option<u32>,
+    custom_sections: Vec<CustomSectionReader<'data>>,
 }
 
 struct WasmImport {
@@ -62,20 +70,32 @@ struct WasmExport {
     index: u32,
 }
 
-impl WasmBinary {
-    pub(crate) fn parse(bytes: &[u8]) -> Self {
+impl<'data> WasmBinary<'data> {
+    pub(crate) fn parse(path: &Path, bytes: &'data [u8]) -> Self {
         Self {
+            file_name: path.file_name().map(ToOwned::to_owned),
             module: WasmModule::parse(bytes),
         }
     }
 
-    fn module(&self) -> Result<&WasmModule> {
+    fn module(&self) -> Result<&WasmModule<'data>> {
         self.module.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn custom_sections(
+        &self,
+        name: &str,
+    ) -> Result<impl Iterator<Item = &CustomSectionReader<'data>>> {
+        Ok(self
+            .module()?
+            .custom_sections
+            .iter()
+            .filter(move |section| section.name() == name))
     }
 }
 
-impl WasmModule {
-    fn parse(bytes: &[u8]) -> Result<Self> {
+impl<'data> WasmModule<'data> {
+    fn parse(bytes: &'data [u8]) -> Result<Self> {
         let mut version = 0;
         let mut encoding = Encoding::Module;
         let mut standard_sections = BTreeSet::new();
@@ -88,6 +108,7 @@ impl WasmModule {
         let mut imports = Vec::new();
         let mut exports = Vec::new();
         let mut start_func = None;
+        let mut custom_sections = Vec::new();
 
         for payload in Parser::new(0).parse_all(bytes) {
             match payload.context("Failed to parse Wasm payload")? {
@@ -198,6 +219,7 @@ impl WasmModule {
                 Payload::DataSection(_) => {
                     standard_sections.insert("Data");
                 }
+                Payload::CustomSection(section) => custom_sections.push(section),
                 _ => {}
             }
         }
@@ -215,6 +237,7 @@ impl WasmModule {
             imports,
             exports,
             start_func,
+            custom_sections,
         })
     }
 
@@ -240,7 +263,7 @@ impl WasmModule {
     }
 }
 
-pub(crate) fn report_diffs(report: &mut Report, binaries: &[WasmBinary]) {
+pub(crate) fn report_diffs(report: &mut Report, binaries: &[WasmBinary<'_>]) {
     // If any binary failed to parse, report that directly instead of cascading errors through
     // every section check.
     if binaries.iter().any(|b| b.module.is_err()) {
@@ -295,6 +318,33 @@ pub(crate) fn report_diffs(report: &mut Report, binaries: &[WasmBinary]) {
         "wasm.start",
         DiffMode::Normal,
     ));
+    report.add_diffs(diff_fields_generic(
+        binaries,
+        read_custom_section_fields,
+        "wasm.custom",
+        DiffMode::Normal,
+    ));
+    // A section that only some binaries have is already reported under `wasm.custom.*`, so its
+    // content is only compared when every binary has it.
+    if all_have_custom_section(binaries, "target_features") {
+        report.add_diffs(diff_fields_generic(
+            binaries,
+            read_target_features_fields,
+            "wasm.target_features",
+            DiffMode::Normal,
+        ));
+    }
+    if all_have_custom_section(binaries, "producers") {
+        report.add_diffs(diff_fields_generic(
+            binaries,
+            read_producers_fields,
+            "wasm.producers",
+            DiffMode::Normal,
+        ));
+    }
+    if all_have_custom_section(binaries, "name") {
+        report.add_diffs(diff_names(binaries));
+    }
 }
 
 fn read_header_fields(bin: &WasmBinary) -> Result<FieldValues> {
@@ -362,9 +412,19 @@ fn diff_exports(binaries: &[WasmBinary]) -> Vec<Diff> {
         }];
     }
 
+    diff_named_entries(&per_binary, "wasm.export", |descs| descs.join(","))
+}
+
+/// Compares entries by name. An entry that only the references have is reported as
+/// `{table_name}.missing.{name}` and one that only our file has as `{table_name}.extra.{name}`.
+fn diff_named_entries<V: PartialEq>(
+    per_binary: &[BTreeMap<String, V>],
+    table_name: &str,
+    format_value: impl Fn(&V) -> String,
+) -> Vec<Diff> {
     let mut all_names = BTreeSet::new();
-    for exports in &per_binary {
-        all_names.extend(exports.keys());
+    for entries in per_binary {
+        all_names.extend(entries.keys());
     }
 
     let mut mismatches = Vec::new();
@@ -372,15 +432,15 @@ fn diff_exports(binaries: &[WasmBinary]) -> Vec<Diff> {
         let first = per_binary.first().and_then(|m| m.get(name));
         if per_binary.iter().skip(1).all(|m| m.get(name) != first) {
             let key = match first {
-                None => format!("wasm.export.missing.{name}"),
+                None => format!("{table_name}.missing.{name}"),
                 Some(_) if per_binary.iter().skip(1).all(|m| m.get(name).is_none()) => {
-                    format!("wasm.export.extra.{name}")
+                    format!("{table_name}.extra.{name}")
                 }
-                Some(_) => format!("wasm.export.{name}"),
+                Some(_) => format!("{table_name}.{name}"),
             };
             let values = per_binary
                 .iter()
-                .map(|m| m.get(name).map_or_default(|v| v.join(",")))
+                .map(|m| m.get(name).map_or_default(&format_value))
                 .collect();
             mismatches.push(Diff {
                 key,
@@ -469,6 +529,156 @@ fn read_start_fields(bin: &WasmBinary) -> Result<FieldValues> {
     let mut values = FieldValues::default();
     if let Some(func_idx) = module.start_func {
         values.insert_string("type", module.resolve_func_type(func_idx));
+    }
+    Ok(values)
+}
+
+fn all_have_custom_section(binaries: &[WasmBinary], name: &str) -> bool {
+    binaries.iter().all(|bin| {
+        bin.custom_sections(name)
+            .is_ok_and(|mut sections| sections.next().is_some())
+    })
+}
+
+fn read_custom_section_fields(bin: &WasmBinary) -> Result<FieldValues> {
+    let module = bin.module()?;
+    let mut values = FieldValues::default();
+    for section in &module.custom_sections {
+        values.insert_string_owned(section.name().to_owned(), "present".to_owned());
+    }
+    Ok(values)
+}
+
+fn read_target_features_fields(bin: &WasmBinary) -> Result<FieldValues> {
+    let mut values = FieldValues::default();
+    for section in bin.custom_sections("target_features")? {
+        let mut reader = section.data_reader();
+        let count = reader
+            .read_var_u32()
+            .context("Invalid feature count in Wasm target_features section")?;
+        for _ in 0..count {
+            let prefix = reader
+                .read_u8()
+                .context("Invalid feature prefix in Wasm target_features section")?;
+            let feature = reader
+                .read_string()
+                .context("Invalid feature name in Wasm target_features section")?;
+            values.insert_string_owned(feature.to_owned(), char::from(prefix).to_string());
+        }
+        anyhow::ensure!(
+            reader.eof(),
+            "Trailing bytes in Wasm target_features section"
+        );
+    }
+    Ok(values)
+}
+
+fn read_producers_fields(bin: &WasmBinary) -> Result<FieldValues> {
+    let mut values = FieldValues::default();
+    for section in bin.custom_sections("producers")? {
+        let KnownCustom::Producers(fields) = section.as_known() else {
+            anyhow::bail!("Invalid Wasm producers section");
+        };
+        for field in fields {
+            let field = field.context("Invalid field in Wasm producers section")?;
+            for value in field.values {
+                let value = value.context("Invalid value in Wasm producers section")?;
+                // Languages usually have no version, which would otherwise look like a missing
+                // entry.
+                let version = if value.version.is_empty() {
+                    "present"
+                } else {
+                    value.version
+                };
+                values.insert_string_owned(
+                    format!("{}.{}", field.name, value.name),
+                    version.to_owned(),
+                );
+            }
+        }
+    }
+    values.sort_values();
+    Ok(values)
+}
+
+#[derive(Default)]
+struct NameSection {
+    module: Option<String>,
+    /// How many times each name occurs, by kind of named item. Indices aren't kept, since they
+    /// depend on how each linker orders its output.
+    names: BTreeMap<&'static str, BTreeMap<String, usize>>,
+}
+
+fn diff_names(binaries: &[WasmBinary]) -> Vec<Diff> {
+    let sections = binaries.iter().map(read_name_section).collect_vec();
+    let mut diffs = diff_fields_generic(
+        &sections,
+        read_module_name_fields,
+        "wasm.name",
+        DiffMode::Normal,
+    );
+    let Ok(mut sections) = sections.into_iter().collect::<Result<Vec<_>>>() else {
+        return diffs;
+    };
+
+    let kinds: BTreeSet<&str> = sections
+        .iter()
+        .flat_map(|section| section.names.keys().copied())
+        .collect();
+    for kind in kinds {
+        let per_binary = sections
+            .iter_mut()
+            .map(|section| section.names.remove(kind).unwrap_or_default())
+            .collect_vec();
+        diffs.extend(diff_named_entries(
+            &per_binary,
+            &format!("wasm.name.{kind}"),
+            usize::to_string,
+        ));
+    }
+    diffs
+}
+
+fn read_name_section(bin: &WasmBinary) -> Result<NameSection> {
+    let mut out = NameSection::default();
+    for section in bin.custom_sections("name")? {
+        let KnownCustom::Name(subsections) = section.as_known() else {
+            anyhow::bail!("Invalid Wasm name section");
+        };
+        for subsection in subsections {
+            let (kind, map) = match subsection.context("Invalid subsection in Wasm name section")? {
+                Name::Module { name, .. } => {
+                    // Linkers default the module name to the output file name, which necessarily
+                    // differs between the files being compared.
+                    let is_file_name = bin.file_name.as_deref().is_some_and(|f| f == name);
+                    out.module = Some(if is_file_name { "<output>" } else { name }.to_owned());
+                    continue;
+                }
+                Name::Function(map) => ("function", map),
+                Name::Type(map) => ("type", map),
+                Name::Table(map) => ("table", map),
+                Name::Memory(map) => ("memory", map),
+                Name::Global(map) => ("global", map),
+                Name::Element(map) => ("element", map),
+                Name::Data(map) => ("data", map),
+                Name::Tag(map) => ("tag", map),
+                _ => continue,
+            };
+            let names = out.names.entry(kind).or_default();
+            for naming in map {
+                let naming = naming.context("Invalid entry in Wasm name section")?;
+                *names.entry(naming.name.to_owned()).or_default() += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_module_name_fields(section: &Result<NameSection>) -> Result<FieldValues> {
+    let section = section.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut values = FieldValues::default();
+    if let Some(module) = &section.module {
+        values.insert_string("module", module.clone());
     }
     Ok(values)
 }
