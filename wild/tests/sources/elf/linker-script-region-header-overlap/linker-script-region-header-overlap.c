@@ -16,6 +16,7 @@
 //#RunEnabled:true
 //#CompArgs:-DCHECK_EHDR_START
 // BFD leaves __ehdr_start undefined; LLD defines it at zero.
+//#DiffIgnore:rel.extra-symbol.__ehdr_start
 //#DiffMatchAny:true
 
 static int var1 __attribute__((used, section(".data.ram1"))) = 0x01;
