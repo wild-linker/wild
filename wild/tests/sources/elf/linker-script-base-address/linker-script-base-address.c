@@ -80,10 +80,41 @@
 
 //#Config:base_too_small:default
 //#LinkerScript:base-too-small.ld
-//#ReferenceLinkers:
-//#ExpectErrorWild:(?i-u)base address \(0x10\) is less than the size of headers
+//#ReferenceLinkers:lld
+//#RunEnabled:false
+//#NoProgramHeader:PHDR
+//#ExpectProgramHeader:LOAD vaddr=0x10
 //#CompArgs:-fPIE
 //#LinkArgs:-no-pie
+
+//#Config:sections_page_aligned:default
+//#Arch:x86_64
+//#LinkerScript:sections-page-aligned.ld
+//#ReferenceLinkers:bfd,lld
+//#NoProgramHeader:PHDR
+//#ExpectProgramHeader:LOAD vaddr=0x400000
+//#CompArgs:-fPIE
+//#LinkArgs:-no-pie
+
+//#Config:sections_sizeof_headers:default
+//#Arch:x86_64
+//#LinkerScript:sections-sizeof-headers.ld
+//#ReferenceLinkers:lld
+//#ExpectProgramHeader:PHDR
+//#ExpectProgramHeader:LOAD vaddr=0x400000
+//#CompArgs:-fPIE
+//#LinkArgs:-no-pie
+
+//#Config:sections_zero_base:default
+//#Arch:x86_64
+//#LinkerScript:sections-zero-base.ld
+//#ReferenceLinkers:lld
+//#NoProgramHeader:PHDR
+//#ExpectProgramHeader:LOAD vaddr=0
+//#RunEnabled:false
+//#CompArgs:-fPIE
+//#LinkArgs:-no-pie
+//#DiffIgnore:file-header.entry
 
 //#Config:phdrs_base_too_small:default
 //#LinkerScript:phdrs-base-too-small.ld

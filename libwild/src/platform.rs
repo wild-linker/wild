@@ -836,6 +836,7 @@ pub(crate) trait Platform:
         _merge_target: OutputSectionId,
         _output_sections: &OutputSections<'data, Self>,
         _section_id: OutputSectionId,
+        _should_load_headers: bool,
     ) -> Result {
         Ok(())
     }
