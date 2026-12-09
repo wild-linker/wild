@@ -152,6 +152,7 @@ pub(crate) fn parse_batch(value: &str) -> Result<Vec<Replacement>> {
 pub struct Session<'data, F: FileSystem = OsFileSystem> {
     inner: incremental_elf::Session<'data, F>,
     valid: bool,
+    update_number: u64,
 }
 
 impl<F: FileSystem> Linker<F> {
@@ -186,6 +187,7 @@ impl<F: FileSystem> Linker<F> {
         Ok(Session {
             inner: incremental_elf::Session::new(self, args, options)?,
             valid: true,
+            update_number: 0,
         })
     }
 }
@@ -200,7 +202,8 @@ impl<F: FileSystem> Session<'_, F> {
     /// On error, the session will be invalidated and a full relink will be required.
     pub fn update<P: AsRef<Path>>(&mut self, paths: &[Replacement<P>]) -> Result {
         let _thread_guard = crate::timing::enter_linker_thread();
-        timing_phase!("Incremental update");
+        self.update_number += 1;
+        timing_phase!("Incremental update", update = self.update_number);
 
         ensure!(
             self.valid,
