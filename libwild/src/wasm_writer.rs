@@ -1607,7 +1607,7 @@ fn apply_debug_reloc(
                 return Ok(());
             };
             // function body offsets points at the start of locals declaration
-            // which is where the DWARF code addressess start
+            // which is where the DWARF code addresses start
             let body_offset = function_offsets
                 .get(body_index as usize)
                 .context("missing Wasm output function offset")?;
