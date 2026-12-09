@@ -3188,16 +3188,32 @@ fn collect_shared_unresolved_imports<'data>(
     })
 }
 
+/// Dense live ordinal of a defined function, or `WASM_DEAD_INDEX` if GC removed it.
+fn defined_function_live_ordinal(input: &WasmObjectLayoutInput<'_>, sym: &WasmSymbol) -> u32 {
+    let original = sym.index - input.function_imports.len() as u32;
+    input
+        .defined_function_live_ordinal
+        .get(original as usize)
+        .copied()
+        .unwrap_or(WASM_DEAD_INDEX)
+}
+
+/// Dense live ordinal of a defined global, or `WASM_DEAD_INDEX` if GC removed it.
+fn defined_global_live_ordinal(input: &WasmObjectLayoutInput<'_>, sym: &WasmSymbol) -> u32 {
+    let original = sym.index - input.global_imports.len() as u32;
+    input
+        .defined_global_live_ordinal
+        .get(original as usize)
+        .copied()
+        .unwrap_or(WASM_DEAD_INDEX)
+}
+
 fn local_defined_function_index(
     input: &WasmObjectLayoutInput<'_>,
     sym: &WasmSymbol,
 ) -> Result<u32> {
     let original = sym.index - input.function_imports.len() as u32;
-    let dense = input
-        .defined_function_live_ordinal
-        .get(original as usize)
-        .copied()
-        .unwrap_or(WASM_DEAD_INDEX);
+    let dense = defined_function_live_ordinal(input, sym);
     ensure!(
         dense != WASM_DEAD_INDEX,
         "reference to GC'd Wasm defined function {original}"
@@ -3207,11 +3223,7 @@ fn local_defined_function_index(
 
 fn local_defined_global_index(input: &WasmObjectLayoutInput<'_>, sym: &WasmSymbol) -> Result<u32> {
     let original = sym.index - input.global_imports.len() as u32;
-    let dense = input
-        .defined_global_live_ordinal
-        .get(original as usize)
-        .copied()
-        .unwrap_or(WASM_DEAD_INDEX);
+    let dense = defined_global_live_ordinal(input, sym);
     ensure!(
         dense != WASM_DEAD_INDEX,
         "reference to GC'd Wasm defined global {original}"
@@ -3277,7 +3289,8 @@ fn resolve_import_symbols<'data>(
             continue;
         }
         // Dead import slots are not emitted, but debug info may still reference them, so resolve
-        // them too. `build_object_index_map` only keeps definitions that are actually live.
+        // them too. `build_object_index_map` tombstones references to definitions that GC
+        // removed.
         let resolution = resolve_one_import(
             sym_offset,
             kind,
@@ -3320,6 +3333,7 @@ fn resolve_one_import<'data>(
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
 ) -> Result<ImportResolution> {
     let symbol_id = input.symbol_id_range.offset_to_id(sym_offset);
+    let sym = &input.symbols[sym_offset];
     let def_id = symbol_db.definition(symbol_id);
     if def_id == symbol_id {
         return Ok(ImportResolution::Unresolved);
@@ -3348,9 +3362,21 @@ fn resolve_one_import<'data>(
                 "defined Wasm function symbol index {} is within import range",
                 def_sym.index
             );
+            let import_live = input
+                .live_function_imports
+                .get(sym.index as usize)
+                .copied()
+                .unwrap_or(false);
+            let local_defined_index = if import_live {
+                local_defined_function_index(def_input, def_sym)?
+            } else {
+                // A dead import may point at a definition that GC removed. Debug references to
+                // it are tombstoned by `build_object_index_map`.
+                defined_function_live_ordinal(def_input, def_sym)
+            };
             Ok(ImportResolution::ResolvedFunction {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_function_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         object::wasm::SYM_TYPE_GLOBAL => {
@@ -3359,9 +3385,19 @@ fn resolve_one_import<'data>(
                 "defined Wasm global symbol index {} is within import range",
                 def_sym.index
             );
+            let import_live = input
+                .live_global_imports
+                .get(sym.index as usize)
+                .copied()
+                .unwrap_or(false);
+            let local_defined_index = if import_live {
+                local_defined_global_index(def_input, def_sym)?
+            } else {
+                defined_global_live_ordinal(def_input, def_sym)
+            };
             Ok(ImportResolution::ResolvedGlobal {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_global_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         _ => Ok(ImportResolution::Unresolved),
