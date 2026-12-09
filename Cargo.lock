@@ -847,7 +847,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "nix 0.32.0",
- "object 0.41.0",
+ "object 0.41.1",
  "perf-event",
  "perfetto-recorder",
  "rayon",
@@ -897,7 +897,7 @@ dependencies = [
  "linker-utils",
  "memchr",
  "memmap2",
- "object 0.41.0",
+ "object 0.41.1",
  "symbolic-demangle",
  "tabled",
  "tempfile",
@@ -932,7 +932,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "leb128",
- "object 0.41.0",
+ "object 0.41.1",
  "paste",
 ]
 
@@ -1243,9 +1243,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2073,18 +2073,18 @@ dependencies = [
 
 [[package]]
 name = "wasm-encoder"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
+checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
 dependencies = [
  "leb128fmt",
 ]
 
 [[package]]
 name = "wasmparser"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -2129,7 +2129,7 @@ dependencies = [
  "linker-diff",
  "linker-layout",
  "mimalloc",
- "object 0.41.0",
+ "object 0.41.1",
  "os_info",
  "rand",
  "regex",

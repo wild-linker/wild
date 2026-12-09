@@ -20,10 +20,6 @@ use crate::elf::Sign;
 use crate::relaxation::RelocationModifier;
 use crate::utils::u32_from_slice;
 
-// TODO: Upstream to `object` and use constants here once available.
-pub const R_PPC64_PLTSEQ: object::elf::RelocationType = object::elf::RelocationType(119);
-pub const R_PPC64_PLTCALL: object::elf::RelocationType = object::elf::RelocationType(120);
-
 /// `nop` (`ori 0, 0, 0`).
 pub const INSN_NOP: u32 = 0x6000_0000;
 /// `addis r3, r13, 0`.
@@ -529,7 +525,7 @@ pub const fn relocation_type_from_raw(
             0,
         ),
         // Non-TLS markers and no-op relocations.
-        object::elf::R_PPC64_NONE | R_PPC64_PLTSEQ | R_PPC64_PLTCALL => (
+        object::elf::R_PPC64_NONE | object::elf::R_PPC64_PLTSEQ | object::elf::R_PPC64_PLTCALL => (
             RelocationKind::None,
             RelocationSize::ByteSize(0),
             AllowedRange::no_check(),
