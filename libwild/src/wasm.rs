@@ -45,6 +45,7 @@ use wasmparser::ConstExpr;
 use wasmparser::DataKind;
 use wasmparser::DataSectionReader;
 use wasmparser::ExportSectionReader;
+use wasmparser::ExternalKind;
 use wasmparser::FuncType;
 use wasmparser::FunctionSectionReader;
 use wasmparser::GlobalSectionReader;
@@ -164,9 +165,6 @@ const TABLE_IMPORT_MODULE: &str = "env";
 
 /// Default static data base for linker-produced executables.
 const LINKER_MEMORY_BASE: u32 = 1024;
-
-/// Empty function body: zero locals + `end`.
-const EMPTY_FUNCTION_BODY: &[u8] = &[0x00, 0x0b];
 
 /// Undefined weak function stubs.
 const UNREACHABLE_FUNCTION_BODY: &[u8] = &[0x00, 0x00, 0x0b];
@@ -2790,17 +2788,17 @@ impl<'data> WasmObjectLayoutInput<'data> {
             .iter()
             .map(|export| {
                 let index = match export.kind {
-                    wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
+                    ExternalKind::Func | ExternalKind::FuncExact => {
                         remap_wasm_index(&index_map.function_indices, export.index, "function")?
                     }
-                    wasmparser::ExternalKind::Global => {
+                    ExternalKind::Global => {
                         remap_wasm_index(&index_map.global_indices, export.index, "global")?
                     }
-                    wasmparser::ExternalKind::Memory => {
+                    ExternalKind::Memory => {
                         remap_wasm_index(&index_map.memory_indices, export.index, "memory")?
                     }
-                    wasmparser::ExternalKind::Table => 0, // single output table
-                    wasmparser::ExternalKind::Tag => bail!("Wasm tag exports are not emitted"),
+                    ExternalKind::Table => 0, // single output table
+                    ExternalKind::Tag => bail!("Wasm tag exports are not emitted"),
                 };
                 Ok(OutputExport { index, ..*export })
             })
@@ -4585,31 +4583,28 @@ fn linker_function_body(bytes: impl Into<Cow<'static, [u8]>>) -> WasmFunctionBod
 /// `calls` is `(function_index, result_count)`. Result values are dropped so that
 /// `__wasm_call_ctors` can stay `() -> ()` even when a constructor returns a value.
 fn encode_call_sequence_body(calls: &[(u32, usize)]) -> Vec<u8> {
-    let mut bytes = vec![0x00]; // 0 locals
+    let mut func = wasm_encoder::Function::new([]);
+    let mut ins = func.instructions();
     for &(func_index, result_count) in calls {
-        bytes.push(0x10); // call
-        leb128::write::unsigned(&mut bytes, u64::from(func_index))
-            .expect("leb128 write to Vec cannot fail");
-        bytes.extend(std::iter::repeat_n(0x1a, result_count)); // drop each result
+        ins.call(func_index);
+        for _ in 0..result_count {
+            ins.drop();
+        }
     }
-    bytes.push(0x0b); // end
-    bytes
+    ins.end();
+    func.into_raw_body()
 }
 
 fn encode_command_export_wrapper_body(call_ctors: u32, original: u32, n_params: usize) -> Vec<u8> {
-    let mut bytes = vec![0x00]; // 0 locals
-    bytes.push(0x10); // call
-    leb128::write::unsigned(&mut bytes, u64::from(call_ctors))
-        .expect("leb128 write to Vec cannot fail");
-    for i in 0..n_params {
-        bytes.push(0x20); // local.get
-        leb128::write::unsigned(&mut bytes, i as u64).expect("leb128 write to Vec cannot fail");
+    let mut func = wasm_encoder::Function::new([]);
+    let mut ins = func.instructions();
+    ins.call(call_ctors);
+    for param in (0..).take(n_params) {
+        ins.local_get(param);
     }
-    bytes.push(0x10); // call
-    leb128::write::unsigned(&mut bytes, u64::from(original))
-        .expect("leb128 write to Vec cannot fail");
-    bytes.push(0x0b); // end
-    bytes
+    ins.call(original);
+    ins.end();
+    func.into_raw_body()
 }
 
 /// Like wasm-ld, wrap defined function exports when InitFuncs exist and crt / `--export` does not
@@ -4619,46 +4614,25 @@ fn should_wrap_command_exports(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     exports: &[OutputExport<'_>],
 ) -> bool {
+    const CALL_CTORS: &str = "__wasm_call_ctors";
     let call_ctors_used = layout_inputs.iter().any(|input| {
-        input.function_imports.iter().any(|imp| {
-            matches!(
-                WasmLinkerSymbol::parse(imp.name),
-                Some(WasmLinkerSymbol::CallCtors)
-            )
-        }) || input.exports.iter().any(|exp| {
-            matches!(
-                WasmLinkerSymbol::parse(exp.name),
-                Some(WasmLinkerSymbol::CallCtors)
-            )
-        })
+        let imported = input.function_imports.iter().map(|import| import.name);
+        let exported = input.exports.iter().map(|export| export.name);
+        imported.chain(exported).any(|name| name == CALL_CTORS)
     });
-    has_init_funcs && !call_ctors_used && !export_name_exists(exports, "__wasm_call_ctors")
+    has_init_funcs && !call_ctors_used && !export_name_exists(exports, CALL_CTORS)
 }
 
 fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<()> {
-    let (n_func_imports, _) = count_output_imports(layout);
-    let n_func_imports = u32::try_from(n_func_imports).context("too many Wasm function imports")?;
+    let n_func_imports =
+        u32::try_from(count_output_imports(layout).0).context("too many Wasm function imports")?;
 
-    struct PendingWrap {
-        export_index: usize,
-        original: u32,
-        type_index: u32,
-        n_params: usize,
-        export_name: String,
-    }
-
-    let mut pending = Vec::new();
-    for (export_index, export) in layout.exports.iter().enumerate() {
-        if !matches!(
-            export.kind,
-            wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact
-        ) {
-            continue;
-        }
-        if export.name == "__wasm_call_ctors" || export.name == "__wasm_init_tls" {
-            continue;
-        }
-        if export.index < n_func_imports {
+    for export in &mut layout.exports {
+        if !matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact)
+            || export.name == "__wasm_call_ctors"
+            || export.name == "__wasm_init_tls"
+            || export.index < n_func_imports
+        {
             continue;
         }
         let defined_idx = (export.index - n_func_imports) as usize;
@@ -4677,43 +4651,19 @@ fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<
             .with_context(|| format!("missing Wasm type {type_index}"))?
             .params()
             .len();
-        pending.push(PendingWrap {
-            export_index,
-            original: export.index,
-            type_index,
-            n_params,
-            export_name: export.name.to_owned(),
-        });
-    }
-
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    layout.function_type_indices.reserve(pending.len());
-    layout.function_bodies.reserve(pending.len());
-    layout.command_export_wrapper_names.reserve(pending.len());
-
-    for wrap in pending {
         let wrapper_index = n_func_imports
             .checked_add(
                 u32::try_from(layout.function_type_indices.len())
                     .context("too many Wasm functions")?,
             )
             .context("Wasm function index overflow")?;
-        layout.function_type_indices.push(wrap.type_index);
+        let body = encode_command_export_wrapper_body(call_ctors, export.index, n_params);
+        layout.function_type_indices.push(type_index);
+        layout.function_bodies.push(linker_function_body(body));
         layout
-            .function_bodies
-            .push(linker_function_body(encode_command_export_wrapper_body(
-                call_ctors,
-                wrap.original,
-                wrap.n_params,
-            )));
-        layout.command_export_wrapper_names.push((
-            wrapper_index,
-            format!("{}.command_export", wrap.export_name),
-        ));
-        layout.exports[wrap.export_index].index = wrapper_index;
+            .command_export_wrapper_names
+            .push((wrapper_index, format!("{}.command_export", export.name)));
+        export.index = wrapper_index;
     }
     Ok(())
 }
@@ -4892,7 +4842,7 @@ fn emit_linker_defined_globals(
 fn emit_linker_defined_functions(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
-    call_ctors_body: Option<Vec<u8>>,
+    init_function_calls: &[(u32, usize)],
     init_memory_flag: Option<u32>,
     tls_pointer_fixups: &[TlsPointerFixup],
     tls_got_fixups: &[TlsGotFixup],
@@ -4903,10 +4853,8 @@ fn emit_linker_defined_functions(
         let mut bodies = Vec::with_capacity(indices.num_defined_functions as usize);
         if indices.call_ctors_func.is_some() {
             type_indices.push(merged_type_index(&layout.output_types, &void_void)?);
-            bodies.push(match call_ctors_body {
-                Some(bytes) => linker_function_body(bytes),
-                None => linker_function_body(EMPTY_FUNCTION_BODY),
-            });
+            let body = encode_call_sequence_body(init_function_calls);
+            bodies.push(linker_function_body(body));
         }
         if indices.init_tls_func.is_some() || indices.init_memory_func.is_some() {
             let copies = passive_init_copies(&layout.output_data_segments)?;
@@ -5293,14 +5241,14 @@ fn export_indirect_function_table<'data>(exports: &mut Vec<OutputExport<'data>>)
         .find(|export| export.name == INDIRECT_FUNCTION_TABLE_NAME)
     {
         ensure!(
-            matches!(existing.kind, wasmparser::ExternalKind::Table) && existing.index == 0,
+            matches!(existing.kind, ExternalKind::Table) && existing.index == 0,
             "duplicate export name: {INDIRECT_FUNCTION_TABLE_NAME}"
         );
         return Ok(());
     }
     exports.push(OutputExport {
         name: INDIRECT_FUNCTION_TABLE_NAME,
-        kind: wasmparser::ExternalKind::Table,
+        kind: ExternalKind::Table,
         index: 0,
     });
     Ok(())
@@ -5313,7 +5261,7 @@ fn export_name_exists(exports: &[OutputExport<'_>], name: &str) -> bool {
 fn push_export<'data>(
     exports: &mut Vec<OutputExport<'data>>,
     name: &'data str,
-    kind: wasmparser::ExternalKind,
+    kind: ExternalKind,
     index: u32,
 ) {
     if export_name_exists(exports, name) {
@@ -5350,48 +5298,35 @@ fn lookup_defined_object_symbol<'a, 'data>(
     })
 }
 
-/// Resolved user entry function, if present among the linked objects.
-struct ResolvedEntry<'data> {
-    export_name: &'data str,
-    function_index: u32,
-}
-
 /// Find the defined user entry function (default `_start`) without exporting it yet.
 fn resolve_entry_function<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     object_index_maps: &[WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
-) -> Result<Option<ResolvedEntry<'data>>> {
+) -> Result<Option<OutputExport<'data>>> {
     let Some(entry_name_bytes) = symbol_db.entry_symbol_name() else {
         return Ok(None);
     };
-    let entry_display = String::from_utf8_lossy(entry_name_bytes);
-    let not_defined =
-        || crate::error!("entry symbol not defined (pass --no-entry to suppress): {entry_display}");
-
-    let Some(defined) =
+    let defined =
         lookup_defined_object_symbol(entry_name_bytes, layout_inputs, symbol_db, file_id_to_index)
-    else {
-        return Err(not_defined());
-    };
-    if defined.symbol.kind != object::wasm::SYM_TYPE_FUNCTION {
-        return Err(not_defined());
-    }
+            .filter(|defined| defined.symbol.kind == object::wasm::SYM_TYPE_FUNCTION)
+            .with_context(|| {
+                let name = String::from_utf8_lossy(entry_name_bytes);
+                format!("entry symbol not defined (pass --no-entry to suppress): {name}")
+            })?;
 
-    let index_map = object_index_maps
-        .get(defined.object_index)
-        .context("missing Wasm object index map for entry symbol definition")?;
-    let function_index = remap_wasm_index(
-        &index_map.function_indices,
-        defined.symbol.index,
-        "function",
-    )?;
-    let export_name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
+    let index_map = &object_index_maps[defined.object_index];
+    let name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
         .context("invalid UTF-8 in Wasm entry symbol name")?;
-    Ok(Some(ResolvedEntry {
-        export_name,
-        function_index,
+    Ok(Some(OutputExport {
+        name,
+        kind: ExternalKind::Func,
+        index: remap_wasm_index(
+            &index_map.function_indices,
+            defined.symbol.index,
+            "function",
+        )?,
     }))
 }
 
@@ -5415,11 +5350,11 @@ fn try_export_linker_defined(
 ) -> bool {
     let name = <&str>::from(known);
     if let Some(index) = indices.function_index(known) {
-        push_export(exports, name, wasmparser::ExternalKind::Func, index);
+        push_export(exports, name, ExternalKind::Func, index);
         return true;
     }
     if let Some(index) = indices.global_index(known) {
-        push_export(exports, name, wasmparser::ExternalKind::Global, index);
+        push_export(exports, name, ExternalKind::Global, index);
         return true;
     }
     false
@@ -5436,69 +5371,51 @@ fn ensure_force_exports<'data>(
     dynamic_data: &[DynamicExport<'data>],
     force_data: &[DynamicExport<'data>],
 ) -> Result<()> {
+    let ensure_not_required = |name: &str| {
+        let mut required = symbol_db.args.required_export_symbols.iter();
+        ensure!(
+            !required.any(|required| required == name),
+            "symbol exported via --export not found: {name}"
+        );
+        Ok(())
+    };
+
     for &known in &indices.requested_exports {
-        if try_export_linker_defined(exports, known, indices) {
-            continue;
-        }
-        let name = <&str>::from(known);
-        if symbol_db
-            .args
-            .required_export_symbols
-            .iter()
-            .any(|required| required == name)
-        {
-            bail!("symbol exported via --export not found: {name}");
+        if !try_export_linker_defined(exports, known, indices) {
+            ensure_not_required(known.into())?;
         }
     }
 
     for name in symbol_db.args.force_export_symbol_names() {
-        if indices
-            .requested_exports
-            .iter()
-            .any(|&sym| <&str>::from(sym) == name)
-        {
+        if WasmLinkerSymbol::parse(name).is_some() {
             continue;
         }
-        let required = symbol_db.args.required_export_symbols.contains(name);
         let Some(defined) = lookup_defined_object_symbol(
             name.as_bytes(),
             layout_inputs,
             symbol_db,
             file_id_to_index,
         ) else {
-            if required {
-                bail!("symbol exported via --export not found: {name}");
-            }
+            ensure_not_required(name)?;
             continue;
         };
 
-        let index_map = object_index_maps
-            .get(defined.object_index)
-            .context("missing Wasm object index map for --export symbol definition")?;
+        let index_map = &object_index_maps[defined.object_index];
         let export_name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
             .context("invalid UTF-8 in Wasm --export symbol name")?;
-
-        match defined.symbol.kind {
-            object::wasm::SYM_TYPE_FUNCTION => {
-                let index = remap_wasm_index(
-                    &index_map.function_indices,
-                    defined.symbol.index,
-                    "function",
-                )?;
-                push_export(exports, export_name, wasmparser::ExternalKind::Func, index);
-            }
-            object::wasm::SYM_TYPE_GLOBAL => {
-                let index =
-                    remap_wasm_index(&index_map.global_indices, defined.symbol.index, "global")?;
-                push_export(
-                    exports,
-                    export_name,
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            object::wasm::SYM_TYPE_DATA => {
-                let index = exported_data_global_index(
+        let symbol = defined.symbol;
+        let (kind, index) = match symbol.kind {
+            object::wasm::SYM_TYPE_FUNCTION => (
+                ExternalKind::Func,
+                remap_wasm_index(&index_map.function_indices, symbol.index, "function")?,
+            ),
+            object::wasm::SYM_TYPE_GLOBAL => (
+                ExternalKind::Global,
+                remap_wasm_index(&index_map.global_indices, symbol.index, "global")?,
+            ),
+            object::wasm::SYM_TYPE_DATA => (
+                ExternalKind::Global,
+                exported_data_global_index(
                     indices,
                     dynamic_data,
                     force_data,
@@ -5507,20 +5424,13 @@ fn ensure_force_exports<'data>(
                 )
                 .with_context(|| {
                     format!("Wasm --export data symbol `{name}` has no address global")
-                })?;
-                push_export(
-                    exports,
-                    export_name,
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            _ => {
-                bail!(
-                    "Wasm --export of non-function/non-global symbols is not yet supported: {name}"
-                );
-            }
-        }
+                })?,
+            ),
+            _ => bail!(
+                "Wasm --export of non-function/non-global symbols is not yet supported: {name}"
+            ),
+        };
+        push_export(exports, export_name, kind, index);
     }
     Ok(())
 }
@@ -5722,33 +5632,29 @@ fn ensure_dynamic_exports<'data>(
     indices: &LinkerDefinedIndices,
     dynamic_exports: &DynamicExports<'data>,
 ) -> Result {
+    let exports = &mut layout.exports;
     if dynamic_exports.stack_pointer {
-        try_export_linker_defined(&mut layout.exports, WasmLinkerSymbol::StackPointer, indices);
+        try_export_linker_defined(exports, WasmLinkerSymbol::StackPointer, indices);
     }
     for export in &dynamic_exports.direct {
         let sym = &layout.per_object_symbols[export.object_index][export.symbol_offset];
         let index_map = &layout.object_index_maps[export.object_index];
         let (kind, index) = match sym.kind {
             object::wasm::SYM_TYPE_FUNCTION => (
-                wasmparser::ExternalKind::Func,
+                ExternalKind::Func,
                 index_map.output_function_index(export.symbol_offset, sym)?,
             ),
             object::wasm::SYM_TYPE_GLOBAL => (
-                wasmparser::ExternalKind::Global,
+                ExternalKind::Global,
                 remap_wasm_index(&index_map.global_indices, sym.index, "global")?,
             ),
             other => bail!("unexpected --export-dynamic symbol kind {other:?}"),
         };
-        push_export(&mut layout.exports, export.name, kind, index);
+        push_export(exports, export.name, kind, index);
     }
     if let Some(base) = indices.dynamic_data_global_base {
-        for (i, export) in dynamic_exports.data.iter().enumerate() {
-            push_export(
-                &mut layout.exports,
-                export.name,
-                wasmparser::ExternalKind::Global,
-                base + i as u32,
-            );
+        for (index, export) in (base..).zip(&dynamic_exports.data) {
+            push_export(exports, export.name, ExternalKind::Global, index);
         }
     }
     Ok(())
@@ -6020,9 +5926,6 @@ where
 
     let init_function_calls =
         collect_sorted_init_function_calls(&layout_inputs, &layout.object_index_maps)?;
-    let call_ctors_body = indices
-        .call_ctors_func
-        .map(|_| encode_call_sequence_body(&init_function_calls));
 
     let entry = resolve_entry_function(
         &layout_inputs,
@@ -6056,12 +5959,12 @@ where
         // so inherited exports always go, whatever the flags.
         layout
             .exports
-            .retain(|export| !matches!(export.kind, wasmparser::ExternalKind::Memory));
+            .retain(|export| !matches!(export.kind, ExternalKind::Memory));
         // Exported by default; --import-memory suppresses that unless --export-memory is passed.
         if import_memory.is_none() || export_memory.is_some() {
             layout.exports.push(OutputExport {
                 name: symbol_db.args.memory_export_name(),
-                kind: wasmparser::ExternalKind::Memory,
+                kind: ExternalKind::Memory,
                 index: 0,
             });
         }
@@ -6110,22 +6013,11 @@ where
             Some(got_base) => collect_tls_got_fixups(&layout, got_mem, got_base)?,
             None => Vec::new(),
         };
-        if !tls_pointer_fixups.is_empty() {
-            indices
-                .tls_base_global
-                .context("shared-memory TLS pointer relocation is missing __tls_base")?;
-            indices
-                .init_tls_func
-                .context("shared-memory TLS pointer relocation is missing __wasm_init_tls")?;
-        }
-        if !tls_got_fixups.is_empty() {
-            indices
-                .tls_base_global
-                .context("shared-memory TLS GOT is missing __tls_base")?;
-            indices
-                .init_tls_func
-                .context("shared-memory TLS GOT is missing __wasm_init_tls")?;
-        }
+        ensure!(
+            indices.init_tls_func.is_some()
+                || (tls_pointer_fixups.is_empty() && tls_got_fixups.is_empty()),
+            "shared-memory TLS relocation is missing __wasm_init_tls"
+        );
         emit_linker_defined_globals(
             &mut layout,
             &indices,
@@ -6138,43 +6030,21 @@ where
         emit_linker_defined_functions(
             &mut layout,
             &indices,
-            call_ctors_body,
+            &init_function_calls,
             init_memory_flag,
             &tls_pointer_fixups,
             &tls_got_fixups,
         )?;
-        if let Some(entry) = entry.as_ref() {
-            push_export(
-                &mut layout.exports,
-                entry.export_name,
-                wasmparser::ExternalKind::Func,
-                entry.function_index,
-            );
+        if let Some(entry) = entry {
+            push_export(&mut layout.exports, entry.name, entry.kind, entry.index);
         }
         if layout.shared_memory_tls {
-            if let Some(index) = indices.tls_size_global {
-                push_export(
-                    &mut layout.exports,
-                    "__tls_size",
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            if let Some(index) = indices.tls_align_global {
-                push_export(
-                    &mut layout.exports,
-                    "__tls_align",
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            if let Some(index) = indices.init_tls_func {
-                push_export(
-                    &mut layout.exports,
-                    "__wasm_init_tls",
-                    wasmparser::ExternalKind::Func,
-                    index,
-                );
+            for known in [
+                WasmLinkerSymbol::TlsSize,
+                WasmLinkerSymbol::TlsAlign,
+                WasmLinkerSymbol::InitTls,
+            ] {
+                try_export_linker_defined(&mut layout.exports, known, &indices);
             }
         }
         ensure_force_exports(
@@ -6526,7 +6396,7 @@ fn collect_tls_got_fixups(
     got_base: u32,
 ) -> Result<Vec<TlsGotFixup>> {
     let mut fixups = Vec::new();
-    for (i, entry) in got_mem.entries.iter().enumerate() {
+    for (global, entry) in (got_base..).zip(&got_mem.entries) {
         let GotMemDef::Object {
             object_index,
             symbol_offset,
@@ -6542,9 +6412,6 @@ fn collect_tls_got_fixups(
         if !matches!(addr, WasmDataAddress::TlsOffset(_)) {
             continue;
         }
-        let global = got_base
-            .checked_add(u32::try_from(i).context("Wasm GOT.mem index out of range")?)
-            .context("Wasm global index overflow")?;
         fixups.push(TlsGotFixup {
             global,
             offset: tls_reloc_value(addr, 0, 0)? as i32,
@@ -7387,18 +7254,16 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
         for export in export_section {
             let export = export?;
             let unit = match export.kind {
-                wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
+                ExternalKind::Func | ExternalKind::FuncExact => {
                     export.index.checked_sub(file.num_function_imports).map_or(
                         WasmGcUnit::FunctionImport(export.index),
                         WasmGcUnit::DefinedFunction,
                     )
                 }
-                wasmparser::ExternalKind::Global => {
-                    export.index.checked_sub(file.num_global_imports).map_or(
-                        WasmGcUnit::GlobalImport(export.index),
-                        WasmGcUnit::DefinedGlobal,
-                    )
-                }
+                ExternalKind::Global => export.index.checked_sub(file.num_global_imports).map_or(
+                    WasmGcUnit::GlobalImport(export.index),
+                    WasmGcUnit::DefinedGlobal,
+                ),
                 _ => continue,
             };
             enqueue_wasm_gc_unit::<A>(object, unit, resources, queue, scope);
