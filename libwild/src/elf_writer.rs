@@ -6,6 +6,7 @@ use crate::args::elf::BuildIdOption;
 use crate::args::elf::ElfArgs;
 use crate::bail;
 use crate::debug_assert_bail;
+use crate::dwarf::DwarfTombstone;
 use crate::elf;
 use crate::elf::DynamicEntry;
 use crate::elf::EhFrameHdr;
@@ -120,8 +121,6 @@ use linker_utils::elf::riscvattr::TAG_RISCV_STACK_ALIGN;
 use linker_utils::elf::riscvattr::TAG_RISCV_UNALIGNED_ACCESS;
 use linker_utils::elf::riscvattr::TAG_RISCV_WHOLE_FILE;
 use linker_utils::elf::secnames;
-use linker_utils::elf::secnames::DEBUG_LOC_SECTION_NAME;
-use linker_utils::elf::secnames::DEBUG_RANGES_SECTION_NAME;
 use linker_utils::elf::secnames::DYNSYM_SECTION_NAME_STR;
 use linker_utils::elf::secnames::NOTE_GNU_BUILD_ID_SECTION_NAME_STR;
 use linker_utils::elf::shf;
@@ -3461,18 +3460,7 @@ fn apply_debug_relocations_impl<
 ) -> Result<usize> {
     let section_name = object.object.section_name(section_index)?;
 
-    // TODO: Starting with DWARF 6, the tombstone value will be defined as -1 and -2.
-    // However, the change is premature as consumers of the DWARF format don't fully support
-    // the new tombstone values.
-    //
-    // Link: https://dwarfstd.org/issues/200609.1.html
-    let tombstone_value: u64 =
-        if section_name == DEBUG_LOC_SECTION_NAME || section_name == DEBUG_RANGES_SECTION_NAME {
-            // These sections use zero as a list terminator.
-            1
-        } else {
-            0
-        };
+    let tombstone_value = DwarfTombstone::Dwarf5.value(section_name);
 
     let mut relocation_count = 0;
     let mut relocation_cache = RelocationCache {

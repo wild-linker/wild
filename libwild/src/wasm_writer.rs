@@ -1,5 +1,6 @@
 use crate::OutputFileData;
 use crate::bail;
+use crate::dwarf::DwarfTombstone;
 use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
@@ -1541,18 +1542,6 @@ fn debug_symbol_was_removed(
     }
 }
 
-/// Value used for a debug relocation whose target was removed.
-///
-/// `.debug_ranges` and `.debug_loc` already use `-1` to mean "base address selection", so they use
-/// `-2` instead. Other debug sections use `-1`.
-fn debug_tombstone(section_name: &[u8]) -> u32 {
-    if section_name == b".debug_ranges" || section_name == b".debug_loc" {
-        0xFFFF_FFFE
-    } else {
-        0xFFFF_FFFF
-    }
-}
-
 /// Apply one relocation to a debug section that has already been copied into its merged payload.
 ///
 /// `input_base` is the offset of the input section within `buf`. Custom-section relocation offsets
@@ -1592,7 +1581,12 @@ fn apply_debug_reloc(
         if sym.kind != object::wasm::SYM_TYPE_SECTION
             && debug_symbol_was_removed(index_map, reloc.r_index as usize, sym)
         {
-            return apply_relocation(buf, &reloc, debug_tombstone(section_name));
+            // wasm-ld emits the DWARF 6 tombstone constants.
+            return apply_relocation(
+                buf,
+                &reloc,
+                DwarfTombstone::Dwarf6.value(section_name) as u32,
+            );
         }
     }
 
