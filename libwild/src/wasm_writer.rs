@@ -497,43 +497,28 @@ fn wasm_section_size(payload_size: u64) -> u64 {
     1 + uleb128_size(payload_size) as u64 + payload_size
 }
 
-/// Output offset of each function body within the CODE section payload.
+/// Output offset of each function body's locals declaration within the CODE section payload.
 ///
-/// The first body starts after the function-count LEB, matching wasm-ld's `outSecOff`.
+/// The first body starts after the function-count LEB, matching wasm-ld's `outSecOff`. The
+/// returned offset points past the body-size LEB, at the start of the locals declaration, which
+/// is where DWARF code addresses point (wasm-ld's `WasmFunction::CodeOffset`).
 fn output_function_offsets(bodies: &[WasmFunctionBody<'_>]) -> Result<Vec<u32>> {
     let mut offset = u32::try_from(uleb128_size(bodies.len() as u64))
         .context("Wasm code section size overflow")?;
     let mut offsets = Vec::with_capacity(bodies.len());
     for body in bodies {
-        offsets.push(offset);
         let body_len = u32::try_from(body.bytes.len()).context("Wasm function body too large")?;
         let prefix = u32::try_from(uleb128_size(u64::from(body_len)))
             .context("Wasm function body size overflow")?;
         offset = offset
             .checked_add(prefix)
-            .and_then(|offset| offset.checked_add(body_len))
+            .context("Wasm code section size overflow")?;
+        offsets.push(offset);
+        offset = offset
+            .checked_add(body_len)
             .context("Wasm code section size overflow")?;
     }
     Ok(offsets)
-}
-
-/// Length of the locals declaration at the start of a function body.
-///
-/// DWARF code addresses point at the instructions, which start after the locals declaration, not
-/// at the body size prefix.
-fn function_code_prefix_len(bytes: &[u8]) -> Result<u32> {
-    let mut reader = bytes;
-    let local_count =
-        leb128::read::unsigned(&mut reader).context("invalid Wasm function locals count")?;
-    for _ in 0..local_count {
-        let _local_count =
-            leb128::read::unsigned(&mut reader).context("invalid Wasm function local count")?;
-        let (_, rest) = reader
-            .split_first()
-            .context("truncated Wasm function local type")?;
-        reader = rest;
-    }
-    u32::try_from(bytes.len() - reader.len()).context("Wasm function locals prefix too large")
 }
 
 fn code_section_payload_size(bodies: &[WasmFunctionBody<'_>]) -> u64 {
@@ -1621,15 +1606,12 @@ fn apply_debug_reloc(
                 // Imported functions have no body in the output.
                 return Ok(());
             };
-            let body = layout
-                .function_bodies
-                .get(body_index as usize)
-                .with_context(|| format!("Wasm function body index {body_index} out of range"))?;
-            let code_prefix = function_code_prefix_len(&body.bytes)?;
+            // function body offsets points at the start of locals declaration
+            // which is were the DWARF code addressess start
             let body_offset = function_offsets
                 .get(body_index as usize)
                 .context("missing Wasm output function offset")?;
-            let value = i64::from(*body_offset) + i64::from(code_prefix) + reloc.r_addend;
+            let value = i64::from(*body_offset) + reloc.r_addend;
             let value = u32::try_from(value)
                 .context("Wasm function offset relocation value out of range")?;
             apply_relocation(buf, &reloc, value)
@@ -2174,16 +2156,23 @@ mod tests {
 
     #[test]
     fn debug_function_offsets_are_resolved() {
-        let body = [0x00, 0x0b]; // zero locals, end
+        // One `i32` local makes the locals declaration three bytes long, while the body-size LEB
+        // is one byte. This distinguishes the start of the locals declaration from the start of
+        // the instructions.
+        let body_with_locals = [0x01, 0x01, 0x7f, 0x0b];
+        // A 130-byte body makes the body-size LEB two bytes long.
+        let mut large_body = vec![0x00u8; 130];
+        large_body[1] = 0x0b;
+
         let bodies = vec![
             WasmFunctionBody {
-                bytes: Cow::Borrowed(body.as_slice()),
+                bytes: Cow::Borrowed(body_with_locals.as_slice()),
                 code_offset: 0,
                 reloc_range: 0..0,
                 object_index: 0,
             },
             WasmFunctionBody {
-                bytes: Cow::Borrowed(body.as_slice()),
+                bytes: Cow::Owned(large_body),
                 code_offset: 0,
                 reloc_range: 0..0,
                 object_index: 0,
@@ -2237,23 +2226,14 @@ mod tests {
         let encoded = build_debug_sections(&layout).unwrap().unwrap();
         let debug_sections = parse_custom_sections(&encoded);
 
-        // The CODE payload starts with the function-count LEB (1). The first body therefore
-        // starts at 1, and its instructions start after the locals count (another 1). The second
-        // body starts after the first body's size LEB and body bytes: 1 + 1 + 2 = 4, and its
-        // instructions start at 5.
+        // The CODE payload starts with the function-count LEB (1), so the first body's size LEB
+        // is at 1 and its locals declaration starts at 2. After its four body bytes, the second
+        // body's size LEB is at 6 and its locals declaration starts at 8. DWARF code addresses
+        // point at the locals declaration.
         assert_eq!(
             debug_sections[".debug_line"],
-            [2, 0, 0, 0, 8, 0, 0, 0],
-            "second value is 5 + addend 3"
-        );
-    }
-
-    #[test]
-    fn function_code_prefix_includes_locals() {
-        assert_eq!(function_code_prefix_len(&[0x00, 0x0b]).unwrap(), 1);
-        assert_eq!(
-            function_code_prefix_len(&[0x01, 0x01, 0x7f, 0x0b]).unwrap(),
-            3
+            [2, 0, 0, 0, 11, 0, 0, 0],
+            "second value is 8 + addend 3"
         );
     }
 
