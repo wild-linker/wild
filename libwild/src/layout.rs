@@ -1270,7 +1270,10 @@ impl SectionResolution {
     }
 }
 
-#[expect(clippy::large_enum_variant)]
+// The large variant is Object. It doesn't matter that it's a lot larger than the others because
+// it's also the most common, so there's not actually much wasted space. Note that we can't use
+// expect here because the warning doesn't occur on all builds (e.g. wasm).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum FileLayoutState<'data, P: Platform> {
     Prelude(PreludeLayoutState<'data, P>),
     Object(ObjectLayoutState<'data, P>),
@@ -1782,6 +1785,19 @@ impl<'data, P: Platform> CommonGroupState<'data, P> {
 
     pub(crate) fn allocate(&mut self, part_id: PartId, size: u64) {
         self.mem_sizes.increment(part_id, size);
+    }
+
+    /// Returns the number of bytes allocated so far in this group for `part_id`.
+    pub(crate) fn allocated(&self, part_id: PartId) -> u64 {
+        self.mem_sizes.get(part_id)
+    }
+
+    /// Gives back `size` bytes that were allocated for `part_id` but that we won't use.
+    pub(crate) fn deallocate(&mut self, part_id: PartId, size: u64) {
+        let allocated = self.mem_sizes.get_mut(part_id);
+        *allocated = allocated
+            .checked_sub(size)
+            .expect("Deallocated more than was allocated");
     }
 
     fn store_section_attributes(
@@ -4820,14 +4836,17 @@ pub(crate) fn export_symbols_mode<P: Platform>(
     symbol_db: &SymbolDb<P>,
     input: &InputRef,
 ) -> Option<ExportSymbolsMode> {
-    if symbol_db.output_kind == OutputKind::SharedObject
-        && (!input.has_archive_semantics()
-            || symbol_db.args.should_export_dynamic(input.lib_name()))
-    {
+    let may_export_automatically =
+        || !input.has_archive_semantics() || symbol_db.args.should_export_dynamic(input.lib_name());
+
+    if symbol_db.output_kind == OutputKind::SharedObject && may_export_automatically() {
         return Some(ExportSymbolsMode::All);
     }
 
-    if symbol_db.output_kind.needs_dynsym() && symbol_db.args.should_export_all_dynamic_symbols() {
+    if symbol_db.output_kind.needs_dynsym()
+        && symbol_db.args.should_export_all_dynamic_symbols()
+        && may_export_automatically()
+    {
         return Some(ExportSymbolsMode::All);
     }
 

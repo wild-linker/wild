@@ -1,5 +1,8 @@
 //#AbstractConfig:base
 //#ExpectSection: name
+// Wild demangles to `Foo::bar`, `wasm-ld` to `Foo::bar()`.
+//#DiffIgnore:wasm.name.function.extra.Foo::*
+//#DiffIgnore:wasm.name.function.missing.Foo::*
 
 // Default is `--demangle`.
 //#Config:default:base
