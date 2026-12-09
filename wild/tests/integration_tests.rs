@@ -64,8 +64,9 @@
 //! ExpectSym:symbol-name [Symbol properties...] Checks that the specified symbol is defined in the
 //! output file. Can also assert some properties of that symbol. See Symbol properties below.
 //! For Wasm modules, this checks that the name is present in the export section. The `address`
-//! property, if set, is the `i32.const` initializer of a global export. Other properties are not
-//! supported for Wasm.
+//! property, if set, is the `i32.const` initializer of a global export. The `line` property, if set,
+//! reads the exported function's address from the code section and verifies it against the DWARF
+//! line program. Other properties are not supported for Wasm.
 //!
 //! ExpectDynSym:symbol-name As for ExpectSym, but for dynamic symbols. For Mach-O, checks the
 //! exports trie. `reexport=N` checks that the export forwards the same name to dylib ordinal N.
@@ -451,7 +452,8 @@
 //! type=notype|object|func|section|file|common|tls|ifunc: Type: string. Asserts the ELF symbol
 //! type. This property is only supported for ELF symbols.
 //!
-//! line={num} Parses debug info to check that the symbol is on the line specified.
+//! line={num} Parses debug info to check that the symbol is on the line specified. For Wasm, this
+//! is supported for exported functions.
 //!
 //! ## Program Header properties
 //!
@@ -959,11 +961,13 @@ impl WasmModuleInfo {
         for exp in expected {
             let wasm_supported = SymtabAssertions {
                 absolute_address: exp.assertions.absolute_address,
+                line: exp.assertions.line,
                 ..Default::default()
             };
             ensure!(
                 exp.assertions == wasm_supported,
-                "Symbol property assertions other than `address` are not supported for Wasm (on `{}`)",
+                "Symbol property assertions other than `address` and `line` are not supported for \
+                 Wasm (on `{}`)",
                 exp.name
             );
         }
@@ -996,6 +1000,40 @@ impl WasmModuleInfo {
                 );
             }
         }
+
+        if expected.iter().any(|exp| exp.assertions.line.is_some()) {
+            let obj = object::File::parse(self.bytes.as_slice()).context("Failed to parse Wasm")?;
+            for exp in expected {
+                let Some(expected_line) = exp.assertions.line else {
+                    continue;
+                };
+                let sym = obj
+                    .symbols()
+                    .find(|sym| sym.name().ok() == Some(exp.name.as_str()))
+                    .with_context(|| {
+                        format!(
+                            "Failed to find symbol `{}` in Wasm debug info ({})",
+                            exp.name,
+                            self.path.display()
+                        )
+                    })?;
+                let address = sym.address();
+                let actual_line = lookup_line_for_wasm_symbol(&obj, address, sym.size())
+                    .with_context(|| {
+                        format!("Error reading line info for `{}` (0x{address:x})", exp.name)
+                    })?
+                    .with_context(|| {
+                        format!("Missing line info for `{}` (0x{address:x})", exp.name)
+                    })?;
+                ensure!(
+                    actual_line == expected_line,
+                    "Expected symbol `{}` to be on line {expected_line}, but it was on line \
+                     {actual_line}",
+                    exp.name
+                );
+            }
+        }
+
         for name in absent {
             ensure!(
                 !self.export_names.contains(name),
@@ -9240,6 +9278,27 @@ fn dynamic_tag_name(
 }
 
 fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, None)
+}
+
+/// Looks up the DWARF line for a Wasm function.
+///
+/// For functions without a locals declaration, clang's line program starts at the first
+/// instruction, which is one byte after the function body's start. So accept the first row at or
+/// after the function address rather than requiring an exact match.
+fn lookup_line_for_wasm_symbol(
+    obj: &object::File,
+    sym_address: u64,
+    sym_size: u64,
+) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, Some(sym_size))
+}
+
+fn lookup_line_for_symbol_impl(
+    obj: &object::File,
+    sym_address: u64,
+    wasm_symbol_size: Option<u64>,
+) -> Result<Option<u64>> {
     let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
         match obj.section_by_name(id.name()) {
             Some(section) => section
@@ -9268,9 +9327,14 @@ fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option
         let mut rows = program.rows();
         while let Some((_header, row)) = rows.next_row()? {
             if row.address() > sym_address {
+                let row_is_in_symbol = wasm_symbol_size
+                    .is_some_and(|size| row.address() < sym_address.saturating_add(size));
+                if row_is_in_symbol && !row.end_sequence() {
+                    return Ok(row.line().map(|l| l.get()));
+                }
                 break;
             }
-            if row.address() == sym_address {
+            if row.address() == sym_address && !row.end_sequence() {
                 return Ok(row.line().map(|l| l.get()));
             }
         }

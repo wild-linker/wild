@@ -3,13 +3,15 @@
 //#DiffEnabled:false
 
 //#Config:default:base
+//#LinkArgs:--export=strip_all_named_fn
 //#ExpectSection:name
 //#ExpectSection:target_features
 //#ExpectSection:.debug_info
+//#ExpectSym:strip_all_named_fn line=72
 //#Contains:strip_all_named_fn
 
 //#Config:strip-debug:base
-//#LinkArgs:--strip-debug
+//#LinkArgs:--strip-debug --export=strip_all_named_fn
 //#ExpectSection:name
 //#ExpectSection:target_features
 //#NoSection:.debug_info
