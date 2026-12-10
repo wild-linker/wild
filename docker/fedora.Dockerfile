@@ -40,6 +40,8 @@ RUN rustup toolchain install nightly && \
         loongarch64-unknown-linux-musl \
         powerpc64le-unknown-linux-gnu \
         powerpc64le-unknown-linux-musl \
+        i686-unknown-linux-gnu \
+        i686-unknown-linux-musl \
         && \
     rustup component add rustc-codegen-cranelift-preview --toolchain nightly
 RUN cargo install --locked cargo-chef
