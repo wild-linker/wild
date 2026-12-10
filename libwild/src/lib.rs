@@ -280,6 +280,11 @@ impl<F: FileSystem> Linker<F> {
             }
         }
 
+        if !args.common().incremental_batches.is_empty() {
+            self.run_incremental_batches(args)?;
+            return Ok(LinkerOutput::empty());
+        }
+
         match args {
             Args::Coff(coff_args) => crate::coff::link_for_arch(self, coff_args),
             Args::Elf(elf_args) => crate::elf::link_for_arch(self, elf_args),

@@ -10654,6 +10654,7 @@ fn run_incremental(
         config,
         cross_arch,
         inputs: &inputs,
+        active_paths: inputs.iter().map(|input| input.path.clone()).collect(),
         programs,
     };
 
@@ -10775,6 +10776,7 @@ struct IncrementalBatchRunner<'a, 'config> {
     config: &'config Config,
     cross_arch: Option<Architecture>,
     inputs: &'a [LinkerInput],
+    active_paths: Vec<PathBuf>,
     programs: Vec<Program<'config>>,
 }
 
@@ -10805,9 +10807,12 @@ impl IncrementalBatchRunner<'_, '_> {
             install_replacement(path, &self.inputs[*index].path)?;
         }
 
-        let paths = plan
-            .keys()
-            .map(|index| &self.inputs[*index].path)
+        let paths = candidates
+            .iter()
+            .map(|(index, path)| libwild::incremental::Replacement {
+                current_path: &self.active_paths[*index],
+                replacement_path: path,
+            })
             .collect::<Vec<_>>();
 
         let result = session.update(&paths);
@@ -10837,6 +10842,10 @@ impl IncrementalBatchRunner<'_, '_> {
 
         if batch.errors.is_empty() {
             result?;
+
+            for (index, path) in candidates {
+                self.active_paths[index] = path;
+            }
 
             for reference in self
                 .programs

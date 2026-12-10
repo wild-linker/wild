@@ -1,13 +1,15 @@
-//! Incremental linking support. This is currently only exposed via libwild. i.e. there's no way to
-//! use this via the command line.
+//! Incremental linking support. The command line can replay replacement batches with
+//! `--wild-incremental-batch`.
 //!
 //! Example usage:
 //!
 //! ```no_run
 //! # fn example(linker: &libwild::Linker, args: &libwild::Args) -> libwild::error::Result {
 //! let mut session = linker.run_incremental(args)?;
-//! std::fs::rename("module.new.o", "module.o")?;
-//! session.update(&["module.o"])?;
+//! session.update(&[libwild::incremental::Replacement {
+//!     current_path: "module.o",
+//!     replacement_path: "module.new.o",
+//! }])?;
 //! # Ok(())
 //! # }
 //! ```
@@ -118,6 +120,34 @@ impl Options {
     }
 }
 
+/// A direct input object and the file that replaces it in an incremental update.
+#[derive(Debug)]
+pub struct Replacement<P = PathBuf> {
+    pub current_path: P,
+    pub replacement_path: P,
+}
+
+pub(crate) fn parse_batch(value: &str) -> Result<Vec<Replacement>> {
+    value
+        .split(',')
+        .map(|replacement| {
+            let (old, new) = replacement
+                .split_once('=')
+                .context("Incremental replacements require current-path=replacement-path")?;
+
+            ensure!(
+                !old.is_empty() && !new.is_empty() && !new.contains('='),
+                "Invalid incremental replacement `{replacement}`"
+            );
+
+            Ok(Replacement {
+                current_path: PathBuf::from(old),
+                replacement_path: PathBuf::from(new),
+            })
+        })
+        .collect()
+}
+
 /// A session for incrementally linking a single output.
 pub struct Session<'data, F: FileSystem = OsFileSystem> {
     inner: incremental_elf::Session<'data, F>,
@@ -125,6 +155,18 @@ pub struct Session<'data, F: FileSystem = OsFileSystem> {
 }
 
 impl<F: FileSystem> Linker<F> {
+    pub(crate) fn run_incremental_batches(&self, args: &Args) -> Result {
+        let mut session = self.run_incremental(args)?;
+
+        for (index, batch) in args.common().incremental_batches.iter().enumerate() {
+            session
+                .update(batch)
+                .with_context(|| format!("Incremental batch {}", index + 1))?;
+        }
+
+        Ok(())
+    }
+
     /// Performs the initial link and captures state required for incremental linking. See
     /// [`crate::incremental`] for restrictions.
     pub fn run_incremental<'data>(&'data self, args: &'data Args) -> Result<Session<'data, F>> {
@@ -149,15 +191,14 @@ impl<F: FileSystem> Linker<F> {
 }
 
 impl<F: FileSystem> Session<'_, F> {
-    /// Replaces a batch of objects by reopening their original input paths.
+    /// Replaces a batch of objects with files at new paths.
     ///
-    /// Supplied paths must have been present in the initial link. The files at those paths are
-    /// assumed to have been updated, so get relinked into the output. The inodes for all files
-    /// passed here or to the initial link must not have been modified. i.e. file updates should
-    /// replace whole files. Don't in-place edit linker inputs.
+    /// Each `current_path` identifies an active input - its `replacement_path` becomes the path to
+    /// use in later batches. All current paths are looked up before applying the batch. Don't
+    /// modify input inodes, including earlier replacements. Replace whole files instead.
     ///
     /// On error, the session will be invalidated and a full relink will be required.
-    pub fn update<P: AsRef<Path>>(&mut self, paths: &[P]) -> Result {
+    pub fn update<P: AsRef<Path>>(&mut self, paths: &[Replacement<P>]) -> Result {
         let _thread_guard = crate::timing::enter_linker_thread();
         timing_phase!("Incremental update");
 
@@ -807,19 +848,22 @@ impl<S> InputObject<S> {
     pub(super) fn replacement_indices<F: FileSystem, P: AsRef<Path>>(
         objects: &[Self],
         file_system: &F,
-        paths: &[P],
-    ) -> Result<Vec<usize>> {
+        paths: &[Replacement<P>],
+    ) -> Result<Vec<(usize, PathBuf)>> {
         let mut seen = HashSet::new();
         let mut indices = Vec::with_capacity(paths.len());
 
-        for path in paths {
-            let path = file_system.absolute_path(path.as_ref())?;
+        for replacement in paths {
+            let path = file_system.absolute_path(replacement.current_path.as_ref())?;
             let index = Self::find(objects, &path)?;
             ensure!(seen.insert(index), "Duplicate object in update");
-            indices.push(index);
+            indices.push((
+                index,
+                file_system.absolute_path(replacement.replacement_path.as_ref())?,
+            ));
         }
 
-        indices.sort_unstable();
+        indices.sort_unstable_by_key(|(index, _)| *index);
         Ok(indices)
     }
 
