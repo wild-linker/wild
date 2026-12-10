@@ -166,6 +166,15 @@ pub fn ppc64_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'sta
     }
 }
 
+#[must_use]
+pub fn i386_rel_type_to_string(r_type: object::elf::RelocationType) -> Cow<'static, str> {
+    if let Some(name) = object::elf::NAMES_R_386.name(r_type) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("Unknown i386 relocation type 0x{r_type:x}"))
+    }
+}
+
 pub use object::elf::SectionFlags;
 
 /// Section flag bit values.
@@ -802,6 +811,16 @@ impl DynamicRelocationKind {
             _ => return None,
         };
         Some(kind)
+    }
+
+    #[must_use]
+    pub fn from_i386_r_type(_r_type: object::elf::RelocationType) -> Option<Self> {
+        None
+    }
+
+    #[must_use]
+    pub fn i386_r_type(self) -> object::elf::RelocationType {
+        todo!()
     }
 }
 

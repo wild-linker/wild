@@ -196,6 +196,9 @@ pub(crate) fn link_for_arch<'data, F: FileSystem>(
         crate::arch::Architecture::RiscV32 => {
             linker.link_for_arch::<Elf32, crate::elf_riscv::ElfRiscV32>(args)
         }
+        crate::arch::Architecture::I386 => {
+            linker.link_for_arch::<Elf32, crate::elf_i386::ElfI386>(args)
+        }
         crate::arch::Architecture::Unsupported => {
             bail!(
                 "No default target architecture known for host platform. \
@@ -5803,6 +5806,25 @@ fn check_cet_properties(
                 }
             }
         }
+    }
+}
+
+pub(crate) fn x86_property_class(property_type: u32) -> Option<PropertyClass> {
+    match property_type {
+        object::elf::GNU_PROPERTY_X86_UINT32_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_AND_HI => Some(PropertyClass::And),
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_LO..=object::elf::GNU_PROPERTY_X86_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_HI => Some(PropertyClass::AndOr),
+        object::elf::GNU_PROPERTY_UINT32_AND_LO..=object::elf::GNU_PROPERTY_UINT32_AND_HI => {
+            Some(PropertyClass::And)
+        }
+        object::elf::GNU_PROPERTY_UINT32_OR_LO..=object::elf::GNU_PROPERTY_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        _ => None,
     }
 }
 

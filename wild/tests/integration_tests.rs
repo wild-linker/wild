@@ -1667,6 +1667,8 @@ enum Architecture {
     Ppc64,
     #[strum(serialize = "riscv32")]
     RiscV32,
+    #[strum(serialize = "i386")]
+    I386,
     #[strum(serialize = "wasm32")]
     Wasm32,
 }
@@ -1678,6 +1680,7 @@ const ALL_ARCHITECTURES: &[Architecture] = &[
     Architecture::LoongArch64,
     Architecture::Ppc64,
     Architecture::RiscV32,
+    Architecture::I386,
 ];
 
 impl Architecture {
@@ -1689,6 +1692,7 @@ impl Architecture {
             Architecture::LoongArch64 => "elf64loongarch",
             Architecture::Ppc64 => "elf64lppc",
             Architecture::RiscV32 => "elf32lriscv",
+            Architecture::I386 => "elf_i386",
             Architecture::Wasm32 => panic!("Wasm has no ELF emulation name"),
         }
     }
@@ -1701,10 +1705,12 @@ impl Architecture {
     }
 
     /// The architecture prefix used in target triples / cross-toolchain names. This differs from
-    /// the short name (`Display`) for ppc64le, whose triple prefix is `powerpc64le`.
+    /// the short name (`Display`) for ppc64le and i386, whose triple prefixes are `powerpc64le` and
+    /// `i686` respectively.
     fn triple_arch(self) -> String {
         match self {
             Architecture::Ppc64 => "powerpc64le".to_owned(),
+            Architecture::I386 => "i686".to_owned(),
             _ => self.to_string(),
         }
     }
@@ -1805,6 +1811,7 @@ fn dynamic_linker_path(cross_arch: Option<Architecture>) -> &'static str {
         Some(Architecture::LoongArch64) => "/lib/ld-linux-loongarch-lp64d.so.1",
         Some(Architecture::Ppc64) => "/lib64/ld64.so.2",
         Some(Architecture::RiscV32) => "/lib/ld-linux-riscv32-ilp32d.so.1",
+        Some(Architecture::I386) => "/lib/ld-linux.so.2",
         Some(Architecture::Wasm32) => panic!("Wasm has no dynamic linker"),
     }
 }
@@ -4931,7 +4938,8 @@ fn get_c_compiler(
                 | Architecture::RiscV64
                 | Architecture::LoongArch64
                 | Architecture::Ppc64
-                | Architecture::RiscV32),
+                | Architecture::RiscV32
+                | Architecture::I386),
             ),
             "gcc" | "g++",
             CLanguage::C,
@@ -4942,7 +4950,8 @@ fn get_c_compiler(
                 | Architecture::RiscV64
                 | Architecture::LoongArch64
                 | Architecture::Ppc64
-                | Architecture::RiscV32),
+                | Architecture::RiscV32
+                | Architecture::I386),
             ),
             "gcc" | "g++",
             CLanguage::Cpp,
@@ -11612,6 +11621,15 @@ impl PlatformKind {
     }
 
     fn default_architectures(self) -> Vec<Architecture> {
+        if self == PlatformKind::Elf {
+            // TODO: disable running tests on i386 by default for now, until sufficient support
+            // for it exists.
+            return ALL_ARCHITECTURES
+                .iter()
+                .copied()
+                .filter(|&arch| arch != Architecture::I386)
+                .collect();
+        }
         self.supported_architectures().to_owned()
     }
 
