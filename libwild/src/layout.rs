@@ -337,12 +337,16 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         merged_strings,
         format_specific: finalise_sizes_ext,
         script_sorted_sections: &script_sorted_sections,
+        thunk_primary_part_id: thunk_layout_builder
+            .as_ref()
+            .map(ThunkLayoutBuilder::primary_function_part_id),
     };
 
     finalise_all_sizes::<P>(
         &mut group_states,
         &atomic_per_symbol_flags,
         &finalise_sizes_resources,
+        &output_sections,
     )?;
 
     let partial_link_plan =
@@ -642,6 +646,10 @@ pub(crate) struct FinaliseSizesResources<'data, 'scope, P: Platform> {
     merged_strings: &'scope OutputSectionMap<MergedStringsSection<'data>>,
     pub(crate) format_specific: &'scope P::FinaliseSizesExt<'data>,
     script_sorted_sections: &'scope [InputSortedSection],
+
+    /// The part that holds the functions that range-extension thunks are laid out relative to, if
+    /// we might need thunks.
+    thunk_primary_part_id: Option<PartId>,
 }
 
 /// Populate section and symbol resolutions for sections folded by ICF.
@@ -943,12 +951,13 @@ fn finalise_all_sizes<'data, P: Platform>(
     group_states: &mut [GroupState<'data, P>],
     per_symbol_flags: &AtomicPerSymbolFlags,
     resources: &FinaliseSizesResources<'data, '_, P>,
+    output_sections: &OutputSections<P>,
 ) -> Result {
     verbose_timing_phase!("Finalise per-object sizes");
 
     group_states.par_iter_mut().try_for_each(|state| {
         verbose_timing_phase!("Finalise sizes for group");
-        state.finalise_sizes(per_symbol_flags, resources)
+        state.finalise_sizes(per_symbol_flags, resources, output_sections)
     })
 }
 
@@ -3232,9 +3241,15 @@ impl<'data, P: Platform> GroupState<'data, P> {
         &mut self,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         for file_state in &mut self.files {
-            file_state.finalise_sizes(&mut self.common, per_symbol_flags, resources)?;
+            file_state.finalise_sizes(
+                &mut self.common,
+                per_symbol_flags,
+                resources,
+                output_sections,
+            )?;
         }
 
         self.common.validate_sizes()?;
@@ -3451,10 +3466,11 @@ impl<'data, P: Platform> FileLayoutState<'data, P> {
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         match self {
             FileLayoutState::Object(s) => {
-                s.finalise_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_sizes(common, per_symbol_flags, resources, output_sections)?;
                 s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Dynamic(s) => {
@@ -5254,23 +5270,14 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 section,
             })
         } else {
-            common.allocate(
-                part_id,
-                section.capacity(part_id, resources.output_sections),
-            );
+            // Space for the section is allocated by `finalise_sizes`, once we know that the section
+            // is still loaded. See `allocate_loaded_sections`.
             SectionSlot::Loaded(section)
         };
 
         common.store_section_attributes(part_id, header, resources.output_sections);
 
         self.load_relocation_section(common, section_index, resources)?;
-
-        if let Some(config) = A::thunk_config()
-            && resources.thunk_layout_builder.is_some()
-            && part_id == config.primary_function_part_id
-        {
-            self.post_gc_primary_bytes += section.size;
-        }
 
         let section_id = part_id.output_section_id::<P>();
 
@@ -5298,10 +5305,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             if rela_part_id != crate::part_id::UNMAPPED {
                 let rela_header = self.object.section(rela_sec_idx)?;
                 let rela_section = Section::create(rela_header, self, rela_part_id)?;
-                common.allocate(
-                    rela_part_id,
-                    rela_section.capacity(rela_part_id, resources.output_sections),
-                );
                 common.store_section_attributes(
                     rela_part_id,
                     rela_header,
@@ -5332,10 +5335,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         // live sections.
 
         tracing::debug!(loaded_debug_section = %self.object.section_display_name(section_index),);
-        common.allocate(
-            part_id,
-            section.capacity(part_id, resources.output_sections),
-        );
         common.store_section_attributes(part_id, header, resources.output_sections);
         self.sections[section_index.0] = SectionSlot::LoadedDebugInfo(section);
         self.load_relocation_section(common, section_index, resources)?;
@@ -5348,26 +5347,64 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         if !resources.symbol_db.args.should_strip_all() {
             self.allocate_symtab_space(common, resources.symbol_db, per_symbol_flags)?;
         }
-        let output_kind = resources.symbol_db.output_kind;
-        for slot in &mut self.sections {
-            if let SectionSlot::Loaded(_) = slot {
-                P::allocate_resolution(
-                    ValueFlags::empty(),
-                    &mut common.mem_sizes,
-                    output_kind,
-                    resources.symbol_db.args,
-                    false,
-                );
+
+        self.allocate_loaded_sections(common, resources, output_sections);
+
+        P::finalise_object_sizes(self, common, resources.symbol_db.args);
+
+        Ok(())
+    }
+
+    /// Allocates space for each of our sections that is still loaded. We do this here rather than
+    /// when each section is loaded so that anything that runs between graph traversal and size
+    /// finalisation (e.g. identical code folding) can drop a section, or change which part it goes
+    /// into, without needing to undo an earlier allocation.
+    fn allocate_loaded_sections(
+        &mut self,
+        common: &mut CommonGroupState<'data, P>,
+        resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
+    ) {
+        let symbol_db = resources.symbol_db;
+        let part_ids = &symbol_db.section_part_ids[self.section_id_range.as_usize()];
+        let mut primary_bytes = 0;
+
+        for (slot, &part_id) in self.sections.iter().zip(part_ids) {
+            match slot {
+                SectionSlot::Loaded(section) => {
+                    common.allocate(part_id, section.capacity(part_id, output_sections));
+
+                    P::allocate_resolution(
+                        ValueFlags::empty(),
+                        &mut common.mem_sizes,
+                        symbol_db.output_kind,
+                        symbol_db.args,
+                        false,
+                    );
+
+                    if Some(part_id) == resources.thunk_primary_part_id {
+                        primary_bytes += section.size;
+                    }
+                }
+                // Space for sorted sections is allocated by the epilogue.
+                SectionSlot::Sorted(sorted) => {
+                    if Some(part_id) == resources.thunk_primary_part_id {
+                        primary_bytes += sorted.section.size;
+                    }
+                }
+                SectionSlot::LoadedDebugInfo(section) => {
+                    common.allocate(part_id, section.capacity(part_id, output_sections));
+                }
+                _ => {}
             }
         }
 
-        P::finalise_object_sizes(self, common);
-
-        Ok(())
+        self.post_gc_primary_bytes = primary_bytes;
     }
 
     fn allocate_symtab_space(

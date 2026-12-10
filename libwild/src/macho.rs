@@ -1468,6 +1468,7 @@ impl platform::Platform for MachO {
     fn finalise_object_sizes<'data>(
         _object: &mut crate::layout::ObjectLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
+        _args: &Self::Args,
     ) {
     }
 

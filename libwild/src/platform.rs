@@ -712,9 +712,12 @@ pub(crate) trait Platform:
         Ok(())
     }
 
+    /// Called once per object after space has been allocated for its loaded sections.
+    /// Implementations should allocate anything that depends on which sections are still loaded.
     fn finalise_object_sizes<'data>(
         _object: &mut layout::ObjectLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
+        _args: &Self::Args,
     ) {
     }
 
@@ -954,7 +957,8 @@ pub(crate) trait Platform:
     }
 
     /// Called when a section is loaded (not GCed). Implementations should process any exception
-    /// frame data related to the loaded section.
+    /// frame data related to the loaded section. Space shouldn't be allocated here, since the
+    /// section might later be dropped (e.g. by ICF). Do that from `finalise_object_sizes` instead.
     fn non_empty_section_loaded<'data, 'scope, A: Arch<Platform = Self>>(
         _object: &mut layout::ObjectLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,

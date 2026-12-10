@@ -83,6 +83,7 @@ use crate::program_segments::ProgramSegmentId;
 use crate::program_segments::ProgramSegments;
 use crate::program_segments::SegmentEntry;
 use crate::resolution::LoadedMetrics;
+use crate::resolution::SectionSlot;
 use crate::string_merging::MergedStringStartAddresses;
 use crate::string_merging::MergedStringsSection;
 use crate::symbol::UnversionedSymbolName;
@@ -1134,7 +1135,22 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     fn finalise_object_sizes<'data>(
         object: &mut layout::ObjectLayoutState<'data, Elf<C>>,
         common: &mut layout::CommonGroupState<'data, Elf<C>>,
+        args: &ElfArgs,
     ) {
+        // Allocate space for the FDEs of whichever sections are still loaded.
+        let (num_frames, fde_bytes) = object
+            .format_specific
+            .exception_frames
+            .loaded_frame_sizes(&object.sections);
+        object.format_specific.eh_frame_size += fde_bytes;
+
+        if args.should_write_eh_frame_hdr {
+            common.allocate(
+                part_id::EH_FRAME_HDR,
+                size_of::<EhFrameHdrEntry>() as u64 * num_frames,
+            );
+        }
+
         // TODO: Deduplicate CIEs from different objects, then only allocate space for those CIEs
         // that we "won".
         for cie in &object.format_specific.cies {
@@ -1794,7 +1810,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         resources: &'scope layout::GraphResources<'data, 'scope, Elf<C>>,
         scope: &Scope<'scope>,
     ) -> Result {
-        let sizes = match &object.format_specific.exception_frames {
+        // Note, we only request loading of whatever the section's FDEs reference here. Space for
+        // the FDEs is allocated by `finalise_object_sizes`.
+        match &object.format_specific.exception_frames {
             ExceptionFrames::Rela(exception_frames) => {
                 process_section_exception_frames::<C, A, ElfRela<C>>(
                     object,
@@ -1804,7 +1822,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     queue,
                     scope,
                     exception_frames,
-                )?
+                )
             }
             ExceptionFrames::Crel(exception_frames) => {
                 process_section_exception_frames::<C, A, ElfCrel<C>>(
@@ -1815,20 +1833,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     queue,
                     scope,
                     exception_frames,
-                )?
+                )
             }
-        };
-
-        object.format_specific.eh_frame_size += sizes.eh_frame_size;
-
-        if resources.symbol_db.args.should_write_eh_frame_hdr {
-            common.allocate(
-                part_id::EH_FRAME_HDR,
-                size_of::<EhFrameHdrEntry>() as u64 * sizes.num_frames,
-            );
         }
-
-        Ok(())
     }
 
     fn new_dynamic_layout_state_ext<'data>(
@@ -4672,7 +4679,6 @@ fn process_eh_frame_relocations<
                         target_section: section_index.into(),
                         cie_index,
                         pc_begin_offset,
-                        frame_size: size as u32,
                         bytes_after_header: &data[body_start..next_offset],
                         relocations: icf_fde_rels,
                     });
@@ -4682,7 +4688,8 @@ fn process_eh_frame_relocations<
                     relocations: relocations.subsequence(rel_start_index..rel_end_index),
                     frame_size: size as u32,
                     previous_frame_for_section,
-                    eh_frame_section_index,
+                    eh_frame_section_index: eh_frame_section_index.into(),
+                    target_section: section_index.into(),
                 });
             }
         }
@@ -4716,21 +4723,17 @@ fn process_section_exception_frames<
     queue: &mut layout::LocalWorkQueue<Elf<C>>,
     scope: &Scope<'scope>,
     exception_frames: &[ExceptionFrame<'data, R>],
-) -> Result<EhFrameSizes> {
-    let mut num_frames = 0;
-    let mut eh_frame_size = 0;
+) -> Result {
     let mut next_frame_index = frame_index;
     while let Some(frame_index) = next_frame_index {
         let frame_data = &exception_frames[frame_index.as_usize()];
         next_frame_index = frame_data.previous_frame_for_section;
 
-        eh_frame_size += u64::from(frame_data.frame_size);
-
-        num_frames += 1;
-
         // Request loading of any sections/symbols referenced by the FDEs for our
         // section.
-        let eh_frame_section = object.object.section(frame_data.eh_frame_section_index)?;
+        let eh_frame_section = object
+            .object
+            .section(frame_data.eh_frame_section_index.into())?;
         for rel in frame_data.relocations.rel_iter() {
             process_relocation::<C, A, <R::Sequence<'data> as RelocationSequence>::Rel>(
                 object,
@@ -4749,10 +4752,7 @@ fn process_section_exception_frames<
             frame_data.relocations.num_relocations();
     }
 
-    Ok(EhFrameSizes {
-        num_frames,
-        eh_frame_size,
-    })
+    Ok(())
 }
 
 fn allocate_sysv_hash<C: ElfClass>(
@@ -5396,7 +5396,7 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
     cies: SmallVec<[CieAtOffset<'data>; 2]>,
 
-    pub(crate) eh_frame_size: u64,
+    eh_frame_size: u64,
 
     /// Indexed by `FrameIndex`.
     exception_frames: ExceptionFrames<'data, C>,
@@ -5428,7 +5428,6 @@ pub(crate) struct IcfFdeInfo<'data> {
     pub(crate) target_section: InputSectionIndex,
     pub(crate) cie_index: u32,
     pub(crate) pc_begin_offset: u64,
-    pub(crate) frame_size: u32,
     pub(crate) bytes_after_header: &'data [u8],
     pub(crate) relocations: SmallVec<[IcfEhRelocation; 1]>,
 }
@@ -6812,12 +6811,10 @@ struct ExceptionFrame<'data, R: Relocation> {
     /// The index of the previous frame that is for the same section.
     previous_frame_for_section: Option<FrameIndex>,
 
-    eh_frame_section_index: object::SectionIndex,
-}
+    eh_frame_section_index: InputSectionIndex,
 
-struct EhFrameSizes {
-    num_frames: u64,
-    eh_frame_size: u64,
+    /// The section that this frame describes.
+    target_section: InputSectionIndex,
 }
 
 impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
@@ -6825,6 +6822,35 @@ impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
         match self {
             ExceptionFrames::Rela(f) => f.len(),
             ExceptionFrames::Crel(f) => f.len(),
+        }
+    }
+
+    /// Returns the number of frames, and the number of bytes that they occupy, for sections that
+    /// are still loaded. This needs to agree with which frames `write_eh_frame_relocations` keeps.
+    fn loaded_frame_sizes(&self, sections: &[SectionSlot]) -> (u64, u64) {
+        fn sum<R: Relocation>(
+            frames: &[ExceptionFrame<R>],
+            sections: &[SectionSlot],
+        ) -> (u64, u64) {
+            let mut num_frames = 0;
+            let mut num_bytes = 0;
+            for frame in frames {
+                let section_size = match sections[frame.target_section.as_usize()] {
+                    SectionSlot::Loaded(section) => section.size,
+                    SectionSlot::Sorted(sorted) => sorted.section.size,
+                    _ => 0,
+                };
+                if section_size > 0 {
+                    num_frames += 1;
+                    num_bytes += u64::from(frame.frame_size);
+                }
+            }
+            (num_frames, num_bytes)
+        }
+
+        match self {
+            ExceptionFrames::Rela(frames) => sum(frames, sections),
+            ExceptionFrames::Crel(frames) => sum(frames, sections),
         }
     }
 }

@@ -1,7 +1,6 @@
 use crate::alignment::Alignment;
 use crate::args::elf::IcfMode;
 use crate::elf;
-use crate::elf::EhFrameHdrEntry;
 use crate::elf::Elf;
 use crate::elf::ElfClass;
 use crate::elf::RelocationRequirement;
@@ -522,10 +521,8 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         groups,
         symbol_db,
         per_symbol_flags,
-        output_sections,
         thunk_layout_builder,
         &sections,
-        &fdes_by_section,
         &final_classes,
     )?;
 
@@ -916,15 +913,16 @@ fn print_icf_sections<C: ElfClass>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Marks all but the first section of each class as folded into the first. Space for sections and
+/// for their exception frames hasn't been allocated yet, that's done by `finalise_sizes` based on
+/// which sections are still loaded, so with the exception of dynamic relocations, there's nothing
+/// that needs to be undone here.
 fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     groups: &mut [GroupState<'data, Elf<C>>],
     symbol_db: &mut SymbolDb<'data, Elf<C>>,
     per_symbol_flags: &PerSymbolFlags,
-    output_sections: &OutputSections<'data, Elf<C>>,
     thunk_layout_builder: Option<&ThunkLayoutBuilder>,
     sections: &[EligibleSection],
-    fdes_by_section: &[SmallVec<[u32; 1]>],
     classes: &[Vec<u32>],
 ) -> Result {
     verbose_timing_phase!("Apply ICF folding");
@@ -941,34 +939,9 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                 .unwrap_or(leader.alignment);
 
             if max_align > leader.alignment && leader.output_section_id.is_regular::<Elf<C>>() {
-                let group = &mut groups[leader.file_id.group()];
-                let FileLayoutState::Object(obj) = &mut group.files[leader.file_id.file()] else {
-                    unreachable!();
-                };
-                let SectionSlot::Loaded(sec) = obj.sections[leader.section_index.as_usize()] else {
-                    unreachable!();
-                };
-                let old_part_id = symbol_db.section_part_ids[leader.input_section_id.as_usize()];
-                let new_part_id = leader
+                symbol_db.section_part_ids[leader.input_section_id.as_usize()] = leader
                     .output_section_id
                     .part_id_with_alignment::<Elf<C>>(max_align);
-
-                group
-                    .common
-                    .deallocate(old_part_id, sec.capacity(old_part_id, output_sections));
-                symbol_db.section_part_ids[leader.input_section_id.as_usize()] = new_part_id;
-                group
-                    .common
-                    .allocate(new_part_id, sec.capacity(new_part_id, output_sections));
-
-                if let Some(tb) = thunk_layout_builder {
-                    let primary = tb.primary_function_part_id();
-                    if old_part_id == primary && new_part_id != primary {
-                        obj.post_gc_primary_bytes -= sec.size;
-                    } else if old_part_id != primary && new_part_id == primary {
-                        obj.post_gc_primary_bytes += sec.size;
-                    }
-                }
             }
         }
     }
@@ -1012,32 +985,13 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                 let FileLayoutState::Object(obj) = &mut group.files[sec_info.file_id.file()] else {
                     unreachable!();
                 };
-                let SectionSlot::Loaded(sec) = obj.sections[sec_idx.0] else {
+                let SectionSlot::Loaded(_) = obj.sections[sec_idx.0] else {
                     unreachable!();
                 };
                 let part_id = section_part_ids[sec_info.input_section_id.as_usize()];
 
-                group
-                    .common
-                    .deallocate(part_id, sec.capacity(part_id, output_sections));
-
-                // Undo .eh_frame and .eh_frame_hdr allocations for this folded section's FDEs.
-                let fdes = &fdes_by_section[icf_idx];
-                if !fdes.is_empty() {
-                    let fde_bytes: u64 = fdes
-                        .iter()
-                        .map(|&fi| u64::from(obj.format_specific.icf_fdes[fi as usize].frame_size))
-                        .sum();
-                    obj.format_specific.eh_frame_size -= fde_bytes;
-                    if sym_db_ref.args.should_write_eh_frame_hdr {
-                        group.common.deallocate(
-                            elf_part_id::EH_FRAME_HDR,
-                            size_of::<EhFrameHdrEntry>() as u64 * fdes.len() as u64,
-                        );
-                    }
-                }
-
-                // Undo dynamic relocation allocations emitted for this folded section.
+                // Dynamic relocations are still allocated when the section is loaded, so we need
+                // to undo those allocations.
                 undo_section_dynamic_relocations::<C, A>(
                     obj,
                     &mut group.common,
@@ -1047,17 +1001,12 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                     per_symbol_flags,
                 )?;
 
-                // Undo --emit-relocs relocation section allocation if present.
+                // With --emit-relocs, drop the relocation section that goes with this section.
                 if sym_db_ref.args.emit_relocs
                     && let Some(rela_sec_idx) =
                         Elf::<C>::relocation_section(&obj.relocations, sec_idx)
-                    && let SectionSlot::Loaded(rela_sec) = obj.sections[rela_sec_idx.0]
+                    && let SectionSlot::Loaded(_) = obj.sections[rela_sec_idx.0]
                 {
-                    let rela_part_id = obj.section_part_id(rela_sec_idx, section_part_ids);
-                    group.common.deallocate(
-                        rela_part_id,
-                        rela_sec.capacity(rela_part_id, output_sections),
-                    );
                     obj.sections[rela_sec_idx.0] = SectionSlot::Discard;
                 }
 
@@ -1066,20 +1015,18 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                     .erratum_sections
                     .remove(&sec_info.section_index);
 
-                if let Some(tb) = thunk_layout_builder {
-                    let primary = tb.primary_function_part_id();
-                    if part_id == primary {
-                        obj.post_gc_primary_bytes -= sec.size;
-                    } else if leader_part_id == primary {
-                        // A non-primary section was folded into a primary-part leader, so ensure
-                        // its canonical symbols are tracked if referenced from non-primary code.
-                        for (local_sym_idx, sym) in obj.object.enumerate_symbols() {
-                            let sym_id = obj.symbol_id_range.input_to_id(local_sym_idx);
-                            if sym_db_ref.is_canonical(sym_id)
-                                && obj.object.symbol_section(sym, local_sym_idx)? == Some(sec_idx)
-                            {
-                                tb.add_non_primary_referenced_symbol(sym_id);
-                            }
+                if let Some(tb) = thunk_layout_builder
+                    && part_id != tb.primary_function_part_id()
+                    && leader_part_id == tb.primary_function_part_id()
+                {
+                    // A non-primary section was folded into a primary-part leader, so ensure its
+                    // canonical symbols are tracked if referenced from non-primary code.
+                    for (local_sym_idx, sym) in obj.object.enumerate_symbols() {
+                        let sym_id = obj.symbol_id_range.input_to_id(local_sym_idx);
+                        if sym_db_ref.is_canonical(sym_id)
+                            && obj.object.symbol_section(sym, local_sym_idx)? == Some(sec_idx)
+                        {
+                            tb.add_non_primary_referenced_symbol(sym_id);
                         }
                     }
                 }
