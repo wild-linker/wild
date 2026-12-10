@@ -66,38 +66,13 @@ struct EligibleSection {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum RelocTargetKey {
+enum RelocTarget {
     None(i64),
     FixedSymbol(SymbolId, i64),
     MergedString(OutputSectionId, u32, i64),
     FixedSection(InputSectionId, i64),
-    Eligible {
-        target_icf_idx: u32,
-        offset_plus_addend: i64,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum StaticRelocTarget {
-    None(i64),
-    FixedSymbol(SymbolId, i64),
-    MergedString(OutputSectionId, u32, i64),
-    FixedSection(InputSectionId, i64),
+    /// A section that might itself be folded. Which section it is gets compared by refinement.
     Eligible(i64),
-}
-
-impl RelocTargetKey {
-    fn to_static(self) -> StaticRelocTarget {
-        match self {
-            Self::None(a) => StaticRelocTarget::None(a),
-            Self::FixedSymbol(s, a) => StaticRelocTarget::FixedSymbol(s, a),
-            Self::MergedString(sec, off, a) => StaticRelocTarget::MergedString(sec, off, a),
-            Self::FixedSection(sec, off) => StaticRelocTarget::FixedSection(sec, off),
-            Self::Eligible {
-                offset_plus_addend, ..
-            } => StaticRelocTarget::Eligible(offset_plus_addend),
-        }
-    }
 }
 
 type CieKey<'data> = (
@@ -105,33 +80,42 @@ type CieKey<'data> = (
     SmallVec<[(u32, object::elf::RelocationType, Option<SymbolId>, i64); 1]>,
 );
 
-struct FdeKey<'data> {
-    cie_id: u32,
-    pc_begin_offset: u64,
-    bytes_after_header: &'data [u8],
-    reloc_count: u32,
+/// Two sections are identical if they have the same sequence of parts and the eligible sections
+/// that they refer to are identical.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum KeyPart<'data> {
+    Header {
+        output_section_id: OutputSectionId,
+        sh_type: linker_utils::elf::SectionType,
+        sh_flags: u64,
+    },
+    Bytes(&'data [u8]),
+    Fde {
+        cie_id: u32,
+        pc_begin_offset: u64,
+        num_relocations: usize,
+    },
+    Relocation {
+        offset: u64,
+        r_type: object::elf::RelocationType,
+        target: RelocTarget,
+    },
 }
 
-struct SectionKey<'data> {
-    output_section_id: OutputSectionId,
-    sh_type: linker_utils::elf::SectionType,
-    sh_flags: u64,
-    data: &'data [u8],
-    fdes: SmallVec<[FdeKey<'data>; 1]>,
-    fde_relocations: SmallVec<[(u32, object::elf::RelocationType, StaticRelocTarget); 2]>,
-    relocations: SmallVec<[(u64, object::elf::RelocationType, StaticRelocTarget); 8]>,
-}
-
-struct BucketClass {
+struct CandidateClass {
     members: Vec<u32>,
-    edges: Vec<SmallVec<[u32; 4]>>,
+
+    /// The eligible sections that each member refers to, one member after another. Every member
+    /// refers to the same number of sections.
+    edges: Vec<u32>,
 }
 
 struct InitialPartition {
     class_id: Vec<u32>,
-    candidate_classes: Vec<Vec<u32>>,
-    active_graph: ActiveGraph,
-    next_class_id: u32,
+    candidates: Vec<u32>,
+    active_classes: Vec<Vec<u32>>,
+    edges: Vec<u32>,
+    edge_indices: Vec<u32>,
 }
 
 struct IcfContext<'a, 'data, C: ElfClass> {
@@ -154,14 +138,15 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
         }
     }
 
+    /// Returns what a relocation refers to and, if that's an eligible section, which one.
     fn classify_target(
         &self,
         src_obj: &ObjectLayoutState<'data, Elf<C>>,
         symbol: Option<object::SymbolIndex>,
         addend: i64,
-    ) -> Result<RelocTargetKey> {
+    ) -> Result<(RelocTarget, Option<u32>)> {
         let Some(sym_index) = symbol else {
-            return Ok(RelocTargetKey::None(addend));
+            return Ok((RelocTarget::None(addend), None));
         };
 
         let local_sym_id = src_obj.symbol_id_range.input_to_id(sym_index);
@@ -173,14 +158,14 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
         // interposable symbols must remain distinct.
         if flags.is_interposable() || flags.is_dynamic() || flags.is_ifunc() || flags.is_absolute()
         {
-            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+            return Ok((RelocTarget::FixedSymbol(def_sym_id, addend), None));
         }
 
         let target_file_id = self.symbol_db.file_id_for_symbol(def_sym_id);
         let FileLayoutState::Object(target_obj) =
             &self.groups[target_file_id.group()].files[target_file_id.file()]
         else {
-            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+            return Ok((RelocTarget::FixedSymbol(def_sym_id, addend), None));
         };
 
         let target_local_idx = target_obj.symbol_id_range.id_to_input(def_sym_id);
@@ -189,7 +174,7 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
             .object
             .symbol_section(target_sym, target_local_idx)?
         else {
-            return Ok(RelocTargetKey::FixedSymbol(def_sym_id, addend));
+            return Ok((RelocTarget::FixedSymbol(def_sym_id, addend), None));
         };
 
         if matches!(
@@ -206,7 +191,10 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
                 self.merged_strings,
             )?
         {
-            return Ok(RelocTargetKey::MergedString(out_sec, bucket_off, residual));
+            return Ok((
+                RelocTarget::MergedString(out_sec, bucket_off, residual),
+                None,
+            ));
         }
 
         let sym_offset = target_obj
@@ -216,214 +204,146 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
         let target_sec_id = target_obj.section_id_range.input_to_id(target_sec_idx);
         let target_icf_idx = self.section_id_to_icf_idx[target_sec_id.as_usize()];
         if target_icf_idx == NOT_ELIGIBLE {
-            Ok(RelocTargetKey::FixedSection(
-                target_sec_id,
-                offset_plus_addend,
+            Ok((
+                RelocTarget::FixedSection(target_sec_id, offset_plus_addend),
+                None,
             ))
         } else {
-            Ok(RelocTargetKey::Eligible {
-                target_icf_idx,
-                offset_plus_addend,
-            })
+            Ok((
+                RelocTarget::Eligible(offset_plus_addend),
+                Some(target_icf_idx),
+            ))
         }
     }
 
-    fn hash_section(&self, icf_idx: usize) -> Result<u64> {
+    /// Calls `visit` with each part of the key of a section, together with the eligible section
+    /// that the part refers to, if any. Stops and returns false if `visit` returns false.
+    fn visit_key(
+        &self,
+        icf_idx: usize,
+        mut visit: impl FnMut(KeyPart<'data>, Option<u32>) -> bool,
+    ) -> Result<bool> {
         let sec = self.sections[icf_idx];
         let obj = self.object(sec.file_id);
         let sec_idx: object::SectionIndex = sec.section_index.into();
         let header = obj.object.section(sec_idx)?;
-        let data = obj.object.raw_section_data(header)?;
 
-        let mut hasher = foldhash::fast::FixedState::default().build_hasher();
-        sec.output_section_id.hash(&mut hasher);
-        header.sh_type(LittleEndian).hash(&mut hasher);
-        (header.sh_flags(LittleEndian).0 & !object::elf::SHF_GROUP.0).hash(&mut hasher);
-        data.len().hash(&mut hasher);
-        hasher.write(data);
+        let header_part = KeyPart::Header {
+            output_section_id: sec.output_section_id,
+            sh_type: header.sh_type(LittleEndian),
+            sh_flags: header.sh_flags(LittleEndian).0 & !object::elf::SHF_GROUP.0,
+        };
+        if !visit(header_part, None)
+            || !visit(KeyPart::Bytes(obj.object.raw_section_data(header)?), None)
+        {
+            return Ok(false);
+        }
 
-        let fde_indices = &self.fdes_by_section[icf_idx];
-        fde_indices.len().hash(&mut hasher);
-        let obj_cie_ids = &self.cie_icf_ids[sec.file_id.group()][sec.file_id.file()];
-        for &fde_idx in fde_indices {
+        let cie_ids = &self.cie_icf_ids[sec.file_id.group()][sec.file_id.file()];
+        for &fde_idx in &self.fdes_by_section[icf_idx] {
             let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
-            obj_cie_ids[fde.cie_index as usize].hash(&mut hasher);
-            fde.pc_begin_offset.hash(&mut hasher);
-            fde.bytes_after_header.len().hash(&mut hasher);
-            hasher.write(fde.bytes_after_header);
-            fde.relocations.len().hash(&mut hasher);
+            let fde_part = KeyPart::Fde {
+                cie_id: cie_ids[fde.cie_index as usize],
+                pc_begin_offset: fde.pc_begin_offset,
+                num_relocations: fde.relocations.len(),
+            };
+            if !visit(fde_part, None) || !visit(KeyPart::Bytes(fde.bytes_after_header), None) {
+                return Ok(false);
+            }
             for rel in &fde.relocations {
-                rel.offset_in_entry.hash(&mut hasher);
-                rel.r_type.hash(&mut hasher);
-                self.classify_target(obj, rel.symbol, rel.addend)?
-                    .to_static()
-                    .hash(&mut hasher);
+                let (target, eligible) = self.classify_target(obj, rel.symbol, rel.addend)?;
+                let part = KeyPart::Relocation {
+                    offset: rel.offset_in_entry.into(),
+                    r_type: rel.r_type,
+                    target,
+                };
+                if !visit(part, eligible) {
+                    return Ok(false);
+                }
             }
         }
 
-        let mut rel_count = 0usize;
+        let mut keep_going = true;
         obj.relocations(sec_idx)?.for_each(|rel| {
-            rel_count += 1;
-            rel.offset().hash(&mut hasher);
-            rel.raw_type().hash(&mut hasher);
-            self.classify_target(obj, rel.symbol(), rel.addend())?
-                .to_static()
-                .hash(&mut hasher);
+            if keep_going {
+                let (target, eligible) = self.classify_target(obj, rel.symbol(), rel.addend())?;
+                let part = KeyPart::Relocation {
+                    offset: rel.offset(),
+                    r_type: rel.raw_type(),
+                    target,
+                };
+                keep_going = visit(part, eligible);
+            }
             Ok(RelocationModifier::Normal)
         })?;
-        rel_count.hash(&mut hasher);
 
+        Ok(keep_going)
+    }
+
+    fn hash_section(&self, icf_idx: usize) -> Result<u64> {
+        let mut hasher = foldhash::fast::FixedState::default().build_hasher();
+        self.visit_key(icf_idx, |part, _| {
+            part.hash(&mut hasher);
+            true
+        })?;
         Ok(hasher.finish())
     }
 
-    fn extract_section_key(
-        &self,
-        icf_idx: usize,
-    ) -> Result<(SectionKey<'data>, SmallVec<[u32; 4]>)> {
-        let sec = self.sections[icf_idx];
-        let obj = self.object(sec.file_id);
-        let sec_idx: object::SectionIndex = sec.section_index.into();
-        let hdr = obj.object.section(sec_idx)?;
-        let sh_type = hdr.sh_type(LittleEndian);
-        let sh_flags = hdr.sh_flags(LittleEndian).0 & !object::elf::SHF_GROUP.0;
-        let data = obj.object.raw_section_data(hdr)?;
-
-        let mut eligible_edges: SmallVec<[u32; 4]> = SmallVec::new();
-        let fdes_slice = &self.fdes_by_section[icf_idx];
-        let mut fdes = SmallVec::with_capacity(fdes_slice.len());
-        let mut fde_relocations = SmallVec::new();
-        if !fdes_slice.is_empty() {
-            let cie_ids = &self.cie_icf_ids[sec.file_id.group()][sec.file_id.file()];
-            for &fde_idx in fdes_slice {
-                let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
-                fdes.push(FdeKey {
-                    cie_id: cie_ids[fde.cie_index as usize],
-                    pc_begin_offset: fde.pc_begin_offset,
-                    bytes_after_header: fde.bytes_after_header,
-                    reloc_count: fde.relocations.len() as u32,
-                });
-                for rel in &fde.relocations {
-                    let target = self.classify_target(obj, rel.symbol, rel.addend)?;
-                    if let RelocTargetKey::Eligible { target_icf_idx, .. } = target {
-                        eligible_edges.push(target_icf_idx);
-                    }
-                    fde_relocations.push((rel.offset_in_entry, rel.r_type, target.to_static()));
-                }
-            }
-        }
-
-        let mut relocations = SmallVec::new();
-        obj.relocations(sec_idx)?.for_each(|rel| {
-            let target = self.classify_target(obj, rel.symbol(), rel.addend())?;
-            if let RelocTargetKey::Eligible { target_icf_idx, .. } = target {
-                eligible_edges.push(target_icf_idx);
-            }
-            relocations.push((rel.offset(), rel.raw_type(), target.to_static()));
-            Ok(RelocationModifier::Normal)
+    /// Returns the key of a section and the eligible sections that it refers to.
+    fn section_key(&self, icf_idx: usize) -> Result<(Vec<KeyPart<'data>>, Vec<u32>)> {
+        let mut key = Vec::new();
+        let mut edges = Vec::new();
+        self.visit_key(icf_idx, |part, eligible| {
+            key.push(part);
+            edges.extend(eligible);
+            true
         })?;
-
-        Ok((
-            SectionKey {
-                output_section_id: sec.output_section_id,
-                sh_type,
-                sh_flags,
-                data,
-                fdes,
-                fde_relocations,
-                relocations,
-            },
-            eligible_edges,
-        ))
+        Ok((key, edges))
     }
 
-    fn matches_section_key(
+    /// On a match, `edges` is set to the eligible sections that the section refers to.
+    fn has_key(
         &self,
-        key: &SectionKey<'data>,
         icf_idx: usize,
-        eligible_edges: &mut SmallVec<[u32; 4]>,
+        key: &[KeyPart<'data>],
+        edges: &mut Vec<u32>,
     ) -> Result<bool> {
-        eligible_edges.clear();
-        let sec = self.sections[icf_idx];
-        if sec.output_section_id != key.output_section_id {
-            return Ok(false);
-        }
-
-        let obj = self.object(sec.file_id);
-        let sec_idx: object::SectionIndex = sec.section_index.into();
-        let hdr = obj.object.section(sec_idx)?;
-        if hdr.sh_type(LittleEndian) != key.sh_type {
-            return Ok(false);
-        }
-        if (hdr.sh_flags(LittleEndian).0 & !object::elf::SHF_GROUP.0) != key.sh_flags {
-            return Ok(false);
-        }
-
-        let data = obj.object.raw_section_data(hdr)?;
-        if data != key.data {
-            return Ok(false);
-        }
-
-        let fdes_slice = &self.fdes_by_section[icf_idx];
-        if fdes_slice.len() != key.fdes.len() {
-            return Ok(false);
-        }
-        if !fdes_slice.is_empty() {
-            let cie_ids = &self.cie_icf_ids[sec.file_id.group()][sec.file_id.file()];
-            let mut fde_rel_pos = 0usize;
-            for (&fde_idx, expected_fde) in fdes_slice.iter().zip(key.fdes.iter()) {
-                let fde = &obj.format_specific.icf_fdes[fde_idx as usize];
-                if cie_ids[fde.cie_index as usize] != expected_fde.cie_id
-                    || fde.pc_begin_offset != expected_fde.pc_begin_offset
-                    || fde.bytes_after_header != expected_fde.bytes_after_header
-                    || fde.relocations.len() != expected_fde.reloc_count as usize
-                {
-                    return Ok(false);
-                }
-                for rel in &fde.relocations {
-                    let expected = key.fde_relocations[fde_rel_pos];
-                    fde_rel_pos += 1;
-                    if rel.offset_in_entry != expected.0 || rel.r_type != expected.1 {
-                        return Ok(false);
-                    }
-                    let target = self.classify_target(obj, rel.symbol, rel.addend)?;
-                    if target.to_static() != expected.2 {
-                        return Ok(false);
-                    }
-                    if let RelocTargetKey::Eligible { target_icf_idx, .. } = target {
-                        eligible_edges.push(target_icf_idx);
-                    }
-                }
-            }
-        }
-
-        let mut rel_pos = 0usize;
-        let mut mismatch = false;
-        obj.relocations(sec_idx)?.for_each(|rel| {
-            if mismatch {
-                return Ok(RelocationModifier::Normal);
-            }
-            if rel_pos >= key.relocations.len() {
-                mismatch = true;
-                return Ok(RelocationModifier::Normal);
-            }
-            let expected = key.relocations[rel_pos];
-            rel_pos += 1;
-            if rel.offset() != expected.0 || rel.raw_type() != expected.1 {
-                mismatch = true;
-                return Ok(RelocationModifier::Normal);
-            }
-            let target = self.classify_target(obj, rel.symbol(), rel.addend())?;
-            if target.to_static() != expected.2 {
-                mismatch = true;
-                return Ok(RelocationModifier::Normal);
-            }
-            if let RelocTargetKey::Eligible { target_icf_idx, .. } = target {
-                eligible_edges.push(target_icf_idx);
-            }
-            Ok(RelocationModifier::Normal)
+        edges.clear();
+        let mut expected = key.iter();
+        let matched = self.visit_key(icf_idx, |part, eligible| {
+            edges.extend(eligible);
+            expected.next() == Some(&part)
         })?;
+        Ok(matched && expected.next().is_none())
+    }
 
-        Ok(!mismatch && rel_pos == key.relocations.len())
+    fn verify_hash_run(&self, run: &[(u64, u32)]) -> Result<Vec<CandidateClass>> {
+        let mut classes: SmallVec<[(Vec<KeyPart<'data>>, CandidateClass); 1]> = SmallVec::new();
+        let mut scratch = Vec::new();
+
+        'sections: for &(_, idx) in run {
+            for (key, class) in &mut classes {
+                if self.has_key(idx as usize, key, &mut scratch)? {
+                    class.members.push(idx);
+                    class.edges.extend_from_slice(&scratch);
+                    continue 'sections;
+                }
+            }
+            let (key, edges) = self.section_key(idx as usize)?;
+            classes.push((
+                key,
+                CandidateClass {
+                    members: vec![idx],
+                    edges,
+                },
+            ));
+        }
+
+        Ok(classes
+            .into_iter()
+            .map(|(_, class)| class)
+            .filter(|class| class.members.len() >= 2)
+            .collect())
     }
 }
 
@@ -442,10 +362,11 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     timing_phase!("Identical code folding");
 
     let cie_icf_ids = uniquify_cies(groups, symbol_db);
-    let gathered = gather_eligible_sections(groups, symbol_db, output_sections)?;
-    let sections = gathered.sections;
-    let section_id_to_icf_idx = gathered.section_id_to_icf_idx;
-    let fdes_by_section = gathered.fdes_by_section;
+    let GatheredSections {
+        sections,
+        section_id_to_icf_idx,
+        fdes_by_section,
+    } = gather_eligible_sections(groups, symbol_db, output_sections)?;
 
     if sections.len() < 2 {
         return Ok(false);
@@ -453,9 +374,10 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
 
     let InitialPartition {
         mut class_id,
-        candidate_classes,
-        active_graph,
-        mut next_class_id,
+        candidates,
+        active_classes,
+        edges,
+        edge_indices,
     } = {
         let ctx = IcfContext {
             groups,
@@ -470,38 +392,28 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         build_initial_partition(&ctx)?
     };
 
-    if candidate_classes.is_empty() {
+    if candidates.is_empty() {
         return Ok(false);
     }
 
-    if !active_graph.active_classes.is_empty() {
+    if !active_classes.is_empty() {
         verbose_timing_phase!("Refine ICF partitions");
-        refine_partitions(
-            &mut class_id,
-            active_graph.active_classes,
-            &active_graph.edges,
-            &active_graph.edge_indices,
-            &mut next_class_id,
-        );
+        refine_partitions(&mut class_id, active_classes, &edges, &edge_indices);
     }
 
-    // Group surviving multi-member equivalence classes by final class ID. Only vertices that were
-    // in an initial candidate class can belong to a multi-member final class.
+    // Only a section that started out in a class with another section can still be in one.
     let final_classes: Vec<Vec<u32>> = {
         verbose_timing_phase!("Group final ICF classes");
-        let mut by_class: HashMap<u32, Vec<u32>> = HashMap::new();
-        for members in &candidate_classes {
-            for &v in members {
-                by_class.entry(class_id[v as usize]).or_default().push(v);
-            }
-        }
-        let mut classes: Vec<Vec<u32>> = by_class
-            .into_values()
-            .filter(|members| members.len() >= 2)
+        let mut by_class: Vec<(u32, u32)> = candidates
+            .iter()
+            .map(|&v| (class_id[v as usize], v))
             .collect();
-        for members in &mut classes {
-            members.sort_unstable();
-        }
+        by_class.sort_unstable();
+        let mut classes: Vec<Vec<u32>> = by_class
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|class| class.len() >= 2)
+            .map(|class| class.iter().map(|&(_, v)| v).collect())
+            .collect();
         classes.sort_unstable_by_key(|members| members[0]);
         classes
     };
@@ -610,12 +522,6 @@ struct GatheredSections {
     fdes_by_section: Vec<SmallVec<[u32; 1]>>,
 }
 
-struct ActiveGraph {
-    edges: Vec<u32>,
-    edge_indices: Vec<u32>,
-    active_classes: Vec<Vec<u32>>,
-}
-
 fn gather_eligible_sections<'data, C: ElfClass>(
     groups: &[GroupState<'data, Elf<C>>],
     symbol_db: &SymbolDb<'data, Elf<C>>,
@@ -701,171 +607,61 @@ fn build_initial_partition<C: ElfClass>(ctx: &IcfContext<'_, '_, C>) -> Result<I
     verbose_timing_phase!("ICF initial partition");
     let n = ctx.sections.len();
 
-    let mut hashes = vec![0u64; n];
-    {
+    let mut hashes: Vec<(u64, u32)> = {
         verbose_timing_phase!("Hash ICF sections");
-        let chunk_size = n.div_ceil(rayon::current_num_threads() * 8).max(256);
-        hashes.par_chunks_mut(chunk_size).enumerate().try_for_each(
-            |(chunk_idx, chunk)| -> Result {
-                verbose_timing_phase!("Hash ICF sections chunk");
-                let base = chunk_idx * chunk_size;
-                for (offset, slot) in chunk.iter_mut().enumerate() {
-                    *slot = ctx.hash_section(base + offset)?;
-                }
-                Ok(())
-            },
-        )?;
-    }
-
-    let num_buckets = (rayon::current_num_threads() * 16)
-        .next_power_of_two()
-        .clamp(16, 256);
-    let bucket_mask = num_buckets - 1;
-    let initial_bucket_cap = n / num_buckets + 16;
-
-    let mut buckets: Vec<Vec<(u64, u32)>> = (0..num_buckets)
-        .map(|_| Vec::with_capacity(initial_bucket_cap))
-        .collect();
-    {
-        verbose_timing_phase!("Scatter ICF hash buckets");
-        for (idx, &h) in hashes.iter().enumerate() {
-            buckets[(h as usize) & bucket_mask].push((h, idx as u32));
-        }
-    }
-
-    let bucket_classes: Vec<Vec<BucketClass>> = {
-        verbose_timing_phase!("Verify ICF hash buckets");
-        buckets
+        (0..n as u32)
             .into_par_iter()
-            .map(|mut entries| -> Result<Vec<BucketClass>> {
-                verbose_timing_phase!("Verify ICF hash bucket");
-                entries.sort_unstable_by_key(|&(h, idx)| (h, idx));
-                let mut classes: Vec<BucketClass> = Vec::new();
-                let mut scratch_edges: SmallVec<[u32; 4]> = SmallVec::new();
-                let mut i = 0;
-                while i < entries.len() {
-                    let h = entries[i].0;
-                    let run_start = i;
-                    while i < entries.len() && entries[i].0 == h {
-                        i += 1;
-                    }
-                    if i - run_start < 2 {
-                        continue;
-                    }
+            .map(|idx| Ok((ctx.hash_section(idx as usize)?, idx)))
+            .collect::<Result<_>>()?
+    };
+    hashes.par_sort_unstable();
 
-                    let first_idx = entries[run_start].1;
-                    let (first_key, first_edges) = ctx.extract_section_key(first_idx as usize)?;
-                    let first_edges_vec = if first_edges.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![first_edges]
-                    };
-                    let mut run_groups: SmallVec<[(SectionKey<'_>, BucketClass); 1]> =
-                        SmallVec::new();
-                    run_groups.push((
-                        first_key,
-                        BucketClass {
-                            members: vec![first_idx],
-                            edges: first_edges_vec,
-                        },
-                    ));
-
-                    for &(_, idx) in &entries[run_start + 1..i] {
-                        let mut matched = false;
-                        for (rep_key, group) in &mut run_groups {
-                            if ctx.matches_section_key(rep_key, idx as usize, &mut scratch_edges)? {
-                                group.members.push(idx);
-                                if !group.edges.is_empty() {
-                                    group.edges.push(std::mem::take(&mut scratch_edges));
-                                }
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if !matched {
-                            let (key, item_edges) = ctx.extract_section_key(idx as usize)?;
-                            let edges_vec = if item_edges.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![item_edges]
-                            };
-                            run_groups.push((
-                                key,
-                                BucketClass {
-                                    members: vec![idx],
-                                    edges: edges_vec,
-                                },
-                            ));
-                        }
-                    }
-
-                    for (_, group) in run_groups {
-                        if group.members.len() >= 2 {
-                            classes.push(group);
-                        }
-                    }
-                }
-                Ok(classes)
-            })
-            .collect::<Result<Vec<_>>>()?
+    let classes: Vec<Vec<CandidateClass>> = {
+        verbose_timing_phase!("Verify ICF hash matches");
+        hashes
+            .par_chunk_by(|a, b| a.0 == b.0)
+            .filter(|run| run.len() >= 2)
+            .map(|run| ctx.verify_hash_run(run))
+            .collect::<Result<_>>()?
     };
 
-    // Assign every vertex its own index as initial singleton class ID, then overwrite candidate
-    // classes with a shared class ID and build the active-edge CSR.
-    let (class_id, candidate_classes, active_graph) = {
-        verbose_timing_phase!("Assign initial ICF class IDs");
-        let mut class_id: Vec<u32> = (0..n as u32).collect();
-        let mut candidate_classes = Vec::new();
-        let mut active_classes = Vec::new();
-        let mut edge_counts = vec![0u32; n + 1];
-        let mut active_edge_lists: Vec<(u32, SmallVec<[u32; 4]>)> = Vec::new();
+    verbose_timing_phase!("Assign initial ICF class IDs");
 
-        for groups in bucket_classes {
-            for group in groups {
-                let shared_id = group.members[0];
-                for &v in &group.members {
-                    class_id[v as usize] = shared_id;
-                }
-                if !group.edges.is_empty() {
-                    active_classes.push(group.members.clone());
-                    for (&v, targets) in group.members.iter().zip(group.edges) {
-                        edge_counts[v as usize + 1] = targets.len() as u32;
-                        active_edge_lists.push((v, targets));
-                    }
-                }
-                candidate_classes.push(group.members);
-            }
+    let mut class_id: Vec<u32> = (0..n as u32).collect();
+    let mut edge_indices = vec![0u32; n + 1];
+    for class in classes.iter().flatten() {
+        let degree = (class.edges.len() / class.members.len()) as u32;
+        for &v in &class.members {
+            class_id[v as usize] = class.members[0];
+            edge_indices[v as usize + 1] = degree;
         }
+    }
+    for i in 1..=n {
+        edge_indices[i] += edge_indices[i - 1];
+    }
 
-        let edges = {
-            verbose_timing_phase!("Build ICF edge CSR");
-            for i in 1..=n {
-                edge_counts[i] += edge_counts[i - 1];
-            }
-            let mut edges = vec![0u32; edge_counts[n] as usize];
-            for (v, targets) in active_edge_lists {
-                let start = edge_counts[v as usize] as usize;
-                edges[start..start + targets.len()].copy_from_slice(&targets);
-            }
-            edges
-        };
-
-        (
-            class_id,
-            candidate_classes,
-            ActiveGraph {
-                edges,
-                edge_indices: edge_counts,
-                active_classes,
-            },
-        )
-    };
+    let mut edges = vec![0u32; edge_indices[n] as usize];
+    let mut candidates = Vec::new();
+    let mut active_classes = Vec::new();
+    for class in classes.into_iter().flatten() {
+        candidates.extend_from_slice(&class.members);
+        if class.edges.is_empty() {
+            continue;
+        }
+        let degree = class.edges.len() / class.members.len();
+        for (&v, targets) in class.members.iter().zip(class.edges.chunks_exact(degree)) {
+            let start = edge_indices[v as usize] as usize;
+            edges[start..start + degree].copy_from_slice(targets);
+        }
+        active_classes.push(class.members);
+    }
 
     Ok(InitialPartition {
         class_id,
-        candidate_classes,
-        active_graph,
-        next_class_id: n as u32,
+        candidates,
+        active_classes,
+        edges,
+        edge_indices,
     })
 }
 
@@ -1115,20 +911,22 @@ fn undo_section_dynamic_relocations<'data, C: ElfClass, A: Arch<Platform = Elf<C
 /// Refines an initial equivalence partition over a labeled directed graph to its coarsest
 /// fixpoint. Each class in `active_classes` must contain at least two vertices sharing the same
 /// out-degree (>= 1), and `class_id` must assign distinct IDs to distinct initial classes.
-pub(crate) fn refine_partitions(
+fn refine_partitions(
     class_id: &mut [u32],
     mut active_classes: Vec<Vec<u32>>,
     edges: &[u32],
     edge_indices: &[u32],
-    next_class_id: &mut u32,
 ) {
+    // Initial class IDs are vertex indices, so new classes take IDs from the vertex count upwards.
+    let mut next_class_id = class_id.len() as u32;
+
     while !active_classes.is_empty() {
         let changed = refine_parallel_round(
             class_id,
             &mut active_classes,
             edges,
             edge_indices,
-            next_class_id,
+            &mut next_class_id,
         );
         if !changed {
             break;
@@ -1136,35 +934,17 @@ pub(crate) fn refine_partitions(
     }
 }
 
-#[inline(always)]
-fn vertex_edges<'a>(v: u32, edges: &'a [u32], edge_indices: &[u32]) -> &'a [u32] {
-    let start = edge_indices[v as usize] as usize;
-    let end = edge_indices[v as usize + 1] as usize;
-    &edges[start..end]
-}
-
-#[inline(always)]
-fn same_edge_classes(
-    a: u32,
-    b: u32,
+fn edge_classes(
+    v: u32,
     class_id: &[u32],
     edges: &[u32],
     edge_indices: &[u32],
-) -> bool {
-    let ea = vertex_edges(a, edges, edge_indices);
-    let eb = vertex_edges(b, edges, edge_indices);
-    debug_assert_eq!(ea.len(), eb.len());
-    ea.iter()
-        .zip(eb.iter())
-        .all(|(&ta, &tb)| class_id[ta as usize] == class_id[tb as usize])
-}
-
-fn hash_edge_classes(v: u32, class_id: &[u32], edges: &[u32], edge_indices: &[u32]) -> u64 {
-    let mut hasher = foldhash::fast::FixedState::default().build_hasher();
-    for &target in vertex_edges(v, edges, edge_indices) {
-        hasher.write_u32(class_id[target as usize]);
-    }
-    hasher.finish()
+) -> impl Iterator<Item = u32> {
+    let start = edge_indices[v as usize] as usize;
+    let end = edge_indices[v as usize + 1] as usize;
+    edges[start..end]
+        .iter()
+        .map(|&target| class_id[target as usize])
 }
 
 struct SplitResult {
@@ -1181,6 +961,7 @@ fn refine_parallel_round(
 ) -> bool {
     verbose_timing_phase!("Refine ICF parallel round");
     let next_id = AtomicU32::new(*next_class_id);
+    let classes_of = |v| edge_classes(v, class_id, edges, edge_indices);
 
     let chunk_size = active_classes
         .len()
@@ -1193,70 +974,31 @@ fn refine_parallel_round(
             let mut kept_classes = Vec::new();
             let mut updates = Vec::new();
             for members in chunk {
-                if members.len() == 2 {
-                    let a = members[0];
-                    let b = members[1];
-                    if same_edge_classes(a, b, class_id, edges, edge_indices) {
-                        kept_classes.push(members.clone());
-                    } else {
-                        let new_id = next_id.fetch_add(1, Ordering::Relaxed);
-                        updates.push((b, new_id));
-                    }
-                    continue;
-                }
-
                 let first = members[0];
                 if members[1..]
                     .iter()
-                    .all(|&u| same_edge_classes(first, u, class_id, edges, edge_indices))
+                    .all(|&v| classes_of(v).eq(classes_of(first)))
                 {
                     kept_classes.push(members.clone());
                     continue;
                 }
 
-                let mut hashed: Vec<(u64, u32)> = members
-                    .iter()
-                    .map(|&v| (hash_edge_classes(v, class_id, edges, edge_indices), v))
+                let mut sorted = members.clone();
+                sorted.sort_unstable_by(|&a, &b| classes_of(a).cmp(classes_of(b)));
+                let sub_classes: Vec<&[u32]> = sorted
+                    .chunk_by(|&a, &b| classes_of(a).eq(classes_of(b)))
                     .collect();
-                hashed.sort_unstable_by_key(|&(h, _)| h);
-
-                let mut sub_classes: Vec<Vec<u32>> = Vec::new();
-                let mut i = 0;
-                while i < hashed.len() {
-                    let h = hashed[i].0;
-                    let run_start = i;
-                    while i < hashed.len() && hashed[i].0 == h {
-                        i += 1;
-                    }
-                    let base_len = sub_classes.len();
-                    for &(_, v) in &hashed[run_start..i] {
-                        if let Some(group) = sub_classes[base_len..]
-                            .iter_mut()
-                            .find(|g| same_edge_classes(g[0], v, class_id, edges, edge_indices))
-                        {
-                            group.push(v);
-                        } else {
-                            sub_classes.push(vec![v]);
-                        }
-                    }
-                }
 
                 // Keep the largest sub-class on the existing class ID to minimize writes.
-                let largest_idx = sub_classes
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, g)| g.len())
-                    .map_or(0, |(idx, _)| idx);
+                let largest = (0..sub_classes.len()).max_by_key(|&i| sub_classes[i].len());
 
-                for (idx, group) in sub_classes.into_iter().enumerate() {
-                    if idx != largest_idx {
+                for (i, sub_class) in sub_classes.into_iter().enumerate() {
+                    if Some(i) != largest {
                         let new_id = next_id.fetch_add(1, Ordering::Relaxed);
-                        for &v in &group {
-                            updates.push((v, new_id));
-                        }
+                        updates.extend(sub_class.iter().map(|&v| (v, new_id)));
                     }
-                    if group.len() >= 2 {
-                        kept_classes.push(group);
+                    if sub_class.len() >= 2 {
+                        kept_classes.push(sub_class.to_vec());
                     }
                 }
             }
