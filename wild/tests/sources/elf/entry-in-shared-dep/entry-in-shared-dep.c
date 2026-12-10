@@ -14,6 +14,7 @@
 
 //#Config:dso-ifunc:default
 //#LinkArgs:-shared
+//#RequiresGlibc:true
 //#Variant:1
 
 //#Config:pie:default
