@@ -75,26 +75,76 @@ impl Arch for I386 {
     }
 
     fn decode_plt_entry(plt_entry: &[u8], _plt_base: u64, _plt_offset: u64) -> Option<PltEntry> {
-        if plt_entry.len() != 0x10 {
+        const PLT_ENTRY_LENGTH: usize = 0x10;
+        if plt_entry.len() != PLT_ENTRY_LENGTH {
             return None;
         }
 
-        // endbr32; jmp *{absolute GOT entry address}
-        if plt_entry.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb, 0xff, 0x25]) {
-            let addr = u64::from(u32_from_slice(&plt_entry[6..]));
-            return Some(PltEntry::DerefJmp(addr));
+        {
+            const PLT_ENTRY_TEMPLATE: &[u8; PLT_ENTRY_LENGTH] = &[
+                0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+                0xff, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp   *{absolute GOT entry address}
+                0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, // nopw  0x0(%eax,%eax,1)
+            ];
+            if plt_entry[..6] == PLT_ENTRY_TEMPLATE[..6] {
+                let addr = u64::from(u32_from_slice(&plt_entry[6..]));
+                return Some(PltEntry::DerefJmp(addr));
+            }
         }
 
-        // endbr32; push $index
-        if plt_entry.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb, 0x68]) {
-            let index = u32_from_slice(&plt_entry[5..]);
-            return Some(PltEntry::JumpSlot(index));
+        {
+            const PLT_ENTRY_TEMPLATE: &[u8; PLT_ENTRY_LENGTH] = &[
+                0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+                0xff, 0xa3, 0x00, 0x00, 0x00, 0x00, // jmp   *{GOT offset}(%ebx)
+                0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, // nopw  0x0(%eax,%eax,1)
+            ];
+            if plt_entry[..6] == PLT_ENTRY_TEMPLATE[..6] {
+                let offset = i64::from(u32_from_slice(&plt_entry[6..]) as i32);
+                return Some(PltEntry::GotRelativeJmp(offset));
+            }
         }
 
-        // jmp *{absolute GOT entry address}; push $index; jmp {plt[0]}
-        if plt_entry.starts_with(&[0xff, 0x25]) && plt_entry[6] == 0x68 && plt_entry[11] == 0xe9 {
-            let addr = u64::from(u32_from_slice(&plt_entry[2..]));
-            return Some(PltEntry::DerefJmp(addr));
+        {
+            const PLT_ENTRY_TEMPLATE: &[u8; PLT_ENTRY_LENGTH] = &[
+                0xf3, 0x0f, 0x1e, 0xfb, // endbr32
+                0x68, 0, 0, 0, 0, // push $index
+                0xe9, 0, 0, 0, 0, // jmp  {plt[0]}
+                0x66, 0x90, // xchg %ax,%ax
+            ];
+            if plt_entry[..5] == PLT_ENTRY_TEMPLATE[..5] {
+                let index = u32_from_slice(&plt_entry[5..]);
+                return Some(PltEntry::JumpSlot(index));
+            }
+        }
+
+        {
+            const PLT_ENTRY_TEMPLATE: &[u8; PLT_ENTRY_LENGTH] = &[
+                0xff, 0x25, 0, 0, 0, 0, // jmp *{absolute GOT entry address}
+                0x68, 0, 0, 0, 0, // push $index
+                0xe9, 0, 0, 0, 0, // jmp {plt[0]}
+            ];
+            if plt_entry[..2] == PLT_ENTRY_TEMPLATE[..2]
+                && plt_entry[6] == PLT_ENTRY_TEMPLATE[6]
+                && plt_entry[11] == PLT_ENTRY_TEMPLATE[11]
+            {
+                let addr = u64::from(u32_from_slice(&plt_entry[2..]));
+                return Some(PltEntry::DerefJmp(addr));
+            }
+        }
+
+        {
+            const PLT_ENTRY_TEMPLATE: &[u8; PLT_ENTRY_LENGTH] = &[
+                0xff, 0xa3, 0, 0, 0, 0, // jmp *{GOT offset}(%ebx)
+                0x68, 0, 0, 0, 0, // push $index
+                0xe9, 0, 0, 0, 0, // jmp {plt[0]}
+            ];
+            if plt_entry[..2] == PLT_ENTRY_TEMPLATE[..2]
+                && plt_entry[6] == PLT_ENTRY_TEMPLATE[6]
+                && plt_entry[11] == PLT_ENTRY_TEMPLATE[11]
+            {
+                let offset = i64::from(u32_from_slice(&plt_entry[2..]) as i32);
+                return Some(PltEntry::GotRelativeJmp(offset));
+            }
         }
 
         None

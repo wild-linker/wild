@@ -301,6 +301,9 @@ pub(crate) enum PltEntry {
     /// PLT entry then jumped to.
     DerefJmp(u64),
 
+    /// The parameter is an offset relative to the GOT base address.
+    GotRelativeJmp(i64),
+
     /// The parameter is an index into .rela.plt.
     JumpSlot(u32),
 }

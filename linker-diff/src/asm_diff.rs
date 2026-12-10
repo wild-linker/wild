@@ -3462,6 +3462,10 @@ impl PltIndex<'_> {
 
         let got_address = match plt_entry {
             PltEntry::DerefJmp(address) => address,
+            PltEntry::GotRelativeJmp(offset) => index
+                .got_base_address
+                .context("Missing GOT base address for GOT-relative PLT entry")?
+                .wrapping_add_signed(offset),
             PltEntry::JumpSlot(slot_index) => index
                 .jmprel_got_addresses
                 .get(slot_index as usize)
