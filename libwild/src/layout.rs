@@ -5192,6 +5192,22 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         self.load_relocation_section(common, section_index, resources)?;
 
+        // When writing a relocatable object, relocation sections are copied through like any other
+        // input section. Without GC every section gets requested, but with GC nothing else refers
+        // to a relocation section, so we need to request the one that belongs to this section.
+        if resources.symbol_db.args.should_output_partial_object()
+            && resources.symbol_db.args.should_gc_sections()
+            && let Some(rela_index) = P::relocation_section(&self.relocations, section_index)
+            && matches!(self.sections[rela_index.0], SectionSlot::Unloaded(_))
+        {
+            queue
+                .local_work
+                .push(WorkItem::LoadGcUnit(GcLoadRequest::new(
+                    self.file_id,
+                    P::gc_unit_for_section(rela_index),
+                )));
+        }
+
         if let Some(config) = A::thunk_config()
             && resources.thunk_layout_builder.is_some()
             && part_id == config.primary_function_part_id
