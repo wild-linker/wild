@@ -111,11 +111,16 @@ use std::sync::atomic;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 
+/// Adds unowned capacity at the end of existing output section parts before assigning addresses.
+pub(crate) type ReserveCapacity<'a, P> =
+    dyn FnMut(&OutputSections<P>, &mut OutputSectionPartMap<u64>) -> Result + Send + 'a;
+
 pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
     symbol_db: SymbolDb<'data, A::Platform>,
     mut per_symbol_flags: PerSymbolFlags,
     mut groups: Vec<ResolvedGroup<'data, A::Platform>>,
     output_sections: OutputSections<'data, P>,
+    reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<Layout<'data, A::Platform>> {
     timing_phase!("Layout");
 
@@ -212,6 +217,7 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
                 gc_outputs.must_keep_sections,
                 thunk_layout_builder,
                 symbol_info_printer,
+                reserve_capacity,
             )
         },
         || P::compute_layout_metadata(&dynamic_symbol_definitions, &finalise_sizes_ext),
@@ -317,6 +323,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
     must_keep_sections: OutputSectionMap<bool>,
     thunk_layout_builder: Option<ThunkLayoutBuilder>,
     mut symbol_info_printer: SymbolInfoPrinter,
+    reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<AddressLayout<'data, P>> {
     let atomic_per_symbol_flags = per_symbol_flags.borrow_atomic();
 
@@ -387,6 +394,10 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &finalise_sizes_resources,
         partial_link_plan.as_ref(),
     )?;
+
+    if let Some(reserve_capacity) = reserve_capacity {
+        reserve_capacity(&output_sections, &mut section_part_sizes)?;
+    }
 
     tracing::trace!(
         "Output order:\n{}",
@@ -1178,6 +1189,18 @@ pub(crate) struct SymbolResolutions<P: Platform> {
 }
 
 impl<P: Platform> SymbolResolutions<P> {
+    pub(crate) fn replace(
+        &mut self,
+        symbol_id: SymbolId,
+        resolution: Option<Resolution<P>>,
+    ) -> Option<Resolution<P>> {
+        std::mem::replace(&mut self.resolutions[symbol_id.as_usize()], resolution)
+    }
+
+    pub(crate) fn extend(&mut self, resolutions: impl IntoIterator<Item = Option<Resolution<P>>>) {
+        self.resolutions.extend(resolutions);
+    }
+
     pub(crate) fn get(&self, symbol_id: SymbolId) -> Option<&Resolution<P>> {
         self.resolutions[symbol_id.as_usize()].as_ref()
     }
@@ -1244,9 +1267,13 @@ pub(crate) fn object_symbol_value<'data, P: Platform>(
 }
 
 impl SectionResolution {
+    pub(crate) fn at(address: u64) -> Self {
+        Self { address }
+    }
+
     /// Returns a resolution for a section that we didn't load, or for which we don't have an
     /// address (e.g. string-merge sections).
-    fn none() -> SectionResolution {
+    pub(crate) fn none() -> SectionResolution {
         SectionResolution { address: u64::MAX }
     }
 
@@ -1261,12 +1288,7 @@ impl SectionResolution {
     /// Converts to a resolution compatible with what's used for symbols.
     pub(crate) fn full_resolution<P: Platform>(self) -> Option<Resolution<P>> {
         let address = self.address()?;
-        Some(Resolution {
-            raw_value: address,
-            dynamic_symbol_index: None,
-            flags: ValueFlags::empty(),
-            format_specific: Default::default(),
-        })
+        Some(Resolution::new(address, ValueFlags::empty()))
     }
 }
 
@@ -5664,6 +5686,10 @@ impl<'data> SymbolCopyInfo<'data> {
             || (symbol_db.args.should_output_partial_object() && symbol_state.has_resolution())
             || symbol_db.args.emit_relocs();
 
+        if symbol_db.incremental && sym.is_file_symbol() {
+            return None;
+        }
+
         if !must_keep && symbol_db.args.discard_all() && sym.is_local() {
             return None;
         }
@@ -5894,6 +5920,15 @@ impl<'data, P: Platform> resolution::ResolvedFile<'data, P> {
 }
 
 impl<P: Platform> Resolution<P> {
+    pub(crate) fn new(raw_value: u64, flags: ValueFlags) -> Self {
+        Self {
+            raw_value,
+            dynamic_symbol_index: None,
+            flags,
+            format_specific: Default::default(),
+        }
+    }
+
     pub(crate) fn flags(self) -> ValueFlags {
         self.flags
     }

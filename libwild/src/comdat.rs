@@ -62,6 +62,42 @@ pub(crate) struct ObjectSectionGroups<'data> {
 }
 
 impl<'data> ObjectSectionGroups<'data> {
+    pub(crate) fn from_selection(
+        groups: Vec<SectionGroup<'data>>,
+        num_sections: usize,
+        mut keep: impl FnMut(&SectionGroup<'data>) -> Result<bool>,
+    ) -> Result<Self> {
+        if groups.is_empty() {
+            return Ok(Self::default());
+        }
+
+        let mut discarded = vec![false; num_sections];
+        let mut membership = vec![None; num_sections];
+
+        for (index, group) in groups.iter().enumerate() {
+            let discard = !keep(group)?;
+            discarded[group.index.as_usize()] = discard;
+            let id = NonZeroU32::new(index as u32 + 1).unwrap();
+
+            for member in group.members() {
+                crate::ensure!(
+                    membership[member.0].replace(id).is_none(),
+                    "Section {} belongs to multiple groups",
+                    member.0
+                );
+
+                discarded[member.0] = discard;
+            }
+        }
+
+        Ok(Self {
+            groups,
+            discarded,
+            membership,
+            selection_start: 0,
+        })
+    }
+
     /// Only valid before `prepare_gc`, while the membership map is complete.
     pub(crate) fn group_for_section_before_gc(
         &self,

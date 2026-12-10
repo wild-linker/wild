@@ -356,6 +356,20 @@ impl<'data> LinkerScript<'data> {
         Ok(())
     }
 
+    pub(crate) fn is_input_only(&self) -> bool {
+        fn is_input_only(command: &Command) -> bool {
+            match command {
+                Command::Arg(_) | Command::Ignored | Command::OutputFormat(_) => true,
+                Command::Group(commands) | Command::AsNeeded(commands) => {
+                    commands.iter().all(is_input_only)
+                }
+                _ => false,
+            }
+        }
+
+        self.commands.iter().all(is_input_only)
+    }
+
     pub(crate) fn get_version_script_content(&self) -> Option<&'data [u8]> {
         self.commands.iter().find_map(|cmd| match cmd {
             Command::Version(content) => Some(*content),
@@ -1552,6 +1566,25 @@ mod tests {
             Ok(())
         })?;
         Ok(inputs)
+    }
+
+    #[test]
+    fn test_non_input_only_scripts() {
+        for text in [
+            "SECTIONS { .text : { *(.text) } }",
+            "ENTRY(_start)",
+            "VERSION { { global: foo; local: *; }; }",
+            "foo = 42;",
+            ". = 0x1000;",
+            "PROVIDE(foo = 42);",
+            "PROVIDE_HIDDEN(foo = 42);",
+            "ASSERT(1, \"ok\");",
+            "MEMORY { ram : ORIGIN = 0x1000, LENGTH = 0x1000 }",
+            "PHDRS { text PT_LOAD; }",
+            "GROUP(AS_NEEDED(INPUT(foo = 42;)))",
+        ] {
+            assert!(!parse_script(text).unwrap().is_input_only(), "{text}");
+        }
     }
 
     #[test]

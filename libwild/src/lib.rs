@@ -33,6 +33,8 @@ pub(crate) mod glob_match;
 pub(crate) mod grouping;
 pub(crate) mod hash;
 pub(crate) mod host;
+pub mod incremental;
+pub(crate) mod incremental_elf;
 pub(crate) mod input_data;
 pub(crate) mod input_section_id;
 pub(crate) mod layout;
@@ -70,6 +72,7 @@ pub(crate) mod thunks;
 #[cfg(test)]
 mod tidy_tests;
 pub(crate) mod timing;
+pub use timing::finalise_perfetto_trace;
 pub(crate) use timing::timing_guard;
 pub(crate) use timing::timing_phase;
 pub(crate) use timing::verbose_timing_phase;
@@ -195,10 +198,12 @@ pub struct LinkerOutput<'layout_inputs> {
     /// This is just here so that we defer its destruction. This allows us to (a) measure how long
     /// it takes to drop and (b) if we forked, signal our parent that we're done, then drop it in
     /// the background.
-    layout: Option<Box<dyn Drop + Send + 'layout_inputs>>,
+    _state: Option<Box<dyn Drop + Send + 'layout_inputs>>,
+}
 
-    /// Input mmaps, released in parallel on drop so later unmap is cheap.
-    input_file_data: Vec<&'layout_inputs dyn InputFileData>,
+struct LinkedOutput<'data, P: Platform> {
+    layout: Option<layout::Layout<'data, P>>,
+    input_file_data: Vec<&'data dyn InputFileData>,
 }
 
 impl Linker<OsFileSystem> {
@@ -286,6 +291,22 @@ impl<F: FileSystem> Linker<F> {
         &'data self,
         args: &'data P::Args,
     ) -> error::Result<LinkerOutput<'data>> {
+        let output = self.link_for_arch_with_layout::<P, A>(args, None, |_| Ok(()))?;
+        // We've finished linking. We consider everything from this point onwards as shutdown.
+        let (g1, g2) = timing_guard!("Shutdown");
+        self.shutdown_scope.store(vec![Box::new(g1), Box::new(g2)]);
+
+        Ok(LinkerOutput {
+            _state: Some(Box::new(output)),
+        })
+    }
+
+    fn link_for_arch_with_layout<'data, P: Platform, A: Arch<Platform = P>>(
+        &'data self,
+        args: &'data P::Args,
+        incremental_reserve: Option<&mut layout::ReserveCapacity<P>>,
+        prepare_layout: impl FnOnce(&mut layout::Layout<'data, P>) -> Result,
+    ) -> error::Result<LinkedOutput<'data, P>> {
         let mut file_loader = input_data::FileLoader::new(
             &self.inputs_arena,
             std::sync::Arc::clone(&self.file_system),
@@ -293,7 +314,12 @@ impl<F: FileSystem> Linker<F> {
 
         // Note, we propagate errors from `link_with_input_data` after we've checked if any files
         // changed. We want inputs-changed errors to take precedence over all other errors.
-        let result = self.load_inputs_and_link::<P, A>(&mut file_loader, args);
+        let result = self.load_inputs_and_link::<P, A>(
+            &mut file_loader,
+            args,
+            incremental_reserve,
+            prepare_layout,
+        );
 
         file_loader.verify_inputs_unchanged()?;
 
@@ -325,10 +351,6 @@ impl<F: FileSystem> Linker<F> {
 
         diff::maybe_diff()?;
 
-        // We've finished linking. We consider everything from this point onwards as shutdown.
-        let (g1, g2) = timing_guard!("Shutdown");
-        self.shutdown_scope.store(vec![Box::new(g1), Box::new(g2)]);
-
         Ok(result)
     }
 
@@ -340,7 +362,9 @@ impl<F: FileSystem> Linker<F> {
         &'data self,
         file_loader: &mut FileLoader<'data, F>,
         args: &'data P::Args,
-    ) -> error::Result<(LinkerOutput<'data>, F::Output)> {
+        incremental_reserve: Option<&mut layout::ReserveCapacity<P>>,
+        prepare_layout: impl FnOnce(&mut layout::Layout<'data, P>) -> Result,
+    ) -> error::Result<(LinkedOutput<'data, P>, F::Output)> {
         let mut plugin = P::maybe_init_lto(args, &self.linker_plugin_arena, &self.herd)?;
 
         let loaded =
@@ -349,6 +373,16 @@ impl<F: FileSystem> Linker<F> {
         args.common().save_dir.finish(file_loader, args)?;
 
         let loaded = loaded?;
+
+        if incremental_reserve.is_some() {
+            for script in &loaded.linker_scripts {
+                ensure!(
+                    script.script.is_input_only(),
+                    "Incremental linking only supports input-only linker scripts: `{}`",
+                    script.input_file.filename.display()
+                );
+            }
+        }
 
         let output_kind = OutputKind::new(args, file_loader);
 
@@ -383,6 +417,7 @@ impl<F: FileSystem> Linker<F> {
         )?;
 
         let mut symbol_db = symbol_db::SymbolDb::new(args, output_kind, &auxiliary, &self.herd)?;
+        symbol_db.incremental = incremental_reserve.is_some();
         let mut per_symbol_flags = PerSymbolFlags::new();
 
         symbol_db.add_inputs(
@@ -441,8 +476,15 @@ impl<F: FileSystem> Linker<F> {
             &layout_rules,
         )?;
 
-        let layout =
-            layout::compute::<P, A>(symbol_db, per_symbol_flags, resolved, output_sections)?;
+        let mut layout = layout::compute::<P, A>(
+            symbol_db,
+            per_symbol_flags,
+            resolved,
+            output_sections,
+            incremental_reserve,
+        )?;
+
+        prepare_layout(&mut layout)?;
 
         let output_file = P::write_output_file::<A, F>(&output, &layout)?;
         let input_file_data = file_loader
@@ -452,8 +494,8 @@ impl<F: FileSystem> Linker<F> {
             .collect();
 
         Ok((
-            LinkerOutput {
-                layout: Some(Box::new(layout)),
+            LinkedOutput {
+                layout: Some(layout),
                 input_file_data,
             },
             output_file,
@@ -475,7 +517,7 @@ impl<F: FileSystem> Drop for Linker<F> {
     }
 }
 
-impl Drop for LinkerOutput<'_> {
+impl<P: Platform> Drop for LinkedOutput<'_, P> {
     fn drop(&mut self) {
         timing_phase!("Drop layout");
 
@@ -494,12 +536,19 @@ impl Drop for LinkerOutput<'_> {
     }
 }
 
+impl<'data, P: Platform> LinkedOutput<'data, P> {
+    fn layout_mut(&mut self) -> &mut layout::Layout<'data, P> {
+        self.layout.as_mut().unwrap()
+    }
+
+    fn layout(&self) -> &layout::Layout<'data, P> {
+        self.layout.as_ref().unwrap()
+    }
+}
+
 impl LinkerOutput<'_> {
     fn empty() -> Self {
-        LinkerOutput {
-            layout: None,
-            input_file_data: Vec::new(),
-        }
+        LinkerOutput { _state: None }
     }
 }
 

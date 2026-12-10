@@ -94,6 +94,8 @@ pub struct SymbolDb<'data, P: Platform> {
     pub(crate) version_script: VersionScript<'data>,
     pub(crate) export_list: Option<ExportList<'data>>,
 
+    pub(crate) incremental: bool,
+
     /// When present, only these names are retained by name-based symbol stripping.
     retain_symbols: Option<HashSet<&'data [u8]>>,
 
@@ -379,6 +381,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             version_script,
             export_list,
             retain_symbols,
+            incremental: false,
             entry: None,
             output_kind,
             common_alignments: HashMap::new(),
@@ -1139,6 +1142,130 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
     pub(crate) fn add_group(&mut self, group: Group<'data, P>) {
         self.groups.push(group);
+    }
+
+    /// Inserts a definition only if none of its lookup names are already retained.
+    pub(crate) fn insert_new_symbol(
+        &mut self,
+        name: &P::RawSymbolName<'data>,
+        symbol_id: SymbolId,
+    ) -> Result {
+        let unversioned = UnversionedSymbolName::prehashed(name.name());
+
+        let versioned = name
+            .version_name()
+            .map(|version| VersionedSymbolName::prehashed(unversioned, version));
+
+        let bucket_index = unversioned.hash() as usize % self.buckets.len();
+        let bucket = &mut self.buckets[bucket_index];
+
+        if (name.is_default() && bucket.name_to_id.contains_key(&unversioned))
+            || versioned.is_some_and(|key| bucket.versioned_name_to_id.contains_key(&key))
+        {
+            bail!("New global `{name}` conflicts with a retained symbol");
+        }
+
+        if name.is_default() {
+            bucket.name_to_id.insert(unversioned, symbol_id);
+        }
+
+        if let Some(versioned) = versioned {
+            bucket.versioned_name_to_id.insert(versioned, symbol_id);
+        }
+
+        Ok(())
+    }
+
+    /// Removes a definition's lookup names without selecting alternatives.
+    pub(crate) fn remove_symbol_names(
+        &mut self,
+        name: &P::RawSymbolName<'data>,
+        symbol_id: SymbolId,
+    ) {
+        let unversioned = UnversionedSymbolName::prehashed(name.name());
+
+        let versioned = name
+            .version_name()
+            .map(|version| VersionedSymbolName::prehashed(unversioned, version));
+
+        let remove_unversioned = name.is_default()
+            && self
+                .get_unversioned(&unversioned)
+                .is_some_and(|id| self.definition(id) == symbol_id);
+
+        let remove_versioned = versioned.is_some_and(|key| {
+            self.get(&PreHashedSymbolName::Versioned(key), true)
+                .is_some_and(|id| self.definition(id) == symbol_id)
+        });
+
+        let bucket_index = unversioned.hash() as usize % self.buckets.len();
+        let bucket = &mut self.buckets[bucket_index];
+
+        if remove_unversioned {
+            bucket.name_to_id.remove(&unversioned);
+        }
+
+        if remove_versioned {
+            bucket.versioned_name_to_id.remove(&versioned.unwrap());
+        }
+    }
+
+    /// Registers an object version without inserting competing definitions into the name table.
+    pub(crate) fn add_replacement_object(
+        &mut self,
+        parsed: crate::parsing::ParsedInputObject<'data, P>,
+        per_symbol_flags: &mut PerSymbolFlags,
+    ) -> &'data SequencedInputObject<'data, P> {
+        let symbol_id_range = SymbolIdRange::input(self.next_symbol_id(), parsed.num_symbols());
+        let file_id = FileId::new(self.next_group_index(), 0);
+
+        let section_id_range = crate::input_section_id::SectionIdRange::input(
+            self.next_input_section_id,
+            parsed.object.num_sections(),
+        );
+
+        self.next_input_section_id = self.next_input_section_id.add_usize(section_id_range.len());
+
+        for (index, symbol) in parsed.object.enumerate_symbols() {
+            let id = symbol_id_range.input_to_id(index);
+            self.symbol_definitions.push(id);
+            self.symbol_file_ids.push(file_id);
+
+            per_symbol_flags.push(self.replacement_symbol_flags(
+                &parsed.object,
+                parsed.input.lib_name(),
+                symbol,
+            ));
+        }
+
+        let allocator = self.herd.get();
+
+        let objects = allocator.alloc_slice_fill_iter([SequencedInputObject {
+            parsed: allocator.alloc(parsed),
+            symbol_id_range,
+            section_id_range,
+            file_id,
+        }]);
+
+        self.groups.push(Group::Objects(objects));
+        &objects[0]
+    }
+
+    pub(crate) fn replacement_symbol_flags(
+        &self,
+        object: &P::File<'data>,
+        lib_name: &'data [u8],
+        symbol: &P::SymtabEntry,
+    ) -> ValueFlags {
+        regular_object_symbol_flags::<P>(
+            object,
+            symbol,
+            self.args,
+            self.output_kind,
+            self.export_list.as_ref(),
+            lib_name,
+            false,
+        )
     }
 
     pub(crate) fn disable_lto_inputs(&mut self) {
@@ -2040,38 +2167,59 @@ impl<'a, 'data, P: Platform> DynamicObjectSymbolLoader<'a, 'data, P> {
     }
 }
 
+fn regular_object_symbol_flags<'data, P: Platform>(
+    object: &P::File<'data>,
+    sym: &P::SymtabEntry,
+    args: &P::Args,
+    output_kind: OutputKind,
+    export_list: Option<&ExportList<'_>>,
+    lib_name: &'data [u8],
+    archive_semantics: bool,
+) -> ValueFlags {
+    let is_undefined = sym.is_undefined();
+
+    let non_interposable = P::is_symbol_non_interposable(
+        object,
+        args,
+        sym,
+        output_kind,
+        export_list,
+        lib_name,
+        archive_semantics,
+        is_undefined,
+    );
+
+    let mut flags: ValueFlags = if sym.is_absolute() {
+        ValueFlags::ABSOLUTE
+    } else if sym.is_ifunc() {
+        ValueFlags::IFUNC
+    } else if is_undefined {
+        // For undefined symbols, we tweak some of the flags later on in
+        // `canonicalise_undefined_symbols`. We can't make those decisions now because we don't
+        // know whether the symbol will remain undefined.
+        ValueFlags::ABSOLUTE
+    } else {
+        ValueFlags::empty()
+    };
+
+    if non_interposable {
+        flags |= ValueFlags::NON_INTERPOSABLE;
+    }
+
+    flags
+}
+
 impl<'data, P: Platform> SymbolLoader<'data, P> for RegularObjectSymbolLoader<'_, 'data, P> {
     fn compute_value_flags(&self, sym: &P::SymtabEntry) -> ValueFlags {
-        let is_undefined = sym.is_undefined();
-
-        let non_interposable = P::is_symbol_non_interposable(
+        regular_object_symbol_flags::<P>(
             self.object,
-            self.args,
             sym,
+            self.args,
             self.output_kind,
             self.export_list,
             self.lib_name,
             self.archive_semantics,
-            is_undefined,
-        );
-
-        let mut flags: ValueFlags = if sym.is_absolute() {
-            ValueFlags::ABSOLUTE
-        } else if sym.is_ifunc() {
-            ValueFlags::IFUNC
-        } else if is_undefined {
-            // For undefined symbols, we tweak some of the flags later on in
-            // `canonicalise_undefined_symbols`. We can't make those decisions now because we don't
-            // know whether the symbol will remain undefined.
-            ValueFlags::ABSOLUTE
-        } else {
-            ValueFlags::empty()
-        };
-
-        if non_interposable {
-            flags |= ValueFlags::NON_INTERPOSABLE;
-        }
-        flags
+        )
     }
 
     fn should_downgrade_to_local(&self, name: &PreHashed<UnversionedSymbolName>) -> bool {
