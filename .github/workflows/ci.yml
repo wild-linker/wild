@@ -62,7 +62,7 @@ jobs:
 
     container:
       # Note: when updating this image hash, update the other occurrences in this file too.
-      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
 
     steps:
       # https://github.com/actions/runner/issues/3210
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb"
+      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -147,7 +147,7 @@ jobs:
             target: powerpc64le-unknown-linux-gnu
             config: .cargo/config.toml.cross-ppc64le
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
     steps:
       - name: Setup Wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -213,11 +213,17 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
 
   wasm-test:
-    name: Test Wasm
+    name: Test Wasm (${{ matrix.container }})
+    strategy:
+      matrix:
+        container:
+          - ci-ubuntu-wasm-amd64
+          - ci-ubuntu-devel-wasm-amd64
+      fail-fast: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
     steps:
       - uses: actions/checkout@v7
         with:
@@ -231,6 +237,7 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.container }}
       - uses: taiki-e/install-action@v2.90.12
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
@@ -292,7 +299,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
     steps:
       - uses: actions/checkout@v7
         with:
