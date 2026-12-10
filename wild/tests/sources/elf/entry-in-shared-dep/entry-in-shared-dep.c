@@ -18,5 +18,9 @@
 
 //#Config:pie:default
 //#PostLinkArgs:-pie
+// LLD allows that silently
+//#ReferenceLinkers:bfd
+//#ExpectWarning:cannot find entry symbol `?_start`?.* not setting
+//#DiffIgnore:section.got
 
 int foo(void) {}
