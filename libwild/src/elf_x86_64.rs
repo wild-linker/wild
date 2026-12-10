@@ -261,7 +261,7 @@ impl crate::platform::Arch for ElfX86_64 {
                     }
                 }
             }
-            object::elf::R_X86_64_GOTPCRELX if rel_addend == -4 => {
+            object::elf::R_X86_64_GOTPCRELX if rel_addend == -4 && offset >= 2 => {
                 match section_bytes.get(offset - 2)? {
                     // mov *x(%rip), reg
                     0x8b => {
@@ -425,7 +425,7 @@ impl crate::platform::Arch for ElfX86_64 {
                     mandatory: false,
                 });
             }
-            object::elf::R_X86_64_TLSLD if output_kind.is_executable() => {
+            object::elf::R_X86_64_TLSLD if output_kind.is_executable() && offset >= 3 => {
                 // lea    0x0(%rip),%rdi
                 if section_bytes.get(offset - 3..offset)? == [REX_W, 0x8d, 0x3d] {
                     match section_bytes.get(offset + 4..offset + 6) {
