@@ -20,6 +20,10 @@
 //#Incremental:winner.S
 //#IncrementalExpectExit:42
 
+//#Config:unwind:updates
+//#CompArgs:-DUNWIND
+//#LinkArgs:--eh-frame-hdr
+
 //#Config:symtab:updates
 //#LinkArgs:-static --strip-debug --no-gc-sections --no-relax --build-id=none
 //#ExpectSym:answer

@@ -4763,7 +4763,7 @@ fn deduplicate_cies<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     let mut shared_cies = SharedCies::default();
 
     // GNU ld and lld don't merge CIEs from different objects when writing a relocatable object.
-    if symbol_db.args.should_output_partial_object() {
+    if symbol_db.args.should_output_partial_object() || symbol_db.incremental {
         return shared_cies;
     }
 
@@ -5301,7 +5301,7 @@ pub(crate) struct EhFrameHdr {
 pub(crate) const FRAME_POINTER_FIELD_OFFSET: usize = offset_of!(EhFrameHdr, frame_pointer);
 
 /// The offset of the offset within the structure passed to __tls_get_addr.
-#[derive(FromBytes, IntoBytes, KnownLayout, Clone, Copy)]
+#[derive(Debug, FromBytes, IntoBytes, KnownLayout, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct EhFrameHdrEntry {
     pub(crate) frame_ptr: i32,
@@ -5677,6 +5677,7 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
 #[derive(Debug)]
 pub(crate) struct LayoutExt {
+    pub(crate) incremental_frames: Option<crate::incremental_elf::InitialFrames>,
     pub(crate) incremental_symbols: Option<crate::incremental_elf::InitialSymbolTable>,
     pub(crate) gnu_property_notes: Vec<GnuProperty>,
     pub(crate) riscv_attributes: RiscVAttributes,
@@ -5746,6 +5747,7 @@ impl LayoutExt {
             num_got_plt_header_entries: A::NUM_GOT_PLT_HEADER_ENTRIES,
             shared_cies: SharedCies::default(),
             incremental_symbols: None,
+            incremental_frames: None,
         })
     }
 

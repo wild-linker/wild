@@ -6017,6 +6017,7 @@ impl LinkCommand {
             }
 
             for arg in &linker_args.args {
+                let arg = expand_test_arg_placeholders(arg, config);
                 if arg.contains("$DYNAMIC_LINKER") {
                     command.arg(arg.replace("$DYNAMIC_LINKER", dynamic_linker_path(cross_arch)));
                 } else {
@@ -6110,9 +6111,12 @@ impl LinkCommand {
         if config.platform == PlatformKind::Elf
             && (config.incremental_batches.is_empty() || !linker.is_wild())
             && !link_command.command.get_args().any(|arg| {
-                arg.to_string_lossy()
-                    .split(',')
-                    .any(|arg| arg == "--dependency-file" || arg.starts_with("--dependency-file="))
+                arg.to_string_lossy().split(',').any(|arg| {
+                    arg == "--dependency-file"
+                        || arg.starts_with("--dependency-file=")
+                        || arg == "--wild-incremental-batch"
+                        || arg.starts_with("--wild-incremental-batch=")
+                })
             })
         {
             link_command
