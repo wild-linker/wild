@@ -2168,16 +2168,6 @@ impl<'data, P: Platform> Layout<'data, P> {
             )
         })?;
 
-        if !(resolution.flags().has_link_time_address()
-            || resolution.flags().is_absolute()
-            || self.symbol_db.output_kind.is_shared_object())
-        {
-            bail!(
-                "Entry point must be an address or absolute value. {}",
-                self.symbol_debug(symbol_id)
-            );
-        }
-
         Ok(Some(resolution.value()))
     }
 
@@ -5946,10 +5936,6 @@ impl<P: Platform> Resolution<P> {
             flags,
             format_specific: Default::default(),
         }
-    }
-
-    pub(crate) fn flags(self) -> ValueFlags {
-        self.flags
     }
 
     pub(crate) fn value(self) -> u64 {

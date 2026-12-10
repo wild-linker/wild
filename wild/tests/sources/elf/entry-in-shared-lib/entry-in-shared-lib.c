@@ -16,4 +16,7 @@
 //#LinkArgs:-shared
 //#Variant:1
 
+//#Config:pie:default
+//#PostLinkArgs:-pie
+
 int foo(void) {}
