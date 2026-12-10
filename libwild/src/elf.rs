@@ -2129,8 +2129,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         args: &ElfArgs,
         output_kind: OutputKind,
     ) -> Result {
-        let has_got =
-            current_sizes.get(part_id::GOT) > 0 || current_sizes.get(part_id::RELA_PLT) > 0;
+        let has_got = current_sizes.get(part_id::GOT) > 0
+            || current_sizes.get(part_id::RELA_PLT) > 0
+            || current_sizes.get(part_id::GOT_RELR) > 0;
         extra_sizes.increment(
             part_id::GOT,
             C::GOT_ENTRY_SIZE
