@@ -149,7 +149,7 @@ jobs:
             runs-on: ubuntu-24.04
             base_image: ghcr.io/${{ github.repository }}/ci-ubuntu-base-amd64:sha-${{ github.sha }}
             base_image_container: ci-ubuntu-base-amd64
-          - file: docker/ci/ubuntu-wasm.Dockerfile
+          - file: docker/ci/ubuntu-devel-wasm.Dockerfile
             container: ci-ubuntu-devel-wasm-amd64
             platform: linux/amd64
             runs-on: ubuntu-24.04
