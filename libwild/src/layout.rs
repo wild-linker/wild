@@ -2170,8 +2170,7 @@ impl<'data, P: Platform> Layout<'data, P> {
 
         if !resolution.flags().has_link_time_address()
             && !resolution.flags().is_absolute()
-            && !self.symbol_db.output_kind.is_shared_object()
-            && !resolution.flags.is_dynamic()
+            && !(self.symbol_db.output_kind.is_shared_object() && resolution.flags.is_dynamic())
         {
             bail!(
                 "Entry point must be an address or absolute value. {}",
