@@ -3264,7 +3264,7 @@ fn resolve_one_import<'data>(
                 .get(local_defined_index as usize)
                 .and_then(|&type_index| def_input.types.get(type_index as usize))
                 .context("Wasm defined function type out of range")?;
-            if import_ty != def_ty {
+            if import_ty != def_ty && is_called_directly(input, sym_offset) {
                 return Err(type_mismatch_error(
                     "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
                 ));
@@ -3310,6 +3310,14 @@ fn resolve_one_import<'data>(
         }
         _ => Ok(ImportResolution::Unresolved),
     }
+}
+
+/// Whether live code calls the function symbol directly.
+fn is_called_directly(input: &WasmObjectLayoutInput<'_>, sym_offset: usize) -> bool {
+    input.code_relocations.iter().any(|reloc| {
+        reloc.r_type == object::wasm::R_WASM_FUNCTION_INDEX_LEB
+            && reloc.r_index as usize == sym_offset
+    })
 }
 
 #[cold]
