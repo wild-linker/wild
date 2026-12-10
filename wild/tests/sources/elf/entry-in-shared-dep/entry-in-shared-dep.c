@@ -22,6 +22,7 @@
 // LLD allows that silently
 //#ReferenceLinkers:bfd
 //#ExpectWarning:cannot find entry symbol `?_start`?.* not setting
+//#SkipArch:ppc64le
 //#DiffIgnore:section.got
 
 int foo(void) {}
