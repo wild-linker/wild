@@ -27,7 +27,8 @@
 //! should be whatever the linker driver expects. e.g. `-Wl,--strip-all` rather than `--strip-all`.
 //! `./<filename>` will be replaced with the path to the input file. `$OUT_DIR` will be replaced
 //! with the path to the test's build directory. `$WASI_SYSROOT` will be replaced with the wasi-libc
-//! sysroot (see RequiresWasiLibc). These arguments are passed before input objects.
+//! sysroot (see RequiresWasiLibc). `$DYNAMIC_LINKER` in LinkArgs and LinkSoArgs expands to the
+//! dynamic linker path for the target. These arguments are passed before input objects.
 //!
 //! Copy:{source}:{dest} Copies a file. Source path is relative to the test source directory.
 //! Both paths can use `$OUT_DIR`. After expansion, destinations must be relative to `$OUT_DIR`.
@@ -307,7 +308,12 @@
 //! that they're the same.
 //!
 //! TestHardLinks:{bool} Relink Wild's output after changing some bytes and creating a hard link.
-//! Verify that the hard linked alias isn't changed and the output is replaced.
+//! Verify that the hard linked alias isn't changed and the output is replaced. With Incremental
+//! directives, create a hard link before each update batch instead.
+//!
+//! TestOutputIsInput:{bool} Relink Wild's relocatable output with -r as both input and output.
+//! Checks that its inode is replaced, giving the same result as a separate output, and that
+//! --update-in-place is rejected without changing it. Requires a Unix host.
 //!
 //! TestRunningOutput:{bool} Relink Wild's output while its previous executable is running. The
 //! executable must wait for stdin EOF when argc > 1, then exit with code 42. Checks that
@@ -372,6 +378,23 @@
 //!
 //! Object:{source-filename}[:extra-compilation-args] Builds the specified filename as a regular
 //! object and adds it to the link.
+//!
+//! IncrementalBatch:{name} Starts a named update batch. Can be omitted if only one update batch is
+//! needed.
+//!
+//! Incremental:{source-filename}[:extra-compilation-args] Recompiles an existing direct object
+//! using its original flags plus these flags.
+//!
+//! IncrementalReserve:{percent}:{minimum-bytes} Configures the initial per-part reserve.
+//! Defaults to 10:256. Use 0:0 for tests that depend on the original allocations being full.
+//! Only affects the incremental Wild link.
+//!
+//! IncrementalExpectSym:{symbol} Checks a symbol after the current batch, using ExpectSym
+//! properties. IncrementalNoSym:{symbol} Checks that a symbol is absent after the current batch.
+//!
+//! IncrementalExpectExit:{code} Sets the current batch's expected exit code (default 42).
+//!
+//! IncrementalExpectError:{regex} Expects the current update to fail with a matching error.
 //!
 //! Relocatable:{source-filename}[:extra-compilation-args] Builds the specified filename as a
 //! relocatable object and adds it to the link.
@@ -484,6 +507,7 @@ use gimli::Reader as _;
 use itertools::Itertools;
 use libloading::Library;
 use libtest_mimic::Trial;
+use libwild::OsFileSystem;
 use libwild::bail;
 use libwild::ensure;
 use libwild::error;
@@ -517,6 +541,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
@@ -1785,15 +1810,16 @@ fn dynamic_linker_path(cross_arch: Option<Architecture>) -> &'static str {
 }
 
 /// Returns the dynamic linker shared object that appears to be used on the host platform. This is
-/// determined by trying various binaries that are likely to be dynamically linked.
+/// determined by trying various binaries that are likely to be dynamically linked starting with our
+/// own binary.
 fn host_dynamic_linker_cached() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
     let value = VALUE.get_or_init(|| {
         [
+            "/proc/self/exe",
             "/bin/true",
             "/bin/ls",
             "/usr/bin/ls",
-            "/proc/self/exe",
             "/bin/less",
         ]
         .into_iter()
@@ -1892,6 +1918,8 @@ struct Config {
     section_equiv: Vec<(String, String)>,
     is_abstract: bool,
     build_steps: Vec<BuildStep>,
+    incremental_batches: Vec<IncrementalBatch>,
+    incremental_options: libwild::incremental::Options,
     compiler: String,
     should_diff: bool,
     diff_match_any: bool,
@@ -1921,6 +1949,7 @@ struct Config {
     requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
+    test_output_is_input: bool,
     test_running_output: bool,
     test_output_to_dev_null: bool,
     test_relink_after_run: bool,
@@ -2345,6 +2374,7 @@ impl Config {
     fn config_for_deps(&self) -> Config {
         let mut out = self.clone();
         out.build_steps = Vec::new();
+        out.incremental_batches.clear();
         out
     }
 
@@ -2761,6 +2791,9 @@ struct SymtabAssertions {
     #[serde(rename = "type")]
     symbol_type: Option<String>,
 
+    #[serde(rename = "source-file")]
+    source_file: Option<String>,
+
     line: Option<u64>,
 }
 
@@ -2919,6 +2952,8 @@ impl Config {
             section_equiv: Default::default(),
             is_abstract: false,
             build_steps: Default::default(),
+            incremental_batches: Vec::new(),
+            incremental_options: Default::default(),
             remove_sections: Vec::new(),
             compiler: platform.default_c_compiler().to_owned(),
             should_diff: platform.diff_supported(),
@@ -2949,6 +2984,7 @@ impl Config {
             requires_rust_musl: false,
             test_update_in_place: false,
             test_hard_links: false,
+            test_output_is_input: false,
             test_running_output: false,
             test_output_to_dev_null: false,
             test_relink_after_run: false,
@@ -3155,6 +3191,7 @@ fn process_directive(
 ) -> Result {
     let (directive, arg) = rest.split_once(':').context("Missing arg")?;
     let arg = arg.trim();
+
     match directive {
         "Config" | "AbstractConfig" => {
             if config != default_config {
@@ -3184,6 +3221,26 @@ fn process_directive(
             }
             name.clone_into(&mut config.config_name);
         }
+        "IncrementalReserve" => {
+            let (percent, minimum) = arg
+                .split_once(':')
+                .context("IncrementalReserve requires percent:minimum-bytes")?;
+
+            config.incremental_options = libwild::incremental::Options {
+                reserve_percent: percent.parse()?,
+                reserve_minimum: minimum.parse()?,
+            };
+        }
+
+        directive @ ("Incremental"
+        | "IncrementalBatch"
+        | "IncrementalExpectSym"
+        | "IncrementalNoSym"
+        | "IncrementalExpectExit"
+        | "IncrementalExpectError") => {
+            parse_incremental_directive(&mut config.incremental_batches, directive, arg)?;
+        }
+
         "Variant" => {
             if config.variant_num.is_some() {
                 bail!("Variant can only be specified once per config");
@@ -3827,6 +3884,9 @@ fn process_directive(
         "TestHardLinks" => {
             config.test_hard_links = arg.parse()?;
         }
+        "TestOutputIsInput" => {
+            config.test_output_is_input = arg.parse()?;
+        }
         "TestRunningOutput" => {
             config.test_running_output = arg.parse()?;
         }
@@ -3870,24 +3930,7 @@ impl ProgramInputs {
         config: &'a Config,
         cross_arch: Option<Architecture>,
     ) -> Result<Program<'a>> {
-        let primary = build_linker_input(
-            &Dep {
-                files: vec![FilenameArgumentPair::new(
-                    &self.source_file,
-                    ArgumentSet::empty(),
-                )],
-                input_type: InputType::Object,
-                template: None,
-                output_path: None,
-                auto_add: true,
-            },
-            config,
-            linker,
-            cross_arch,
-        );
-
-        let mut inputs = vec![primary?];
-        inputs.extend(build_inputs(config, linker, cross_arch)?);
+        let inputs = self.build_inputs(linker, config, cross_arch)?;
 
         if config.test_update_in_place && linker.is_wild() {
             let _ = std::fs::remove_file(linker.output_path(self.name(), config));
@@ -3920,6 +3963,11 @@ impl ProgramInputs {
             self.run_hard_links_test(&inputs, config, cross_arch, &link_output)?;
         }
 
+        #[cfg(unix)]
+        if config.test_output_is_input && linker.is_wild() {
+            run_output_is_input_test(&link_output, cross_arch)?;
+        }
+
         #[cfg(target_os = "linux")]
         if config.test_running_output && linker.is_wild() {
             self.run_running_output_test(&inputs, config, cross_arch, &link_output)?;
@@ -3948,6 +3996,34 @@ impl ProgramInputs {
             assertions: &config.assertions,
             shared_objects,
         })
+    }
+
+    fn build_inputs(
+        &self,
+        linker: &Linker,
+        config: &Config,
+        cross_arch: Option<Architecture>,
+    ) -> Result<Vec<LinkerInput>> {
+        let primary = build_linker_input(
+            &Dep {
+                files: vec![FilenameArgumentPair::new(
+                    &self.source_file,
+                    ArgumentSet::empty(),
+                )],
+                input_type: InputType::Object,
+                template: None,
+                output_path: None,
+                auto_add: true,
+            },
+            config,
+            linker,
+            cross_arch,
+        );
+
+        let mut inputs = vec![primary?];
+        inputs.extend(build_inputs(config, linker, cross_arch)?);
+
+        Ok(inputs)
     }
 
     fn name(&self) -> &str {
@@ -4188,7 +4264,7 @@ impl ProgramInputs {
             .with_context(|| format!("Failed to open {}", reference_output.binary.display()))?;
 
         reference_output
-            .run(cross_arch)
+            .run_with_exit(cross_arch, EXIT_SUCCESS)
             .with_context(|| format!("Failed to run {}", reference_output.binary.display()))?;
 
         let reference_output = linker.link(self.name(), inputs, config, cross_arch)?;
@@ -4322,7 +4398,7 @@ const TEST_BINARY_TIMEOUT: Duration = std::time::Duration::from_secs(10);
 const EXIT_SUCCESS: i32 = 42;
 
 impl LinkOutput {
-    fn run(&self, cross_arch: Option<Architecture>) -> Result {
+    fn run_with_exit(&self, cross_arch: Option<Architecture>, expected_exit: i32) -> Result {
         if self.command.config.platform == PlatformKind::Wasm {
             return run_wasm_with_wasmtime(
                 &self.binary,
@@ -4389,8 +4465,10 @@ impl LinkOutput {
 
         let output = String::from_utf8_lossy(&output);
 
-        if status.code() != Some(EXIT_SUCCESS) {
-            bail!("Binary exited with unexpected {status}: {output}\nCommand:\n  {command:?}");
+        if status.code() != Some(expected_exit) {
+            bail!(
+                "Binary exited with unexpected {status} (expected {expected_exit}): {output}\nCommand:\n  {command:?}"
+            );
         }
 
         Ok(())
@@ -4886,6 +4964,24 @@ fn build_obj(
     input_type: InputType,
     cross_arch: Option<Architecture>,
 ) -> Result<BuiltObject> {
+    build_obj_in_dir(
+        file,
+        config,
+        linker,
+        input_type,
+        cross_arch,
+        &config.build_dir(),
+    )
+}
+
+fn build_obj_in_dir(
+    file: &FilenameArgumentPair,
+    config: &Config,
+    linker: &Linker,
+    input_type: InputType,
+    cross_arch: Option<Architecture>,
+    output_dir: &Path,
+) -> Result<BuiltObject> {
     let src_path = config.source_path(file.path.to_str().context("Non-UTF-8 source path")?);
 
     if input_type.is_linker_script() {
@@ -4953,10 +5049,7 @@ fn build_obj(
 
     compiler_args.extend_from_slice(&file.args.args);
 
-    let output_path = add_to_path(
-        &config.build_dir().join(file.path.file_name().unwrap()),
-        suffix,
-    );
+    let output_path = add_to_path(&output_dir.join(file.path.file_name().unwrap()), suffix);
 
     let deps_path = add_to_path(&output_path, ".deps");
 
@@ -5353,7 +5446,7 @@ fn compiler_for_file(
             get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
             CompilerKind::C,
         ),
-        "s" => (
+        "s" | "S" => (
             get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
             CompilerKind::C,
         ),
@@ -5562,6 +5655,56 @@ impl Linker {
     fn output_path(&self, basename: &str, config: &Config) -> PathBuf {
         config.build_dir().join(format!("{basename}.{self}"))
     }
+}
+
+#[cfg(unix)]
+fn run_output_is_input_test(
+    reference_output: &LinkOutput,
+    cross_arch: Option<Architecture>,
+) -> Result {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir_in(reference_output.binary.parent().unwrap())?;
+    let object = dir.path().join("object.o");
+    let expected = dir.path().join("expected.o");
+    std::fs::copy(&reference_output.binary, &object)?;
+    let original = std::fs::read(&object)?;
+    let inode = || std::fs::metadata(&object).map(|meta| meta.ino());
+    let relink = |output: &Path, extra_args: &[&str]| {
+        let mut command = Command::new(wild_path());
+        if let Some(arch) = cross_arch {
+            command.arg("-m").arg(arch.elf_emulation_name());
+        }
+        command
+            .args(["-r", "--threads=3"])
+            .args(extra_args)
+            .arg(&object)
+            .arg("-o")
+            .arg(output)
+            .output()
+    };
+
+    let out = relink(&expected, &[])?;
+    ensure!(out.status.success(), "Relink failed: {out:?}");
+
+    let before = inode()?;
+    let out = relink(&object, &["--update-in-place"])?;
+    ensure!(
+        out.status.code() == Some(1) && std::fs::read(&object)? == original && inode()? == before,
+        "--update-in-place with the output as the input wasn't cleanly rejected: {out:?}"
+    );
+
+    let out = relink(&object, &[])?;
+    ensure!(
+        out.status.success() && inode()? != before,
+        "Relinking with the output as the input failed or updated it in place: {out:?}"
+    );
+    ensure!(
+        std::fs::read(&object)? == std::fs::read(&expected)?,
+        "Relinking with the output as the input produced different output"
+    );
+
+    Ok(())
 }
 
 fn make_archive(
@@ -5864,7 +6007,13 @@ impl LinkCommand {
                 command.arg(invocation_mode.format_arg("--gc-sections"));
             }
 
-            command.args(&linker_args.args);
+            for arg in &linker_args.args {
+                if arg.contains("$DYNAMIC_LINKER") {
+                    command.arg(arg.replace("$DYNAMIC_LINKER", dynamic_linker_path(cross_arch)));
+                } else {
+                    command.arg(arg);
+                }
+            }
 
             if let Some(malfunction) = config.active_malfunction.as_ref() {
                 command.env(libwild::malfunction::ENV_NAME, malfunction);
@@ -5950,6 +6099,7 @@ impl LinkCommand {
         };
 
         if config.platform == PlatformKind::Elf
+            && (config.incremental_batches.is_empty() || !linker.is_wild())
             && !link_command.command.get_args().any(|arg| {
                 arg.to_string_lossy()
                     .split(',')
@@ -5980,11 +6130,10 @@ impl LinkCommand {
             && std::env::var("WILD_TEST_IN_MEMORY_FS").as_deref() != Ok("0")
     }
 
-    fn run_internal(
+    fn parse_args(
         &self,
-        config: &Config,
-        file_system: impl libwild::FileSystem,
-    ) -> Result<LinkerMessages> {
+        file_system: &impl libwild::FileSystem,
+    ) -> Result<(libwild::Args, Arc<Mutex<String>>)> {
         let args = self
             .command
             .get_args()
@@ -5999,10 +6148,19 @@ impl LinkCommand {
             let warnings = warnings.clone();
             Box::new(move |warning| warnings.lock().unwrap().push_str(&format!("{warning}\n")))
         });
-        parsed_args.parse(get_args, &file_system)?;
+        parsed_args.parse(get_args, file_system)?;
 
         // This call is expected to error for all but the first call.
         let _ = libwild::setup_tracing(&parsed_args);
+        Ok((parsed_args, warnings))
+    }
+
+    fn run_internal(
+        &self,
+        config: &Config,
+        file_system: impl libwild::FileSystem,
+    ) -> Result<LinkerMessages> {
+        let (parsed_args, warnings) = self.parse_args(&file_system)?;
         libwild::run_with_file_system(parsed_args, file_system)
             .with_context(|| format!("libwild reported error. Rerun command(s):\n{self}"))?;
 
@@ -6365,6 +6523,10 @@ impl LinkCommand {
 
     /// Returns whether we can skip invoking the linker.
     fn can_skip(&self) -> bool {
+        if !self.config.incremental_batches.is_empty() {
+            return false;
+        }
+
         if self.linker.is_wild() || self.config.driver_mode == Some(DriverMode::SaveDirResponse) {
             return false;
         }
@@ -9234,16 +9396,29 @@ where
         .map(|exp| (exp.name.as_str(), exp))
         .collect::<HashMap<_, _>>();
 
+    let mut source_file = String::new();
+
     for sym in symbols {
         let Ok(name) = sym.name() else {
             continue;
         };
+
+        if sym.kind() == object::SymbolKind::File {
+            source_file = name.to_owned();
+        }
 
         let exp = missing.remove(name);
 
         let Some(exp) = exp else {
             continue;
         };
+
+        if let Some(expected) = &exp.assertions.source_file {
+            ensure!(
+                &source_file == expected,
+                "Expected symbol `{name}` to have source file `{expected}`, got `{source_file}`"
+            );
+        }
 
         let address = symbol_address(obj, &sym)?;
 
@@ -10241,11 +10416,540 @@ fn prepare_expected_instructions(config: &mut Config, cross_arch: Option<Archite
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalBatch {
+    name: String,
+    replacements: Vec<FilenameArgumentPair>,
+    expected_exit: Option<i32>,
+    errors: Vec<ErrorMatcher>,
+    assertions: Assertions,
+}
+
+impl IncrementalBatch {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            replacements: Vec::new(),
+            expected_exit: None,
+            errors: Vec::new(),
+            assertions: Assertions::default(),
+        }
+    }
+}
+
+fn parse_incremental_directive(
+    batches: &mut Vec<IncrementalBatch>,
+    directive: &str,
+    arg: &str,
+) -> Result {
+    if directive == "IncrementalBatch" {
+        ensure!(!arg.is_empty(), "IncrementalBatch requires a name");
+
+        ensure!(
+            !batches.iter().any(|b| b.name == arg),
+            "Duplicate incremental batch `{arg}`"
+        );
+
+        batches.push(IncrementalBatch::new(arg));
+        return Ok(());
+    }
+
+    if batches.is_empty() {
+        batches.push(IncrementalBatch::new("initial-update"));
+    }
+
+    let batch = batches.last_mut().unwrap();
+
+    match directive {
+        "Incremental" => {
+            let (source, args) = arg.split_once(':').unwrap_or((arg, ""));
+            ensure!(!source.is_empty(), "Incremental requires a source filename");
+
+            ensure!(
+                !batch
+                    .replacements
+                    .iter()
+                    .any(|r| r.path == Path::new(source)),
+                "Duplicate replacement `{source}` in batch `{}`",
+                batch.name
+            );
+
+            batch.replacements.push(FilenameArgumentPair::new(
+                Path::new(source),
+                ArgumentSet::parse(args),
+            ));
+        }
+
+        "IncrementalExpectSym" => batch
+            .assertions
+            .expected_symtab_entries
+            .push(ExpectedSymtabEntry::parse(arg)?),
+        "IncrementalNoSym" => {
+            batch.assertions.no_sym.insert(arg.to_owned());
+        }
+
+        "IncrementalExpectExit" => {
+            ensure!(
+                batch.errors.is_empty() && batch.expected_exit.is_none(),
+                "Conflicting incremental exit/error expectations"
+            );
+
+            let code: i32 = arg.parse()?;
+
+            ensure!(
+                (0..=255).contains(&code),
+                "Incremental exit code must be between 0 and 255"
+            );
+
+            batch.expected_exit = Some(code);
+        }
+
+        "IncrementalExpectError" => {
+            ensure!(
+                batch.expected_exit.is_none(),
+                "Conflicting incremental exit/error expectations"
+            );
+
+            batch.errors.push(ErrorMatcher::new(arg)?);
+        }
+
+        _ => bail!("Unknown incremental directive `{directive}`"),
+    }
+
+    Ok(())
+}
+
+fn run_incremental(
+    program: &ProgramInputs,
+    config: &Config,
+    cross_arch: Option<Architecture>,
+) -> Result {
+    ensure!(
+        config.platform == PlatformKind::Elf && config.arch == Architecture::X86_64,
+        "Incremental directives require ELF/x86-64"
+    );
+
+    let mut link_config = config.clone();
+    link_config.test_hard_links = false;
+
+    ensure!(
+        matches!(config.linker_driver, LinkerDriver::Direct(_))
+            && config.driver_mode.is_none()
+            && link_config.can_use_wild_in_process()
+            && config.auto_add_objects
+            && config.remove_sections.is_empty()
+            && config.run_dyn_sym.is_none()
+            && !config.test_relink_after_run
+            && !config.assertions.requires_metrics(),
+        "Incremental directives require a direct in-process link without other specialised link modes or layout metrics"
+    );
+
+    ensure!(
+        !config.should_diff,
+        "Incremental tests require DiffEnabled:false because updated layout metadata is unavailable"
+    );
+
+    ensure!(
+        config
+            .available_linkers
+            .iter()
+            .any(|l| l.is_wild() && config.is_linker_enabled(l)),
+        "Incremental tests require Wild"
+    );
+
+    let plans = plan_incremental_batches(program, config)?;
+
+    let inputs = program.build_inputs(&Linker::Wild, config, cross_arch)?;
+
+    let shared_objects = inputs
+        .iter()
+        .filter(|input| input.path.extension().is_some_and(|ext| ext == "so"))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let backup_dir = tempfile::tempdir_in(config.build_dir())?;
+    let mut restore = RestoreInputs { files: Vec::new() };
+    let mut accepted = BTreeMap::new();
+
+    for index in plans.iter().flat_map(|plan| plan.keys()) {
+        if accepted.contains_key(index) {
+            continue;
+        }
+
+        let target = &inputs[*index].path;
+
+        ensure!(
+            !restore.files.iter().any(|(path, _)| path == target),
+            "Multiple direct inputs use `{}`",
+            target.display()
+        );
+
+        let saved = backup_dir.path().join(format!("{index}.o"));
+        std::fs::copy(target, &saved)?;
+        restore.files.push((target.clone(), saved.clone()));
+        accepted.insert(*index, saved);
+    }
+
+    let output = Linker::Wild.output_path(program.name(), config);
+    let mut args = config.linker_args.clone();
+    args.args
+        .extend(config.wild_extra_linker_args.args.iter().cloned());
+    args.args.push("--no-fork".to_owned());
+
+    let command = LinkCommand::new(
+        &Linker::Wild,
+        &inputs,
+        &output,
+        &args,
+        config,
+        cross_arch,
+        true,
+    )?;
+
+    let (args, warnings) = command.parse_args(&OsFileSystem)?;
+    let linker = libwild::Linker::new();
+    let mut session = linker.run_incremental_with_options(&args, config.incremental_options)?;
+
+    let mut programs = config
+        .available_linkers
+        .iter()
+        .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
+        .map(|linker| {
+            Ok(Program {
+                link_output: linker.link(program.name(), &inputs, config, cross_arch)?,
+                assertions: &config.assertions,
+                shared_objects: shared_objects.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    programs.push(Program {
+        link_output: LinkOutput {
+            binary: output,
+            command,
+            linker_used: Linker::Wild,
+            messages: LinkerMessages {
+                stdout: String::new(),
+                stderr: warnings.lock().unwrap().clone(),
+            },
+        },
+        assertions: &config.assertions,
+        shared_objects: shared_objects.clone(),
+    });
+
+    check_programs(config, &programs, cross_arch, EXIT_SUCCESS)
+        .context("Initial incremental link")?;
+
+    let mut runner = IncrementalBatchRunner {
+        program,
+        config,
+        cross_arch,
+        inputs: &inputs,
+        programs,
+    };
+
+    for (batch_index, (batch, plan)) in config.incremental_batches.iter().zip(&plans).enumerate() {
+        runner
+            .run_batch(&mut session, batch_index, batch, plan)
+            .with_context(|| format!("Incremental batch `{}`", batch.name))?;
+    }
+
+    restore.restore()?;
+    Ok(())
+}
+
+fn plan_incremental_batches(
+    program: &ProgramInputs,
+    config: &Config,
+) -> Result<Vec<BTreeMap<usize, FilenameArgumentPair>>> {
+    let mut sources = vec![(
+        0,
+        FilenameArgumentPair::new(&program.source_file, ArgumentSet::empty()),
+    )];
+
+    let mut input_index = 1;
+
+    for step in &config.build_steps {
+        if let BuildStep::Input(dep) = step {
+            ensure!(
+                matches!(
+                    dep.input_type,
+                    InputType::Object
+                        | InputType::Archive
+                        | InputType::ThinArchive
+                        | InputType::BsdArchive
+                        | InputType::SharedObject
+                ),
+                "Incremental directives support object, archive and shared-library inputs only"
+            );
+
+            if dep.input_type == InputType::Object
+                && dep.auto_add
+                && let [file] = dep.files.as_slice()
+            {
+                sources.push((input_index, file.clone()));
+            }
+
+            input_index += 1;
+        }
+    }
+
+    for (_, source) in &mut sources {
+        source.path = config
+            .source_path(source.path.to_str().context("Non-UTF-8 source")?)
+            .canonicalize()?;
+    }
+
+    config
+        .incremental_batches
+        .iter()
+        .enumerate()
+        .map(|(index, batch)| {
+            ensure!(
+                batch.errors.is_empty() || index + 1 == config.incremental_batches.len(),
+                "IncrementalExpectError must be in the final batch"
+            );
+
+            ensure!(
+                !batch.replacements.is_empty(),
+                "Empty incremental batch `{}`",
+                batch.name
+            );
+
+            let mut plan = BTreeMap::new();
+
+            for replacement in &batch.replacements {
+                let path = config
+                    .source_path(replacement.path.to_str().context("Non-UTF-8 source")?)
+                    .canonicalize()?;
+
+                let mut matches = sources.iter().filter(|(_, source)| source.path == path);
+
+                let (index, original) = matches.next().with_context(|| {
+                    format!(
+                        "Incremental source `{}` is not a direct object input",
+                        replacement.path.display()
+                    )
+                })?;
+
+                ensure!(
+                    matches.next().is_none(),
+                    "Ambiguous incremental source `{}`",
+                    replacement.path.display()
+                );
+
+                ensure!(
+                    matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("c" | "cc" | "s" | "S")
+                    ),
+                    "Incremental recompilation only supports C, C++ and assembly sources"
+                );
+
+                let mut file = original.clone();
+                file.args.args.extend(replacement.args.args.iter().cloned());
+
+                ensure!(
+                    plan.insert(*index, file).is_none(),
+                    "Duplicate object in batch `{}`",
+                    batch.name
+                );
+            }
+
+            Ok(plan)
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+struct IncrementalBatchRunner<'a, 'config> {
+    program: &'a ProgramInputs,
+    config: &'config Config,
+    cross_arch: Option<Architecture>,
+    inputs: &'a [LinkerInput],
+    programs: Vec<Program<'config>>,
+}
+
+impl IncrementalBatchRunner<'_, '_> {
+    fn run_batch(
+        &mut self,
+        session: &mut libwild::incremental::Session<'_>,
+        batch_index: usize,
+        batch: &IncrementalBatch,
+        plan: &BTreeMap<usize, FilenameArgumentPair>,
+    ) -> Result {
+        let candidates =
+            compile_incremental_replacements(self.config, self.cross_arch, batch_index, plan)?;
+        let wild = &self.programs.last().unwrap().link_output;
+        let mut original = std::fs::File::open(&wild.binary)?;
+        #[cfg(unix)]
+        let before = original.metadata()?;
+
+        let hard_link = if self.config.test_hard_links {
+            let directory = tempfile::tempdir_in(wild.binary.parent().unwrap())?;
+            std::fs::hard_link(&wild.binary, directory.path().join("previous"))?;
+            Some((directory, std::fs::read(&wild.binary)?))
+        } else {
+            None
+        };
+
+        for (index, path) in &candidates {
+            install_replacement(path, &self.inputs[*index].path)?;
+        }
+
+        let paths = plan
+            .keys()
+            .map(|index| &self.inputs[*index].path)
+            .collect::<Vec<_>>();
+
+        let result = session.update(&paths);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let after = std::fs::metadata(&wild.binary)?;
+
+            ensure!(
+                ((before.dev(), before.ino()) != (after.dev(), after.ino()))
+                    == (result.is_ok() && self.config.test_hard_links),
+                "Unexpected incremental output inode"
+            );
+        }
+
+        if let Some((_, previous)) = &hard_link {
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+
+            ensure!(
+                bytes == *previous,
+                "Incremental update modified its hard link"
+            );
+        }
+
+        if batch.errors.is_empty() {
+            result?;
+
+            for reference in self
+                .programs
+                .iter_mut()
+                .filter(|p| !p.link_output.linker_used.is_wild())
+            {
+                reference.link_output = reference.link_output.linker_used.link(
+                    self.program.name(),
+                    self.inputs,
+                    self.config,
+                    self.cross_arch,
+                )?;
+            }
+
+            for program in &self.programs {
+                batch.assertions.check(&program.link_output)?;
+            }
+
+            check_programs(
+                self.config,
+                &self.programs,
+                self.cross_arch,
+                batch.expected_exit.unwrap_or(EXIT_SUCCESS),
+            )?;
+        } else {
+            let error = result
+                .err()
+                .context("Incremental update unexpectedly succeeded")?
+                .to_string();
+
+            for matcher in &batch.errors {
+                ensure!(
+                    matcher.matches(&error),
+                    "Expected error matching `{}`, got: {error}",
+                    matcher.regex
+                );
+            }
+
+            let error = session
+                .update::<&Path>(&[])
+                .expect_err("Failed update left session usable");
+
+            ensure!(
+                error.to_string().contains("session is invalid"),
+                "Unexpected error from invalid session: {error:?}"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+fn compile_incremental_replacements(
+    config: &Config,
+    cross_arch: Option<Architecture>,
+    batch_index: usize,
+    plan: &BTreeMap<usize, FilenameArgumentPair>,
+) -> Result<BTreeMap<usize, PathBuf>> {
+    let mut candidates = BTreeMap::new();
+
+    for (index, file) in plan {
+        let directory = config
+            .build_dir()
+            .join("incremental")
+            .join(batch_index.to_string())
+            .join(index.to_string());
+
+        std::fs::create_dir_all(&directory)?;
+
+        let object = build_obj_in_dir(
+            file,
+            &config.config_for_deps(),
+            &Linker::Wild,
+            InputType::Object,
+            cross_arch,
+            &directory,
+        )?;
+
+        candidates.insert(*index, object.path);
+    }
+
+    Ok(candidates)
+}
+
+fn install_replacement(source: &Path, target: &Path) -> Result {
+    let temporary =
+        tempfile::NamedTempFile::new_in(target.parent().context("Input has no parent directory")?)?;
+    std::fs::copy(source, temporary.path())?;
+    temporary.persist(target)?;
+    Ok(())
+}
+
+struct RestoreInputs {
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl RestoreInputs {
+    fn restore(&mut self) -> Result {
+        while let Some((target, saved)) = self.files.last() {
+            std::fs::rename(saved, target)?;
+            self.files.pop();
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for RestoreInputs {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 fn run_with_config(
     program_inputs: &ProgramInputs,
     config: &Config,
     cross_arch: Option<Architecture>,
 ) -> Result {
+    if !config.incremental_batches.is_empty() {
+        return run_incremental(program_inputs, config, cross_arch);
+    }
+
     let programs = config
         .available_linkers
         .iter()
@@ -10274,12 +10978,21 @@ fn run_with_config(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    check_programs(config, &programs, cross_arch, EXIT_SUCCESS)
+}
+
+fn check_programs(
+    config: &Config,
+    programs: &[Program<'_>],
+    cross_arch: Option<Architecture>,
+    expected_exit: i32,
+) -> Result {
     if config.expect_stdout.is_empty() {
-        check_unexpected_linker_output(&programs, "stdout", |messages| &messages.stdout)?;
+        check_unexpected_linker_output(programs, "stdout", |messages| &messages.stdout)?;
     }
 
     if config.expect_stderr.is_empty() {
-        check_unexpected_linker_output(&programs, "stderr", |messages| &messages.stderr)?;
+        check_unexpected_linker_output(programs, "stderr", |messages| &messages.stderr)?;
     }
 
     // If we expect an error, then don't try to diff or run the output.
@@ -10290,14 +11003,14 @@ fn run_with_config(
     let start = Instant::now();
 
     if config.should_diff || config.should_run {
-        for program in &programs {
+        for program in programs {
             if !program.link_output.binary.exists() {
                 bail!("Linker failed to write binary. {program}");
             }
         }
     }
 
-    for program in &programs {
+    for program in programs {
         program
             .assertions
             .check(&program.link_output)
@@ -10308,15 +11021,12 @@ fn run_with_config(
     // DT_PPC64_GLINK emission and section alignment aren't matched yet), so we validate that
     // binaries link and run, but don't byte-compare them. Drop this carve-out as parity lands.
     if config.test_config.run_all_diffs && config.arch != Architecture::Ppc64 {
-        diff_shared_objects(config, &programs)?;
-        diff_executables(config, &programs)?;
+        diff_shared_objects(config, programs)?;
+        diff_executables(config, programs)?;
     }
 
     if should_print_timing() {
-        println!(
-            "{program_inputs}-{config} diff took {} ms",
-            start.elapsed().as_millis()
-        );
+        println!("{config} diff took {} ms", start.elapsed().as_millis());
     }
 
     for program in programs {
@@ -10328,7 +11038,7 @@ fn run_with_config(
                 if config.platform == PlatformKind::Wasm {
                     program
                         .link_output
-                        .run(cross_arch)
+                        .run_with_exit(cross_arch, expected_exit)
                         .with_context(|| format!("Failed to run program. {program}"))?;
                 } else if cross_arch.is_none() && !is_musl_used() {
                     // As we are loading the library directly into our process, our binary cannot be
@@ -10346,7 +11056,7 @@ fn run_with_config(
             } else {
                 program
                     .link_output
-                    .run(cross_arch)
+                    .run_with_exit(cross_arch, expected_exit)
                     .with_context(|| format!("Failed to run program. {program}"))?;
             }
         } else if config.run_dyn_sym.is_some() {

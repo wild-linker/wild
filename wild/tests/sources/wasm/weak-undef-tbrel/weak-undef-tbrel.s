@@ -1,4 +1,8 @@
 //#DoesNotContain: env
+// Wild names the stub for an undefined weak function after the symbol, `wasm-ld`
+// `undefined_weak:{symbol}`.
+//#DiffIgnore:wasm.name.function.extra.optional
+//#DiffIgnore:wasm.name.function.missing.undefined_weak:optional
 
     .functype    optional () -> ()
     .weak    optional

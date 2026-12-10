@@ -712,12 +712,9 @@ pub(crate) trait Platform:
         Ok(())
     }
 
-    /// Called once per object after space has been allocated for its loaded sections.
-    /// Implementations should allocate anything that depends on which sections are still loaded.
     fn finalise_object_sizes<'data>(
         _object: &mut layout::ObjectLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
-        _args: &Self::Args,
     ) {
     }
 
@@ -958,7 +955,7 @@ pub(crate) trait Platform:
 
     /// Called when a section is loaded (not GCed). Implementations should process any exception
     /// frame data related to the loaded section. Space shouldn't be allocated here, since the
-    /// section might later be dropped (e.g. by ICF). Do that from `finalise_object_sizes` instead.
+    /// section might later be dropped (e.g. by ICF).
     fn non_empty_section_loaded<'data, 'scope, A: Arch<Platform = Self>>(
         _object: &mut layout::ObjectLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
@@ -1681,6 +1678,10 @@ pub(crate) trait SectionHeader: std::fmt::Debug + Send + Sync + 'static {
     fn relocation_target(&self) -> Option<object::SectionIndex> {
         None
     }
+
+    fn link_order_target(&self) -> Option<object::SectionIndex> {
+        None
+    }
 }
 
 pub(crate) trait SectionType:
@@ -1756,6 +1757,10 @@ pub(crate) trait Symbol: std::fmt::Debug + Copy + Send + Sync + 'static {
         false
     }
 
+    fn is_file_symbol(&self) -> bool {
+        false
+    }
+
     fn is_func(&self) -> bool;
 
     fn is_ifunc(&self) -> bool {
@@ -1775,6 +1780,7 @@ pub(crate) trait Symbol: std::fmt::Debug + Copy + Send + Sync + 'static {
 pub(crate) struct CommonSymbol {
     pub(crate) size: u64,
     pub(crate) part_id: PartId,
+    pub(crate) alignment: Alignment,
 }
 
 pub(crate) trait Relocation: Send + Sync + Copy + 'static {

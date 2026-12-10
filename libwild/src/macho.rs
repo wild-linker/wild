@@ -909,7 +909,8 @@ impl platform::Symbol for SymtabEntry {
         };
         Some(platform::CommonSymbol {
             size: alignment.align_up(self.n_value.get(LE)),
-            part_id: output_section_id::COMMON.part_id_with_alignment::<MachO>(alignment),
+            part_id: output_section_id::COMMON.regular_part_id::<MachO>(alignment),
+            alignment,
         })
     }
 
@@ -1468,7 +1469,6 @@ impl platform::Platform for MachO {
     fn finalise_object_sizes<'data>(
         _object: &mut crate::layout::ObjectLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
-        _args: &Self::Args,
     ) {
     }
 

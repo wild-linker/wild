@@ -191,7 +191,7 @@ fn should_skip_mold_test_by_toml(path: &Path) -> bool {
     }
 
     if let Some(skip_list) = load_skip_tests_config()
-        && skip_list.contains(&file_name.to_string())
+        && skip_list.iter().any(|name| name == file_name)
     {
         return true;
     }

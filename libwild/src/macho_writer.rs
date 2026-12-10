@@ -236,7 +236,7 @@ fn write_prelude<'data>(
     layout.merged_strings.for_each(|section_id, merged| {
         if merged.len() > 0 {
             let buffer =
-                buffers.get_mut(section_id.part_id_with_alignment::<MachO>(crate::alignment::MIN));
+                buffers.get_mut(section_id.regular_part_id::<MachO>(crate::alignment::MIN));
             crate::string_merging::write_merged_strings_to_buffer(merged, buffer);
         }
     });

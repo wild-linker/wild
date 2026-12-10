@@ -354,6 +354,10 @@ impl LoadedPlugin {
             );
         }
 
+        if args.should_output_partial_object {
+            bail!("Linker plugins are not supported with relocatable (-r) links");
+        }
+
         let lib = PluginLibrary::open(plugin_path)?;
 
         timing_phase!("Initialise linker plugin");

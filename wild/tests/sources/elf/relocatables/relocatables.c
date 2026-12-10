@@ -17,6 +17,7 @@
 //#DiffEnabled:false
 //#ExpectSection:.text._start
 //#ExpectSection:.rela.text._start
+//#TestOutputIsInput:true
 
 #include "../common/runtime.h"
 

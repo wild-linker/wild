@@ -938,7 +938,7 @@ fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
             if max_align > leader.alignment && leader.output_section_id.is_regular::<Elf<C>>() {
                 symbol_db.section_part_ids[leader.input_section_id.as_usize()] = leader
                     .output_section_id
-                    .part_id_with_alignment::<Elf<C>>(max_align);
+                    .regular_part_id::<Elf<C>>(max_align);
             }
         }
     }

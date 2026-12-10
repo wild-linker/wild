@@ -329,6 +329,8 @@ const DEFAULT_FLAGS: &[&str] = &[
 ];
 const DEFAULT_SHORT_FLAGS: &[&str] = &[];
 
+const DEFAULT_Z_FLAGS: &[&str] = &["separate-loadable-segments"];
+
 pub(crate) const LDEMULATION_ENV: &str = "LDEMULATION";
 
 #[derive(Debug, Default)]
@@ -1076,7 +1078,9 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             },
         )
         .execute(|args, _modifier_stack, value| {
-            args.warn_unsupported(&(format!("-z {value}")))?;
+            if !DEFAULT_Z_FLAGS.contains(&value) {
+                args.warn_unsupported(&(format!("-z {value}")))?;
+            }
             Ok(())
         });
 

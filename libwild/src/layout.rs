@@ -111,11 +111,16 @@ use std::sync::atomic;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 
+/// Adds unowned capacity at the end of existing output section parts before assigning addresses.
+pub(crate) type ReserveCapacity<'a, P> =
+    dyn FnMut(&OutputSections<P>, &mut OutputSectionPartMap<u64>) -> Result + Send + 'a;
+
 pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
     mut symbol_db: SymbolDb<'data, A::Platform>,
     mut per_symbol_flags: PerSymbolFlags,
     mut groups: Vec<ResolvedGroup<'data, A::Platform>>,
     output_sections: OutputSections<'data, P>,
+    reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<Layout<'data, A::Platform>> {
     timing_phase!("Layout");
 
@@ -222,6 +227,7 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
                 thunk_layout_builder,
                 symbol_info_printer,
                 has_icf_folded,
+                reserve_capacity,
             )
         },
         || P::compute_layout_metadata(&dynamic_symbol_definitions, &finalise_sizes_ext),
@@ -328,6 +334,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
     thunk_layout_builder: Option<ThunkLayoutBuilder>,
     mut symbol_info_printer: SymbolInfoPrinter,
     has_icf_folded: bool,
+    reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<AddressLayout<'data, P>> {
     let atomic_per_symbol_flags = per_symbol_flags.borrow_atomic();
 
@@ -402,6 +409,10 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &finalise_sizes_resources,
         partial_link_plan.as_ref(),
     )?;
+
+    if let Some(reserve_capacity) = reserve_capacity {
+        reserve_capacity(&output_sections, &mut section_part_sizes)?;
+    }
 
     tracing::trace!(
         "Output order:\n{}",
@@ -1315,6 +1326,18 @@ pub(crate) struct SymbolResolutions<P: Platform> {
 }
 
 impl<P: Platform> SymbolResolutions<P> {
+    pub(crate) fn replace(
+        &mut self,
+        symbol_id: SymbolId,
+        resolution: Option<Resolution<P>>,
+    ) -> Option<Resolution<P>> {
+        std::mem::replace(&mut self.resolutions[symbol_id.as_usize()], resolution)
+    }
+
+    pub(crate) fn extend(&mut self, resolutions: impl IntoIterator<Item = Option<Resolution<P>>>) {
+        self.resolutions.extend(resolutions);
+    }
+
     pub(crate) fn get(&self, symbol_id: SymbolId) -> Option<&Resolution<P>> {
         self.resolutions[symbol_id.as_usize()].as_ref()
     }
@@ -1381,9 +1404,13 @@ pub(crate) fn object_symbol_value<'data, P: Platform>(
 }
 
 impl SectionResolution {
+    pub(crate) fn at(address: u64) -> Self {
+        Self { address }
+    }
+
     /// Returns a resolution for a section that we didn't load, or for which we don't have an
     /// address (e.g. string-merge sections).
-    fn none() -> SectionResolution {
+    pub(crate) fn none() -> SectionResolution {
         SectionResolution { address: u64::MAX }
     }
 
@@ -1398,15 +1425,14 @@ impl SectionResolution {
     /// Converts to a resolution compatible with what's used for symbols.
     pub(crate) fn full_resolution<P: Platform>(self) -> Option<Resolution<P>> {
         let address = self.address()?;
-        Some(Resolution {
-            raw_value: address,
-            dynamic_symbol_index: None,
-            flags: ValueFlags::empty(),
-            format_specific: Default::default(),
-        })
+        Some(Resolution::new(address, ValueFlags::empty()))
     }
 }
 
+// The large variant is Object. It doesn't matter that it's a lot larger than the others because
+// it's also the most common, so there's not actually much wasted space. Note that we can't use
+// expect here because the warning doesn't occur on all builds (e.g. wasm).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum FileLayoutState<'data, P: Platform> {
     Prelude(PreludeLayoutState<'data, P>),
     Object(ObjectLayoutState<'data, P>),
@@ -1645,6 +1671,9 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
                     gc_unit,
                 )));
         } else if let Some(common_symbol) = local_symbol.as_common() {
+            let common_symbol = resources
+                .symbol_db
+                .merged_common_symbol(symbol_id, common_symbol);
             common.allocate(common_symbol.part_id, common_symbol.size);
         }
 
@@ -1920,13 +1949,17 @@ impl<'data, P: Platform> CommonGroupState<'data, P> {
         self.mem_sizes.increment(part_id, size);
     }
 
+    /// Returns the number of bytes allocated so far in this group for `part_id`.
+    pub(crate) fn allocated(&self, part_id: PartId) -> u64 {
+        self.mem_sizes.get(part_id)
+    }
+
+    /// Gives back `size` bytes that were allocated for `part_id` but that we won't use.
     pub(crate) fn deallocate(&mut self, part_id: PartId, size: u64) {
-        let current = self.mem_sizes.get_mut(part_id);
-        debug_assert!(
-            *current >= size,
-            "Attempted to deallocate {size} bytes from part {part_id} with only {current} allocated"
-        );
-        *current -= size;
+        let allocated = self.mem_sizes.get_mut(part_id);
+        *allocated = allocated
+            .checked_sub(size)
+            .expect("Deallocated more than was allocated");
     }
 
     fn store_section_attributes(
@@ -1962,6 +1995,9 @@ pub(crate) struct ObjectLayoutState<'data, P: Platform> {
 
     /// Info about each of our sections. Indexed the same as the sections in the input object.
     pub(crate) sections: Vec<SectionSlot>,
+
+    /// (linked-to section, `SHF_LINK_ORDER` section) pairs, sorted by linked-to section.
+    link_order_dependents: Vec<(SectionIndex, SectionIndex)>,
 
     /// Mapping from sections to their corresponding relocation section.
     pub(crate) relocations: P::RelocationSections,
@@ -3915,7 +3951,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         {
             // Allocate space to store the identity of the linker in the .comment section.
             common.allocate(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -4012,7 +4048,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 common.allocate(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }
@@ -4412,7 +4448,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             && let Some(comment_section_id) = P::COMMENT_SECTION_ID
         {
             memory_offsets.increment(
-                comment_section_id.part_id_with_alignment::<P>(alignment::MIN),
+                comment_section_id.regular_part_id::<P>(alignment::MIN),
                 self.identity.len() as u64,
             );
         }
@@ -4420,7 +4456,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
         resources.merged_strings.for_each(|section_id, merged| {
             if merged.len() > 0 {
                 memory_offsets.increment(
-                    section_id.part_id_with_alignment::<P>(alignment::MIN),
+                    section_id.regular_part_id::<P>(alignment::MIN),
                     merged.len(),
                 );
             }
@@ -4936,6 +4972,7 @@ fn new_object_layout_state<P: Platform>(
         object: input_state.common.object,
         section_groups: input_state.section_groups,
         sections: input_state.sections,
+        link_order_dependents: Vec::new(),
         relocations: input_state.relocations,
         format_specific: P::new_object_layout_state_ext(input_state.format_specific),
         section_relax_deltas: RelaxDeltaMap::new(),
@@ -4984,14 +5021,17 @@ pub(crate) fn export_symbols_mode<P: Platform>(
     symbol_db: &SymbolDb<P>,
     input: &InputRef,
 ) -> Option<ExportSymbolsMode> {
-    if symbol_db.output_kind == OutputKind::SharedObject
-        && (!input.has_archive_semantics()
-            || symbol_db.args.should_export_dynamic(input.lib_name()))
-    {
+    let may_export_automatically =
+        || !input.has_archive_semantics() || symbol_db.args.should_export_dynamic(input.lib_name());
+
+    if symbol_db.output_kind == OutputKind::SharedObject && may_export_automatically() {
         return Some(ExportSymbolsMode::All);
     }
 
-    if symbol_db.output_kind.needs_dynsym() && symbol_db.args.should_export_all_dynamic_symbols() {
+    if symbol_db.output_kind.needs_dynsym()
+        && symbol_db.args.should_export_all_dynamic_symbols()
+        && may_export_automatically()
+    {
         return Some(ExportSymbolsMode::All);
     }
 
@@ -5054,6 +5094,15 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                             resources,
                             scope,
                         );
+                    } else if !no_gc
+                        && matches!(section, SectionSlot::Unloaded(_))
+                        && let Some(linked_to) = self
+                            .object
+                            .section(object::SectionIndex(i))?
+                            .link_order_target()
+                    {
+                        self.link_order_dependents
+                            .push((linked_to, object::SectionIndex(i)));
                     }
                 }
                 SectionSlot::MergeStrings(_) => {
@@ -5088,6 +5137,9 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                 _ => (),
             }
         }
+
+        self.link_order_dependents
+            .sort_unstable_by_key(|&(linked_to, _)| linked_to.0);
 
         for frame_data_section_index in frame_section_indices {
             <A::Platform as Platform>::load_exception_frame_data::<A>(
@@ -5187,6 +5239,26 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                         )));
                 }
             });
+
+        if !self.link_order_dependents.is_empty() {
+            let start = self
+                .link_order_dependents
+                .partition_point(|&(linked_to, _)| linked_to.0 < section_index.0);
+            for &(_, dependent) in self.link_order_dependents[start..]
+                .iter()
+                .take_while(|&&(linked_to, _)| linked_to == section_index)
+            {
+                if matches!(self.sections[dependent.0], SectionSlot::Unloaded(_)) {
+                    queue
+                        .local_work
+                        .push(WorkItem::LoadGcUnit(GcLoadRequest::new(
+                            self.file_id,
+                            P::gc_unit_for_section(dependent),
+                        )));
+                }
+            }
+        }
+
         match &self.sections[section_index.0] {
             SectionSlot::Unloaded(unloaded) | SectionSlot::MustLoad(unloaded) => {
                 self.load_section::<A>(common, queue, *unloaded, section_index, resources, scope)?;
@@ -5279,6 +5351,21 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         self.load_relocation_section(common, section_index, resources)?;
 
+        // When writing a relocatable object, relocation sections are copied through like any other
+        // input section. Without GC every section gets requested, but with GC nothing else refers
+        // to a relocation section, so we need to request the one that belongs to this section.
+        if resources.symbol_db.args.should_output_partial_object()
+            && resources.symbol_db.args.should_gc_sections()
+            && let Some(rela_index) = P::relocation_section(&self.relocations, section_index)
+            && matches!(self.sections[rela_index.0], SectionSlot::Unloaded(_))
+        {
+            queue
+                .local_work
+                .push(WorkItem::LoadGcUnit(GcLoadRequest::new(
+                    self.file_id,
+                    P::gc_unit_for_section(rela_index),
+                )));
+        }
         let section_id = part_id.output_section_id::<P>();
 
         if section.size > 0 {
@@ -5355,7 +5442,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         self.allocate_loaded_sections(common, resources, output_sections);
 
-        P::finalise_object_sizes(self, common, resources.symbol_db.args);
+        P::finalise_object_sizes(self, common);
 
         Ok(())
     }
@@ -5626,6 +5713,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         )? {
             ObjectSymbolValue::Value(value) => value,
             ObjectSymbolValue::Common(common) => {
+                let common = resources.symbol_db.merged_common_symbol(symbol_id, common);
                 let offset = memory_offsets.get_mut(common.part_id);
                 let address = *offset;
                 *offset += common.size;
@@ -5798,6 +5886,10 @@ impl<'data> SymbolCopyInfo<'data> {
         let must_keep = symbol_state.contains(ValueFlags::GROUP_SIGNATURE)
             || (symbol_db.args.should_output_partial_object() && symbol_state.has_resolution())
             || symbol_db.args.emit_relocs();
+
+        if symbol_db.incremental && sym.is_file_symbol() {
+            return None;
+        }
 
         if !must_keep && symbol_db.args.discard_all() && sym.is_local() {
             return None;
@@ -6029,6 +6121,15 @@ impl<'data, P: Platform> resolution::ResolvedFile<'data, P> {
 }
 
 impl<P: Platform> Resolution<P> {
+    pub(crate) fn new(raw_value: u64, flags: ValueFlags) -> Self {
+        Self {
+            raw_value,
+            dynamic_symbol_index: None,
+            flags,
+            format_specific: Default::default(),
+        }
+    }
+
     pub(crate) fn flags(self) -> ValueFlags {
         self.flags
     }
