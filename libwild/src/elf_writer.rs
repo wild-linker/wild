@@ -3246,6 +3246,9 @@ fn apply_relocations<
         part_id: object.section_part_id(section_index, &layout.symbol_db.section_part_ids),
     };
 
+    let is_sframe =
+        section_info.part_id.output_section_id::<elf::Elf<C>>() == output_section_id::SFRAME;
+
     let mut relocation_count = 0;
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
@@ -3272,6 +3275,18 @@ fn apply_relocations<
             Some(cursor) => cursor.translate(rel.offset()),
             None => rel.offset(),
         };
+
+        // This FDE describes a copy of a function that we discarded. Writing zero makes the
+        // function start point into .sframe itself, which `sort_sframe_section` treats as a dead
+        // FDE.
+        if is_sframe
+            && elf::refers_to_discarded_comdat_copy(object.object, &object.section_groups, &rel)?
+        {
+            A::relocation_from_raw(rel.raw_type())?
+                .write_to_buffer(0, &mut out[offset_in_section as usize..])?;
+            relocation_cache.previous = Some(rel);
+            continue;
+        }
 
         modifier = apply_relocation::<C, A, R, _>(
             object,
