@@ -3931,6 +3931,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             &mut extra_sizes,
             resources.format_specific,
             resources.symbol_db.args,
+            resources.symbol_db.output_kind,
         )?;
 
         self.allocate_symbol_table_sizes(
