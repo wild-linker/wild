@@ -7814,12 +7814,18 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
 
     let section_part_id =
         state.section_part_id(section_index, &resources.symbol_db.section_part_ids);
+    let is_sframe = section_part_id.output_section_id::<Elf<C>>() == output_section_id::SFRAME;
 
     state
         .relocations(section_index)?
         .for_each({
             #[inline(always)]
             |rel| {
+                if is_sframe
+                    && refers_to_discarded_comdat_copy(state.object, &state.section_groups, &rel)?
+                {
+                    return Ok(RelocationModifier::Normal);
+                }
                 process_relocation::<C, A, _>(
                     state,
                     common,
@@ -7840,6 +7846,24 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
                 layout::section_debug::<Elf<C>>(state.object, section_index)
             )
         })
+}
+
+/// Returns whether `rel` refers to a section that we discarded because we kept another copy of its
+/// COMDAT group. The assembler writes an SFrame FDE for each copy of a COMDAT function, so .sframe
+/// can have relocations like this. We don't load anything for them, and the writer drops their
+/// FDEs.
+pub(crate) fn refers_to_discarded_comdat_copy<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
+    object: &File<'_, C>,
+    section_groups: &crate::comdat::ObjectSectionGroups,
+    rel: &R,
+) -> Result<bool> {
+    let Some(symbol_index) = rel.symbol() else {
+        return Ok(false);
+    };
+    let symbol = object.symbol(symbol_index)?;
+    Ok(object
+        .symbol_section(symbol, symbol_index)?
+        .is_some_and(|section_index| section_groups.is_discarded(section_index)))
 }
 
 pub(crate) const fn relr_bitmap_slots<C: ElfClass>() -> u64 {
