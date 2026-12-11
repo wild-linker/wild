@@ -21,6 +21,7 @@ use crate::input_data::PRELUDE_FILE_ID;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
 use crate::layout_rules::SectionRuleOutcome;
+use crate::layout_rules::SectionSort;
 use crate::linker_script::Expression;
 use crate::macho_stub_library::DefinedStubLibrary;
 use crate::output_section_id::CustomSectionDetails;
@@ -821,7 +822,7 @@ pub(crate) struct UnloadedSection {
     /// symbols. In particular, the name of the section doesn't start with a ".".
     pub(crate) start_stop_eligible: bool,
 
-    pub(crate) needs_sorting: bool,
+    pub(crate) sort: SectionSort,
 }
 
 impl UnloadedSection {
@@ -829,7 +830,7 @@ impl UnloadedSection {
         Self {
             last_frame_index: None,
             start_stop_eligible: false,
-            needs_sorting: false,
+            sort: SectionSort::None,
         }
     }
 }
@@ -850,6 +851,7 @@ pub(crate) struct ResolvedCommon<'data, P: Platform> {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptSortedSectionDetail {
     pub(crate) index: InputSectionIndex,
+    pub(crate) sort: SectionSort,
 }
 
 #[derive(Debug)]
@@ -1819,9 +1821,13 @@ fn resolve_section<'data, P: Platform>(
             must_load |= output_info.must_keep;
 
             unloaded_section = UnloadedSection::new();
-            unloaded_section.needs_sorting = Some(output_info.section_id)
-                != P::PARTIAL_SINGLETONS_ID
-                && (output_info.sorted || args.sort_sections_by_name());
+            if Some(output_info.section_id) != P::PARTIAL_SINGLETONS_ID {
+                let mut sort = output_info.sort;
+                if args.sort_sections_by_name() {
+                    sort = sort.max(SectionSort::ByName);
+                }
+                unloaded_section.sort = sort;
+            }
         }
         SectionRuleOutcome::SortedSection(output_info) => {
             part_id = output_info.section_id.part_id::<P>(alignment);
@@ -1837,6 +1843,7 @@ fn resolve_section<'data, P: Platform>(
             must_load |= output_info.must_keep;
 
             unloaded_section = UnloadedSection::new();
+            unloaded_section.sort = output_info.sort;
         }
         SectionRuleOutcome::Discard => {
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));

@@ -1033,6 +1033,16 @@ impl<'data, P: Platform> OutputSections<'data, P> {
         sid
     }
 
+    pub(crate) fn init_fini_secondary(
+        &self,
+        primary: OutputSectionId,
+        priority: u32,
+    ) -> Option<OutputSectionId> {
+        self.init_fini_by_priority
+            .get(&(primary, priority))
+            .copied()
+    }
+
     pub(crate) fn output_order(
         &self,
         output_kind: OutputKind,

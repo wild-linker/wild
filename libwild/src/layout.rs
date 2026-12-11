@@ -30,6 +30,7 @@ use crate::input_data::PRELUDE_FILE_ID;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
 use crate::layout_rules::SectionKind;
+use crate::layout_rules::SectionSort;
 use crate::linker_script::Expression;
 use crate::output_section_id;
 use crate::output_section_id::OrderEvent;
@@ -5172,21 +5173,22 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         tracing::debug!(loaded_section = %self.object.section_display_name(section_index), file = %self.input);
 
-        self.sections[section_index.0] = if unloaded.needs_sorting {
+        self.sections[section_index.0] = if unloaded.sort == SectionSort::None {
+            common.allocate(
+                part_id,
+                section.capacity(part_id, resources.output_sections),
+            );
+            SectionSlot::Loaded(section)
+        } else {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
+                sort: unloaded.sort,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
                 address: 0,
                 section,
             })
-        } else {
-            common.allocate(
-                part_id,
-                section.capacity(part_id, resources.output_sections),
-            );
-            SectionSlot::Loaded(section)
         };
 
         common.store_section_attributes(part_id, header, resources.output_sections);
@@ -7738,10 +7740,21 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
                         let part_id =
                             obj.section_part_id(sorted_section.index.into(), section_part_ids);
                         let capacity = sec.section.capacity(part_id, output_sections);
+                        let section_name = obj
+                            .object
+                            .section_name(sorted_section.index.into())
+                            .unwrap_or_default();
+                        let sort = sorted_section.sort;
+                        let input = &obj.input;
+                        let archive_member_name = if sort == SectionSort::ByNameAndArchiveMember {
+                            input
+                                .entry
+                                .map_or_default(|entry| entry.identifier.as_slice())
+                        } else {
+                            &[]
+                        };
                         sections_out.push((
-                            obj.object
-                                .section_name(sorted_section.index.into())
-                                .unwrap_or_default(),
+                            (section_name, archive_member_name),
                             InputSortedSection {
                                 file_id: obj.file_id,
                                 section_index: sorted_section.index,
