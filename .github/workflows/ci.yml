@@ -242,6 +242,11 @@ jobs:
           version: '48.0.0'
       - run: cargo test --features wasm -- wasm
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+      - name: Test LLVM LTO
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+        env:
+          WILD_VERIFY_PLATFORM_REQUIREMENTS: 1
+        run: cargo test -p wild-linker --features llvm-lto --test integration_tests -- wasm32/llvm
 
   macho-test:
     name: Test Mach-O (AArch64)
