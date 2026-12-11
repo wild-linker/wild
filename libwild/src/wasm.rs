@@ -2694,6 +2694,9 @@ impl<'data> WasmObjectLayoutInput<'data> {
                         .context("Wasm function index overflow")?;
                     index_map.function_indices.push(output_function_index);
                 }
+                ImportResolution::ResolvedTag { .. } => {
+                    bail!("function import resolved as tag");
+                }
                 ImportResolution::ResolvedGlobal { .. }
                 | ImportResolution::GotMemSlot(_)
                 | ImportResolution::GotFuncSlot(_)
@@ -2764,6 +2767,9 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 ImportResolution::ResolvedFunction { .. }
                 | ImportResolution::WeakUndefStub { .. } => {
                     bail!("global import resolved as function");
+                }
+                ImportResolution::ResolvedTag { .. } => {
+                    bail!("global import resolved as tag");
                 }
             }
         }
@@ -2846,6 +2852,8 @@ enum ImportResolution {
         object_index: usize,
         local_defined_index: u32,
     },
+    /// The import was resolved to a defined tag in `object_index` at tag index `tag_index`.
+    ResolvedTag { object_index: usize, tag_index: u32 },
     /// Resolved to a linker-synthesized function or global.
     LinkerDefined(WasmLinkerSymbol),
     /// Undefined weak function absorbed into a shared `unreachable` stub.
@@ -3353,7 +3361,45 @@ fn resolve_one_import<'data>(
                 local_defined_index,
             })
         }
+        object::wasm::SYM_TYPE_EVENT => {
+            ensure!(
+                def_sym.index >= def_input.tag_imports.len() as u32,
+                "defined Wasm tag symbol index {} is within import range",
+                def_sym.index
+            );
+            let import_ty = input
+                .types
+                .get(tag_type(input, sym.index)?.func_type_idx as usize)
+                .context("Wasm tag type out of range")?;
+            let def_ty = def_input
+                .types
+                .get(tag_type(def_input, def_sym.index)?.func_type_idx as usize)
+                .context("Wasm defined tag type out of range")?;
+            if import_ty != def_ty {
+                return Err(type_mismatch_error(
+                    "Tag", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
+                ));
+            }
+            Ok(ImportResolution::ResolvedTag {
+                object_index: def_obj_idx,
+                tag_index: def_sym.index,
+            })
+        }
         _ => Ok(ImportResolution::Unresolved),
+    }
+}
+
+/// Type of a tag in the object's combined imported + defined tag index space.
+fn tag_type(input: &WasmObjectLayoutInput<'_>, index: u32) -> Result<wasmparser::TagType> {
+    let index = index as usize;
+    if let Some(import) = input.tag_imports.get(index) {
+        Ok(import.ty)
+    } else {
+        input
+            .tags
+            .get(index - input.tag_imports.len())
+            .copied()
+            .context("Wasm tag definition index out of range")
     }
 }
 
@@ -5412,19 +5458,6 @@ fn layout_tags<'data>(
     file_indices: &HashMap<crate::input_data::FileId, usize>,
 ) -> Result<(Vec<wasm_encoder::TagType>, Vec<OutputImport<'data>>)> {
     timing_phase!("Build per-object Wasm tag maps");
-    let tag_type =
-        |input: &WasmObjectLayoutInput<'_>, index: usize| -> Result<wasmparser::TagType> {
-            if index < input.tag_imports.len() {
-                Ok(input.tag_imports[index].ty)
-            } else {
-                input
-                    .tags
-                    .get(index - input.tag_imports.len())
-                    .copied()
-                    .context("Wasm tag definition index out of range")
-            }
-        };
-
     let convert_tag_ty = |obj: usize, ty: wasmparser::TagType| -> Result<wasm_encoder::TagType> {
         Ok(wasm_encoder::TagType {
             kind: wasm_encoder::TagKind::Exception,
@@ -5448,33 +5481,26 @@ fn layout_tags<'data>(
     // First resolve all the tags based on symbol table.
     for (obj, input) in inputs.iter().enumerate() {
         for &symbol_offset in &input.tag_symbol_indices {
-            let sym = &input.symbols[symbol_offset];
-            let symbol_id = input.symbol_id_range.offset_to_id(symbol_offset);
-            let def_id = symbol_db.definition(symbol_id);
-            if let Some(&def_obj) = file_indices.get(&symbol_db.file_id_for_symbol(def_id)) {
-                let def_input = &inputs[def_obj];
-                let def_sym = &def_input.symbols[def_input.symbol_id_range.id_to_offset(def_id)];
-                ensure!(
-                    def_sym.kind == object::wasm::SYM_TYPE_EVENT,
-                    "Wasm tag symbol type mismatch"
-                );
-                if !def_sym.is_undefined() {
-                    let local_ty = input
-                        .types
-                        .get(tag_type(input, sym.index as usize)?.func_type_idx as usize);
-                    let def_ty = def_input
-                        .types
-                        .get(tag_type(def_input, def_sym.index as usize)?.func_type_idx as usize);
-                    ensure!(local_ty == def_ty, "Wasm tag symbol type mismatch");
-
-                    let slot = targets[obj]
-                        .get_mut(sym.index as usize)
-                        .context("Wasm tag symbol index out of range")?;
-                    *slot = TagTarget {
-                        object_index: def_obj,
-                        tag_index: def_sym.index as usize,
-                    };
-                }
+            // Covers both imports and defined tags overridden by another definition.
+            if let ImportResolution::ResolvedTag {
+                object_index,
+                tag_index,
+            } = resolve_one_import(
+                symbol_offset,
+                object::wasm::SYM_TYPE_EVENT,
+                input,
+                inputs,
+                symbol_db,
+                file_indices,
+            )? {
+                let sym = &input.symbols[symbol_offset];
+                let slot = targets[obj]
+                    .get_mut(sym.index as usize)
+                    .context("Wasm tag symbol index out of range")?;
+                *slot = TagTarget {
+                    object_index,
+                    tag_index: tag_index as usize,
+                };
             }
         }
     }

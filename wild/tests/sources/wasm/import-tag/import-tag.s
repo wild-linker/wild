@@ -11,7 +11,7 @@
 //#Config:definition-mismatch:base
 //#Object: wrong-definition.s
 //#ReferenceLinkers:
-//#ExpectError: Wasm tag symbol type mismatch
+//#ExpectError: Tag type mismatch for symbol answer
 
 //#Config:import-mismatch:base
 //#Object: wrong-import.wat
