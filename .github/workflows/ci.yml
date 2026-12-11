@@ -216,9 +216,11 @@ jobs:
     name: Test Wasm (${{ matrix.container }})
     strategy:
       matrix:
-        container:
-          - ci-ubuntu-wasm-amd64
-          - ci-ubuntu-devel-wasm-amd64
+        include:
+          - container: ci-ubuntu-wasm-amd64
+            llvm-config: llvm-config
+          - container: ci-ubuntu-devel-wasm-amd64
+            llvm-config: llvm-config-23
       fail-fast: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -258,6 +260,7 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
         env:
           WILD_VERIFY_PLATFORM_REQUIREMENTS: 1
+          LLVM_CONFIG: ${{ matrix.llvm-config }}
         run: cargo test -p wild-linker --features llvm-lto --test integration_tests -- wasm32/llvm
 
   macho-test:
