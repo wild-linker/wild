@@ -70,7 +70,8 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     type Platform = Elf<C>;
     const DEFAULT_LOAD_ADDRESS: u64 = 0x10000;
 
-    const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 2;
+    const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 3;
+    const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = true;
 
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_RISCV

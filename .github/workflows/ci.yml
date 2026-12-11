@@ -62,7 +62,7 @@ jobs:
 
     container:
       # Note: when updating this image hash, update the other occurrences in this file too.
-      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
 
     steps:
       # https://github.com/actions/runner/issues/3210
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb"
+      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -147,7 +147,7 @@ jobs:
             target: powerpc64le-unknown-linux-gnu
             config: .cargo/config.toml.cross-ppc64le
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - name: Setup Wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -185,6 +185,7 @@ jobs:
         id: rust-toolchain
         with:
           targets: wasm32-wasip1
+          components: clippy
       - run: cp -f .cargo/config.toml.cross-wasm32p1 .cargo/config.toml
       - uses: Swatinem/rust-cache@v2
         id: rust-cache
@@ -204,17 +205,27 @@ jobs:
           ./smoke || status=$?
           test "$status" -eq 42
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+      - run: cargo clippy --target wasm32-wasip1
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
       # -p libwild prevents integration tests from running. they depend on
       # spawning processes, which isn't supported on wasi.
       - run: cargo test --profile ci -p libwild --target wasm32-wasip1
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
 
   wasm-test:
-    name: Test Wasm
+    name: Test Wasm (${{ matrix.container }})
+    strategy:
+      matrix:
+        include:
+          - container: ci-ubuntu-wasm-amd64
+            llvm-config: llvm-config
+          - container: ci-ubuntu-devel-wasm-amd64
+            llvm-config: llvm-config-23
+      fail-fast: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:
@@ -228,6 +239,7 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.container }}
       - uses: taiki-e/install-action@v2.90.12
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
@@ -237,8 +249,19 @@ jobs:
         uses: bytecodealliance/actions/wasmtime/setup@v1
         with:
           version: '48.0.0'
+      - name: Use the CI test config
+        run: |
+          # The Wasm images don't ship a nightly toolchain with the wasm32-wasip1 target.
+          sed 's|^rustc_channel = .*|rustc_channel = "default"|' test-config-ci.toml > "wild-wasm-test-config.toml"
+          echo "WILD_TEST_CONFIG=wild-wasm-test-config.toml" >> "$GITHUB_ENV"
       - run: cargo test --features wasm -- wasm
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+      - name: Test LLVM LTO
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+        env:
+          WILD_VERIFY_PLATFORM_REQUIREMENTS: 1
+          LLVM_CONFIG: ${{ matrix.llvm-config }}
+        run: cargo test -p wild-linker --features llvm-lto --test integration_tests -- wasm32/llvm
 
   macho-test:
     name: Test Mach-O (AArch64)
@@ -289,7 +312,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-8f31e57826ff6266886be8ba98ba7fc9a67d84fb
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:

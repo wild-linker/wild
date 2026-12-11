@@ -29,6 +29,7 @@ use crate::wasm_writer::OutputImport;
 use crate::wasm_writer::OutputImportEntity;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use indexmap::IndexMap;
 use itertools::Itertools;
 use leb128::write::unsigned_len as uleb128_size;
 use linker_utils::utils::u32_from_slice;
@@ -45,6 +46,7 @@ use wasmparser::ConstExpr;
 use wasmparser::DataKind;
 use wasmparser::DataSectionReader;
 use wasmparser::ExportSectionReader;
+use wasmparser::ExternalKind;
 use wasmparser::FuncType;
 use wasmparser::FunctionSectionReader;
 use wasmparser::GlobalSectionReader;
@@ -167,9 +169,6 @@ const TABLE_IMPORT_MODULE: &str = "env";
 /// Default static data base for linker-produced executables.
 const LINKER_MEMORY_BASE: u32 = 1024;
 
-/// Empty function body: zero locals + `end`.
-const EMPTY_FUNCTION_BODY: &[u8] = &[0x00, 0x0b];
-
 /// Undefined weak function stubs.
 const UNREACHABLE_FUNCTION_BODY: &[u8] = &[0x00, 0x00, 0x0b];
 
@@ -204,7 +203,7 @@ pub(crate) struct File<'data> {
 
     /// Entries from the `target_features` custom section, if present.
     #[debug(skip)]
-    pub(crate) target_features: Vec<WasmTargetFeature<'data>>,
+    pub(crate) target_features: Vec<object::wasm::TargetFeature<'data>>,
 
     pub(crate) num_function_imports: u32,
     pub(crate) num_global_imports: u32,
@@ -234,13 +233,6 @@ impl WasmSegmentInfo<'_> {
     fn is_tbss(self) -> bool {
         self.name == ".tbss" || self.name.starts_with(".tbss.")
     }
-}
-
-/// One entry of the Wasm tool-conventions `target_features` custom section.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WasmTargetFeature<'data> {
-    pub(crate) prefix: u8,
-    pub(crate) name: &'data str,
 }
 
 /// A single section of a Wasm module.
@@ -395,6 +387,34 @@ pub(crate) struct OutputDataSegment<'data> {
     pub(crate) shared_init: bool,
     pub(crate) zero_filled_bss: bool,
     pub(crate) chunk_range: Range<u32>,
+}
+
+impl<'data> OutputDataSegment<'data> {
+    fn new(
+        name: Option<&'data str>,
+        output_memory_offset: u32,
+        size: u32,
+        passive: bool,
+        chunk_range: Range<u32>,
+    ) -> Result<Self> {
+        Ok(Self {
+            name,
+            output_memory_index: 0,
+            output_memory_offset,
+            size,
+            encoded_output_size: crate::wasm_writer::output_data_segment_encoded_size(
+                size as usize,
+                output_memory_offset,
+                0,
+                passive,
+            )?,
+            passive,
+            tls_template: false,
+            shared_init: false,
+            zero_filled_bss: false,
+            chunk_range,
+        })
+    }
 }
 
 /// Linear memory range zero-initialized by `memory.fill` in `__wasm_init_memory`.
@@ -1114,7 +1134,7 @@ pub(crate) struct WasmNameInputs<'data> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WasmInputTargetFeature<'data> {
     pub(crate) file_id: crate::input_data::FileId,
-    pub(crate) feature: WasmTargetFeature<'data>,
+    pub(crate) feature: object::wasm::TargetFeature<'data>,
 }
 
 pub(crate) fn demangle_symbol_name(name: &str, demangle: bool) -> Cow<'_, str> {
@@ -1161,7 +1181,12 @@ pub(crate) fn wasm_symbol_name_str<'data>(
 
 /// Collect used / disallowed `target_features` entries from an iterator of `(FileId, feature)`.
 pub(crate) fn collect_target_feature_sets<'data>(
-    entries: impl IntoIterator<Item = (crate::input_data::FileId, WasmTargetFeature<'data>)>,
+    entries: impl IntoIterator<
+        Item = (
+            crate::input_data::FileId,
+            object::wasm::TargetFeature<'data>,
+        ),
+    >,
 ) -> Result<(
     HashSet<&'data str>,
     HashMap<&'data str, crate::input_data::FileId>,
@@ -1192,7 +1217,12 @@ pub(crate) fn collect_target_feature_sets<'data>(
 
 fn layout_input_target_features<'a, 'data>(
     layout_inputs: &'a [WasmObjectLayoutInput<'data>],
-) -> impl Iterator<Item = (crate::input_data::FileId, WasmTargetFeature<'data>)> + 'a {
+) -> impl Iterator<
+    Item = (
+        crate::input_data::FileId,
+        object::wasm::TargetFeature<'data>,
+    ),
+> + 'a {
     layout_inputs.iter().flat_map(|input| {
         input
             .target_features
@@ -1242,31 +1272,6 @@ fn validate_shared_memory_features(
         }
     }
     Ok(())
-}
-
-fn parse_target_features_payload<'data>(
-    data: &'data [u8],
-) -> Result<Vec<WasmTargetFeature<'data>>> {
-    let mut reader = BinaryReader::new(data, 0);
-    let count = reader
-        .read_var_u32()
-        .context("invalid target_features feature count")?;
-    let mut features = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let prefix = reader
-            .read_u8()
-            .context("truncated target_features feature prefix")?;
-        let name = reader
-            .read_string()
-            .context("invalid target_features feature name")?;
-        features.push(WasmTargetFeature { prefix, name });
-    }
-    ensure!(
-        reader.eof(),
-        "trailing bytes in target_features section after {} features",
-        features.len()
-    );
-    Ok(features)
 }
 
 impl<'data> WasmLayout<'data> {
@@ -1447,20 +1452,12 @@ pub(crate) fn tls_reloc_value(addr: WasmDataAddress, tls_base: u32, addend: i64)
     Ok(value as u32)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-enum BuiltInSegmentKind {
-    Rodata = 0,
-    Data = 1,
-    Tdata = 2,
-    Tbss = 3,
-    Bss = 4,
-}
-
-const NUM_BUILTIN_SEGMENT_KINDS: usize = 5;
-
 enum SegmentBucket<'data> {
-    BuiltIn(BuiltInSegmentKind),
+    Rodata,
+    Data,
+    Tdata,
+    Tbss,
+    Bss,
     Custom { name: &'data str },
     BssNamed { name: &'data str },
     Unmerged,
@@ -1468,6 +1465,7 @@ enum SegmentBucket<'data> {
 }
 
 struct ClassifiedInputSegment<'data> {
+    object_index: u32,
     original_index: u32,
     data: &'data [u8],
     reloc_range: Range<u32>,
@@ -1476,13 +1474,24 @@ struct ClassifiedInputSegment<'data> {
     bucket: SegmentBucket<'data>,
 }
 
-struct ObjectClassifiedSegments<'data> {
-    entries: Vec<ClassifiedInputSegment<'data>>,
-    builtin_counts: [usize; NUM_BUILTIN_SEGMENT_KINDS],
-    has_tls: bool,
-    max_tls_align: Alignment,
-    table_len: usize,
+impl<'data> ClassifiedInputSegment<'data> {
+    fn size(&self) -> Result<u32> {
+        u32::try_from(self.data.len()).context("Wasm data segment too large")
+    }
+
+    fn chunk(&self, offset_in_segment: u32) -> OutputDataChunk<'data> {
+        OutputDataChunk {
+            object_index: self.object_index,
+            data: self.data,
+            reloc_range: self.reloc_range.clone(),
+            payload_start: self.payload_start,
+            offset_in_segment,
+        }
+    }
 }
+
+type NamedSegmentGroups<'data> =
+    IndexMap<&'data str, Vec<ClassifiedInputSegment<'data>>, hashbrown::DefaultHashBuilder>;
 
 struct DataSegmentLayoutResult<'data> {
     output_segments: Vec<OutputDataSegment<'data>>,
@@ -1496,22 +1505,136 @@ struct DataSegmentLayoutResult<'data> {
     main_thread_tls: Option<u32>,
 }
 
+impl<'data> DataSegmentLayoutResult<'data> {
+    fn chunk_count(&self) -> Result<u32> {
+        u32::try_from(self.output_chunks.len()).context("Wasm data chunk overflow")
+    }
+
+    fn next_segment_index(&self) -> Result<u32> {
+        u32::try_from(self.output_segments.len()).context("Wasm data segment count overflow")
+    }
+
+    fn next_segment_index_for(
+        &self,
+        group: &[ClassifiedInputSegment<'data>],
+    ) -> Result<Option<u32>> {
+        group
+            .iter()
+            .any(|segment| !segment.data.is_empty())
+            .then(|| self.next_segment_index())
+            .transpose()
+    }
+
+    fn record_place(
+        &mut self,
+        segment: &ClassifiedInputSegment<'data>,
+        place: SegmentPlace,
+        output_segment: Option<u32>,
+    ) {
+        let object = segment.object_index as usize;
+        let index = segment.original_index as usize;
+        self.per_object_segment_places[object][index] = place;
+        self.per_object_output_segment_indices[object][index] = output_segment;
+    }
+
+    /// Places `group` contiguously and returns its start and size.
+    fn place_group(
+        &mut self,
+        group: &[ClassifiedInputSegment<'data>],
+        output_segment: Option<u32>,
+        memory_cursor: &mut u32,
+    ) -> Result<(u32, u32)> {
+        let max_align = group
+            .iter()
+            .map(|segment| segment.alignment)
+            .max()
+            .unwrap_or(crate::alignment::MIN);
+        let start = align_data_offset(max_align, *memory_cursor)?;
+        let mut size = 0u32;
+        for segment in group {
+            size = align_data_offset(segment.alignment, size)?;
+            let addr = start
+                .checked_add(size)
+                .context("Wasm output memory offset overflow")?;
+            self.record_place(segment, SegmentPlace::Active(addr), output_segment);
+            if output_segment.is_some() && !segment.data.is_empty() {
+                self.output_chunks.push(segment.chunk(size));
+            }
+            size = size
+                .checked_add(segment.size()?)
+                .context("Wasm data segment size overflow")?;
+        }
+        *memory_cursor = start
+            .checked_add(size)
+            .context("Wasm output memory offset overflow")?;
+        Ok((start, size))
+    }
+
+    fn place_active_group(
+        &mut self,
+        name: Option<&'data str>,
+        group: &[ClassifiedInputSegment<'data>],
+        shared_memory: bool,
+        memory_cursor: &mut u32,
+    ) -> Result {
+        let output_segment = self.next_segment_index_for(group)?;
+        let chunk_start = self.chunk_count()?;
+        let (start, size) = self.place_group(group, output_segment, memory_cursor)?;
+        if size > 0 {
+            let chunks = chunk_start..self.chunk_count()?;
+            self.output_segments.push(OutputDataSegment {
+                shared_init: shared_memory,
+                ..OutputDataSegment::new(name, start, size, shared_memory, chunks)?
+            });
+        }
+        Ok(())
+    }
+
+    fn place_bss_group(
+        &mut self,
+        name: &'data str,
+        group: &[ClassifiedInputSegment<'data>],
+        shared_memory: bool,
+        omit_bss: bool,
+        memory_cursor: &mut u32,
+    ) -> Result {
+        let (start, size) = self.place_group(group, None, memory_cursor)?;
+        if size == 0 {
+            return Ok(());
+        }
+        if shared_memory {
+            self.shared_bss_fills.push(MemoryFillRange {
+                offset: start,
+                len: size,
+            });
+        } else if !omit_bss {
+            self.output_segments.push(OutputDataSegment {
+                zero_filled_bss: true,
+                ..OutputDataSegment::new(Some(name), start, size, false, 0..0)?
+            });
+        }
+        Ok(())
+    }
+}
+
+fn align_data_offset(alignment: Alignment, offset: u32) -> Result<u32> {
+    u32::try_from(alignment.align_up(u64::from(offset)))
+        .context("Wasm data segment alignment overflow")
+}
+
 fn classify_object_data_segments<'data>(
+    object_index: usize,
     input: &WasmObjectLayoutInput<'data>,
     index_map: &WasmObjectIndexMap,
     merge_data_segments: bool,
-) -> Result<ObjectClassifiedSegments<'data>> {
+) -> Result<Vec<ClassifiedInputSegment<'data>>> {
+    let object_index = u32::try_from(object_index).context("too many Wasm objects")?;
     let segment_reloc_ranges =
         classify_data_reloc_ranges(&input.data_segments, &input.data_relocations);
-    let mut entries = Vec::with_capacity(input.data_segments.len());
-    let mut builtin_counts = [0usize; NUM_BUILTIN_SEGMENT_KINDS];
-    let mut has_tls = false;
-    let mut max_tls_align = crate::alignment::MIN;
-    let mut max_original_index = 0usize;
+    let mut segments = Vec::with_capacity(input.data_segments.len());
 
     for (filtered_idx, segment) in input.data_segments.iter().enumerate() {
         let original_index = data_segment_original_index(input, filtered_idx);
-        max_original_index = max_original_index.max(original_index as usize);
         let (reloc_range, payload_start) = segment_reloc_ranges
             .get(filtered_idx)
             .cloned()
@@ -1521,15 +1644,11 @@ fn classify_object_data_segments<'data>(
         let raw_name = info.map(|i| i.name).filter(|n| !n.is_empty());
 
         let bucket = if data_segment_is_tls(input, original_index) {
-            has_tls = true;
-            max_tls_align = max_tls_align.max(alignment);
-            let kind = if info.is_some_and(WasmSegmentInfo::is_tbss) && reloc_range.is_empty() {
-                BuiltInSegmentKind::Tbss
+            if info.is_some_and(WasmSegmentInfo::is_tbss) && reloc_range.is_empty() {
+                SegmentBucket::Tbss
             } else {
-                BuiltInSegmentKind::Tdata
-            };
-            builtin_counts[kind as usize] += 1;
-            SegmentBucket::BuiltIn(kind)
+                SegmentBucket::Tdata
+            }
         } else {
             match segment.kind {
                 DataKind::Passive => SegmentBucket::InputPassive { name: raw_name },
@@ -1542,25 +1661,31 @@ fn classify_object_data_segments<'data>(
                     );
                     if info.is_some_and(WasmSegmentInfo::is_bss) && reloc_range.is_empty() {
                         if merge_data_segments {
-                            builtin_counts[BuiltInSegmentKind::Bss as usize] += 1;
-                            SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss)
+                            SegmentBucket::Bss
                         } else {
                             SegmentBucket::BssNamed {
                                 name: raw_name.unwrap_or(".bss"),
                             }
                         }
-                    } else if merge_data_segments {
-                        classify_merged_active_segment(raw_name, &mut builtin_counts)
-                    } else if let Some(name) = raw_name {
-                        SegmentBucket::Custom { name }
                     } else {
-                        SegmentBucket::Unmerged
+                        match raw_name {
+                            None => SegmentBucket::Unmerged,
+                            Some(name) if !merge_data_segments => SegmentBucket::Custom { name },
+                            Some(name) if name == ".rodata" || name.starts_with(".rodata.") => {
+                                SegmentBucket::Rodata
+                            }
+                            Some(name) if name == ".data" || name.starts_with(".data.") => {
+                                SegmentBucket::Data
+                            }
+                            Some(name) => SegmentBucket::Custom { name },
+                        }
                     }
                 }
             }
         };
 
-        entries.push(ClassifiedInputSegment {
+        segments.push(ClassifiedInputSegment {
+            object_index,
             original_index,
             data: segment.data,
             reloc_range,
@@ -1570,199 +1695,7 @@ fn classify_object_data_segments<'data>(
         });
     }
 
-    let table_len = if entries.is_empty() {
-        0
-    } else {
-        max_original_index + 1
-    };
-
-    Ok(ObjectClassifiedSegments {
-        entries,
-        builtin_counts,
-        has_tls,
-        max_tls_align,
-        table_len,
-    })
-}
-
-fn classify_merged_active_segment<'data>(
-    raw_name: Option<&'data str>,
-    builtin_counts: &mut [usize; NUM_BUILTIN_SEGMENT_KINDS],
-) -> SegmentBucket<'data> {
-    let Some(name) = raw_name else {
-        return SegmentBucket::Unmerged;
-    };
-    if name == ".rodata" || name.starts_with(".rodata.") {
-        builtin_counts[BuiltInSegmentKind::Rodata as usize] += 1;
-        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata);
-    }
-    if name == ".data" || name.starts_with(".data.") {
-        builtin_counts[BuiltInSegmentKind::Data as usize] += 1;
-        return SegmentBucket::BuiltIn(BuiltInSegmentKind::Data);
-    }
-    SegmentBucket::Custom { name }
-}
-
-fn emit_merged_active_group<'data>(
-    name: Option<&'data str>,
-    group: Vec<(u32, ClassifiedInputSegment<'data>)>,
-    shared_memory: bool,
-    memory_cursor: &mut u32,
-    output_segments: &mut Vec<OutputDataSegment<'data>>,
-    output_chunks: &mut Vec<OutputDataChunk<'data>>,
-    per_object_segment_places: &mut [Vec<SegmentPlace>],
-    per_object_output_segment_indices: &mut [Vec<Option<u32>>],
-) -> Result {
-    if group.is_empty() {
-        return Ok(());
-    }
-
-    let max_align = group
-        .iter()
-        .map(|(_, item)| item.alignment)
-        .max()
-        .unwrap_or(crate::alignment::MIN);
-    *memory_cursor = u32::try_from(max_align.align_up(u64::from(*memory_cursor)))
-        .context("Wasm data segment alignment overflow")?;
-    let seg_start = *memory_cursor;
-
-    let has_bytes = group.iter().any(|(_, item)| !item.data.is_empty());
-    let output_seg_idx = has_bytes
-        .then(|| u32::try_from(output_segments.len()).context("Wasm data segment count overflow"))
-        .transpose()?;
-
-    let chunk_start = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-    let mut offset_in_seg = 0u32;
-    for (obj_idx, item) in group {
-        offset_in_seg = u32::try_from(item.alignment.align_up(u64::from(offset_in_seg)))
-            .context("Wasm data segment alignment overflow")?;
-        let addr = seg_start
-            .checked_add(offset_in_seg)
-            .context("Wasm output memory offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        if let Some(seg_idx) = output_seg_idx {
-            per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-                Some(seg_idx);
-        }
-        if !item.data.is_empty() {
-            let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: offset_in_seg,
-            });
-            offset_in_seg = offset_in_seg
-                .checked_add(len)
-                .context("Wasm data segment size overflow")?;
-        }
-    }
-
-    *memory_cursor = seg_start
-        .checked_add(offset_in_seg)
-        .context("Wasm output memory offset overflow")?;
-
-    if offset_in_seg > 0 {
-        let chunk_end = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        let passive = shared_memory;
-        let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-            offset_in_seg as usize,
-            seg_start,
-            0,
-            passive,
-        )?;
-        output_segments.push(OutputDataSegment {
-            name,
-            output_memory_index: 0,
-            output_memory_offset: seg_start,
-            size: offset_in_seg,
-            encoded_output_size,
-            passive,
-            tls_template: false,
-            shared_init: shared_memory,
-            zero_filled_bss: false,
-            chunk_range: chunk_start..chunk_end,
-        });
-    }
-
-    Ok(())
-}
-
-fn layout_bss_group<'data>(
-    name: &'data str,
-    group: Vec<(u32, ClassifiedInputSegment<'data>)>,
-    shared_memory: bool,
-    omit_bss_from_data: bool,
-    memory_cursor: &mut u32,
-    output_segments: &mut Vec<OutputDataSegment<'data>>,
-    shared_bss_fills: &mut Vec<MemoryFillRange>,
-    per_object_segment_places: &mut [Vec<SegmentPlace>],
-) -> Result {
-    if group.is_empty() {
-        return Ok(());
-    }
-
-    let max_align = group
-        .iter()
-        .map(|(_, item)| item.alignment)
-        .max()
-        .unwrap_or(crate::alignment::MIN);
-    *memory_cursor = u32::try_from(max_align.align_up(u64::from(*memory_cursor)))
-        .context("Wasm BSS alignment overflow")?;
-    let bss_start = *memory_cursor;
-
-    let mut offset_in_seg = 0u32;
-    for (obj_idx, item) in group {
-        offset_in_seg = u32::try_from(item.alignment.align_up(u64::from(offset_in_seg)))
-            .context("Wasm BSS alignment overflow")?;
-        let addr = bss_start
-            .checked_add(offset_in_seg)
-            .context("Wasm BSS offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        let len = u32::try_from(item.data.len()).context("Wasm BSS segment too large")?;
-        offset_in_seg = offset_in_seg
-            .checked_add(len)
-            .context("Wasm BSS size overflow")?;
-    }
-
-    *memory_cursor = bss_start
-        .checked_add(offset_in_seg)
-        .context("Wasm BSS offset overflow")?;
-
-    if offset_in_seg == 0 {
-        return Ok(());
-    }
-
-    if shared_memory {
-        shared_bss_fills.push(MemoryFillRange {
-            offset: bss_start,
-            len: offset_in_seg,
-        });
-    } else if !omit_bss_from_data {
-        let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-            offset_in_seg as usize,
-            bss_start,
-            0,
-            false,
-        )?;
-        output_segments.push(OutputDataSegment {
-            name: Some(name),
-            output_memory_index: 0,
-            output_memory_offset: bss_start,
-            size: offset_in_seg,
-            encoded_output_size,
-            passive: false,
-            tls_template: false,
-            shared_init: false,
-            zero_filled_bss: true,
-            chunk_range: 0..0,
-        });
-    }
-
-    Ok(())
+    Ok(segments)
 }
 
 #[derive(Clone, Copy)]
@@ -1786,366 +1719,155 @@ fn layout_data_segments<'data>(
         shared_memory_tls,
         import_memory,
     } = config;
-    let classified: Vec<ObjectClassifiedSegments<'data>> = {
+    let classified: Vec<Vec<ClassifiedInputSegment<'data>>> = {
         verbose_timing_phase!("Classify Wasm data segments");
         layout_inputs
             .par_iter()
             .zip(object_index_maps.par_iter())
-            .map(|(input, index_map)| {
-                classify_object_data_segments(input, index_map, merge_data_segments)
+            .enumerate()
+            .map(|(object_index, (input, index_map))| {
+                classify_object_data_segments(object_index, input, index_map, merge_data_segments)
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<_>>()?
     };
 
-    let mut total_builtin = [0usize; NUM_BUILTIN_SEGMENT_KINDS];
-    let mut has_tls = false;
-    let mut max_tls_align = crate::alignment::MIN;
-    let mut total_entries = 0usize;
-    let mut per_object_segment_places = Vec::with_capacity(classified.len());
-    let mut per_object_output_segment_indices = Vec::with_capacity(classified.len());
+    let mut out = DataSegmentLayoutResult {
+        output_segments: Vec::new(),
+        output_chunks: Vec::with_capacity(classified.iter().map(Vec::len).sum()),
+        shared_bss_fills: Vec::new(),
+        per_object_segment_places: Vec::with_capacity(classified.len()),
+        per_object_output_segment_indices: Vec::with_capacity(classified.len()),
+        tls_base: data_start,
+        tls_size: 0,
+        tls_align: u32::from(shared_memory_tls),
+        main_thread_tls: None,
+    };
+    let mut rodata = Vec::new();
+    let mut data = Vec::new();
+    let mut tdata = Vec::new();
+    let mut tbss = Vec::new();
+    let mut bss = Vec::new();
+    let mut custom_groups = NamedSegmentGroups::default();
+    let mut bss_named_groups = NamedSegmentGroups::default();
+    let mut unmerged = Vec::new();
+    let mut input_passive = Vec::new();
 
-    for obj in &classified {
-        for (dst, &count) in total_builtin.iter_mut().zip(&obj.builtin_counts) {
-            *dst += count;
-        }
-        has_tls |= obj.has_tls;
-        if obj.has_tls {
-            max_tls_align = max_tls_align.max(obj.max_tls_align);
-        }
-        total_entries += obj.entries.len();
-        per_object_segment_places.push(vec![SegmentPlace::Absent; obj.table_len]);
-        per_object_output_segment_indices.push(vec![None; obj.table_len]);
-    }
-
-    let mut rodata = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Rodata as usize]);
-    let mut data = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Data as usize]);
-    let mut tdata = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Tdata as usize]);
-    let mut tbss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Tbss as usize]);
-    let mut bss = Vec::with_capacity(total_builtin[BuiltInSegmentKind::Bss as usize]);
-    type ClassifiedSegmentEntry<'a> = (u32, ClassifiedInputSegment<'a>);
-    let mut custom_group_indices: HashMap<&'data str, usize> = HashMap::new();
-    let mut custom_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
-    let mut bss_named_indices: HashMap<&'data str, usize> = HashMap::new();
-    let mut bss_named_groups: Vec<(&'data str, Vec<ClassifiedSegmentEntry<'data>>)> = Vec::new();
-    let mut bss_named_count = 0usize;
-    let mut unmerged: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
-    let mut input_passive: Vec<ClassifiedSegmentEntry<'data>> = Vec::new();
-
-    for (obj_idx, obj) in classified.into_iter().enumerate() {
-        let obj_idx = u32::try_from(obj_idx).context("too many Wasm objects")?;
-        for item in obj.entries {
-            match item.bucket {
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Rodata) => rodata.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Data) => data.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Tdata) => tdata.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Tbss) => tbss.push((obj_idx, item)),
-                SegmentBucket::BuiltIn(BuiltInSegmentKind::Bss) => bss.push((obj_idx, item)),
-                SegmentBucket::Custom { name } => {
-                    if let Some(&idx) = custom_group_indices.get(name) {
-                        custom_groups[idx].1.push((obj_idx, item));
-                    } else {
-                        let idx = custom_groups.len();
-                        custom_group_indices.insert(name, idx);
-                        custom_groups.push((name, vec![(obj_idx, item)]));
-                    }
-                }
-                SegmentBucket::BssNamed { name } => {
-                    bss_named_count += 1;
-                    if let Some(&idx) = bss_named_indices.get(name) {
-                        bss_named_groups[idx].1.push((obj_idx, item));
-                    } else {
-                        let idx = bss_named_groups.len();
-                        bss_named_indices.insert(name, idx);
-                        bss_named_groups.push((name, vec![(obj_idx, item)]));
-                    }
-                }
-                SegmentBucket::Unmerged => unmerged.push((obj_idx, item)),
-                SegmentBucket::InputPassive { .. } => input_passive.push((obj_idx, item)),
-            }
+    for segments in classified {
+        let table_len = segments
+            .iter()
+            .map(|segment| segment.original_index as usize + 1)
+            .max()
+            .unwrap_or(0);
+        out.per_object_segment_places
+            .push(vec![SegmentPlace::Absent; table_len]);
+        out.per_object_output_segment_indices
+            .push(vec![None; table_len]);
+        for segment in segments {
+            let group = match segment.bucket {
+                SegmentBucket::Rodata => &mut rodata,
+                SegmentBucket::Data => &mut data,
+                SegmentBucket::Tdata => &mut tdata,
+                SegmentBucket::Tbss => &mut tbss,
+                SegmentBucket::Bss => &mut bss,
+                SegmentBucket::Custom { name } => custom_groups.entry(name).or_default(),
+                SegmentBucket::BssNamed { name } => bss_named_groups.entry(name).or_default(),
+                SegmentBucket::Unmerged => &mut unmerged,
+                SegmentBucket::InputPassive { .. } => &mut input_passive,
+            };
+            group.push(segment);
         }
     }
 
-    let omit_bss_from_data = shared_memory || !import_memory;
-    let estimated_chunks = total_entries.saturating_sub(bss.len() + bss_named_count + tbss.len());
-    let mut output_segments = Vec::new();
-    let mut output_chunks = Vec::with_capacity(estimated_chunks);
-    let mut shared_bss_fills = Vec::new();
+    let omit_bss = shared_memory || !import_memory;
 
-    emit_merged_active_group(
-        Some(".rodata"),
-        rodata,
-        shared_memory,
-        memory_cursor,
-        &mut output_segments,
-        &mut output_chunks,
-        &mut per_object_segment_places,
-        &mut per_object_output_segment_indices,
-    )?;
-    emit_merged_active_group(
-        Some(".data"),
-        data,
-        shared_memory,
-        memory_cursor,
-        &mut output_segments,
-        &mut output_chunks,
-        &mut per_object_segment_places,
-        &mut per_object_output_segment_indices,
-    )?;
+    out.place_active_group(Some(".rodata"), &rodata, shared_memory, memory_cursor)?;
+    out.place_active_group(Some(".data"), &data, shared_memory, memory_cursor)?;
     for (name, group) in custom_groups {
-        emit_merged_active_group(
-            Some(name),
-            group,
-            shared_memory,
-            memory_cursor,
-            &mut output_segments,
-            &mut output_chunks,
-            &mut per_object_segment_places,
-            &mut per_object_output_segment_indices,
-        )?;
+        out.place_active_group(Some(name), &group, shared_memory, memory_cursor)?;
+    }
+    for segment in &unmerged {
+        let group = std::slice::from_ref(segment);
+        out.place_active_group(None, group, shared_memory, memory_cursor)?;
     }
 
-    for (obj_idx, item) in unmerged {
-        *memory_cursor = u32::try_from(item.alignment.align_up(u64::from(*memory_cursor)))
-            .context("Wasm data segment alignment overflow")?;
-        let addr = *memory_cursor;
-        let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-        *memory_cursor = memory_cursor
-            .checked_add(len)
-            .context("Wasm output memory offset overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Active(addr);
-        if len > 0 {
-            let seg_idx =
-                u32::try_from(output_segments.len()).context("Wasm data segment count overflow")?;
-            per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-                Some(seg_idx);
-            let chunk_start =
-                u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: 0,
-            });
-            let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-                len as usize,
-                addr,
-                0,
-                shared_memory,
-            )?;
-            output_segments.push(OutputDataSegment {
-                name: None,
-                output_memory_index: 0,
-                output_memory_offset: addr,
-                size: len,
-                encoded_output_size,
-                passive: shared_memory,
-                tls_template: false,
-                shared_init: shared_memory,
-                zero_filled_bss: false,
-                chunk_range: chunk_start..chunk_start + 1,
-            });
-        }
-    }
-
-    let mut tls_base = data_start;
-    let mut tls_size = 0u32;
-    let mut tls_align = u32::from(shared_memory_tls);
-    let mut main_thread_tls = None;
-
-    if has_tls {
+    let max_tls_align = tdata.iter().chain(&tbss).map(|s| s.alignment).max();
+    if let Some(max_tls_align) = max_tls_align {
         if shared_memory_tls {
-            tls_align =
+            out.tls_align =
                 u32::try_from(max_tls_align.value()).context("Wasm TLS alignment overflow")?;
-            tls_base = 0;
+            out.tls_base = 0;
+
+            // Unlike other groups, empty segments are not aligned.
+            let tdata_segment = out.next_segment_index_for(&tdata)?;
+            let chunk_start = out.chunk_count()?;
             let mut tls_cursor = 0u32;
-
-            let has_tdata_bytes = tdata.iter().any(|(_, item)| !item.data.is_empty());
-            let tdata_seg_idx = has_tdata_bytes
-                .then(|| {
-                    u32::try_from(output_segments.len()).context("Wasm data segment count overflow")
-                })
-                .transpose()?;
-            let chunk_start =
-                u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-
-            for (obj_idx, item) in tdata {
-                if !item.data.is_empty() {
-                    tls_cursor = u32::try_from(item.alignment.align_up(u64::from(tls_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+            for segment in &tdata {
+                if !segment.data.is_empty() {
+                    tls_cursor = align_data_offset(segment.alignment, tls_cursor)?;
+                    out.output_chunks.push(segment.chunk(tls_cursor));
                 }
-                let offset = tls_cursor;
-                per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-                    SegmentPlace::Tls(offset);
-                if let Some(seg_idx) = tdata_seg_idx {
-                    per_object_output_segment_indices[obj_idx as usize]
-                        [item.original_index as usize] = Some(seg_idx);
-                }
-                if !item.data.is_empty() {
-                    let len =
-                        u32::try_from(item.data.len()).context("Wasm TLS segment too large")?;
-                    output_chunks.push(OutputDataChunk {
-                        object_index: obj_idx,
-                        data: item.data,
-                        reloc_range: item.reloc_range,
-                        payload_start: item.payload_start,
-                        offset_in_segment: offset,
-                    });
-                    tls_cursor = tls_cursor
-                        .checked_add(len)
-                        .context("Wasm TLS size overflow")?;
-                }
+                out.record_place(segment, SegmentPlace::Tls(tls_cursor), tdata_segment);
+                tls_cursor = tls_cursor
+                    .checked_add(segment.size()?)
+                    .context("Wasm TLS size overflow")?;
             }
-
-            let tdata_size = tls_cursor;
-            if tdata_size > 0 {
-                let chunk_end =
-                    u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-                let encoded_output_size = crate::wasm_writer::output_data_segment_encoded_size(
-                    tdata_size as usize,
-                    0,
-                    0,
-                    true,
-                )?;
-                output_segments.push(OutputDataSegment {
-                    name: Some(".tdata"),
-                    output_memory_index: 0,
-                    output_memory_offset: 0,
-                    size: tdata_size,
-                    encoded_output_size,
-                    passive: true,
+            if tls_cursor > 0 {
+                let chunks = chunk_start..out.chunk_count()?;
+                out.output_segments.push(OutputDataSegment {
                     tls_template: true,
-                    shared_init: false,
-                    zero_filled_bss: false,
-                    chunk_range: chunk_start..chunk_end,
+                    ..OutputDataSegment::new(Some(".tdata"), 0, tls_cursor, true, chunks)?
                 });
             }
 
             // Trailing .tbss is omitted from the passive template because `__wasm_init_tls`
             // zeroes `0..tls_size` with `memory.fill` before copying `.tdata`.
-            for (obj_idx, item) in tbss {
-                if !item.data.is_empty() {
-                    tls_cursor = u32::try_from(item.alignment.align_up(u64::from(tls_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+            for segment in &tbss {
+                if !segment.data.is_empty() {
+                    tls_cursor = align_data_offset(segment.alignment, tls_cursor)?;
                 }
-                let offset = tls_cursor;
-                per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-                    SegmentPlace::Tls(offset);
-                let len = u32::try_from(item.data.len()).context("Wasm TLS segment too large")?;
+                out.record_place(segment, SegmentPlace::Tls(tls_cursor), None);
                 tls_cursor = tls_cursor
-                    .checked_add(len)
+                    .checked_add(segment.size()?)
                     .context("Wasm TLS size overflow")?;
             }
 
-            tls_size = tls_cursor;
+            out.tls_size = tls_cursor;
             // The main thread exists before any code that could allocate its block runs,
             // so reserve it in static memory.
-            *memory_cursor = u32::try_from(max_tls_align.align_up(u64::from(*memory_cursor)))
-                .context("Wasm TLS alignment overflow")?;
-            main_thread_tls = Some(*memory_cursor);
+            *memory_cursor = align_data_offset(max_tls_align, *memory_cursor)?;
+            out.main_thread_tls = Some(*memory_cursor);
             *memory_cursor = memory_cursor
-                .checked_add(tls_size)
+                .checked_add(tls_cursor)
                 .context("Wasm TLS block overflow")?;
         } else {
-            *memory_cursor = u32::try_from(max_tls_align.align_up(u64::from(*memory_cursor)))
-                .context("Wasm TLS alignment overflow")?;
-            tls_base = *memory_cursor;
-            emit_merged_active_group(
-                Some(".tdata"),
-                tdata,
-                false,
-                memory_cursor,
-                &mut output_segments,
-                &mut output_chunks,
-                &mut per_object_segment_places,
-                &mut per_object_output_segment_indices,
-            )?;
-            layout_bss_group(
-                ".tbss",
-                tbss,
-                false,
-                omit_bss_from_data,
-                memory_cursor,
-                &mut output_segments,
-                &mut shared_bss_fills,
-                &mut per_object_segment_places,
-            )?;
+            *memory_cursor = align_data_offset(max_tls_align, *memory_cursor)?;
+            out.tls_base = *memory_cursor;
+            out.place_active_group(Some(".tdata"), &tdata, false, memory_cursor)?;
+            out.place_bss_group(".tbss", &tbss, false, omit_bss, memory_cursor)?;
         }
     }
 
-    layout_bss_group(
-        ".bss",
-        bss,
-        shared_memory,
-        omit_bss_from_data,
-        memory_cursor,
-        &mut output_segments,
-        &mut shared_bss_fills,
-        &mut per_object_segment_places,
-    )?;
+    out.place_bss_group(".bss", &bss, shared_memory, omit_bss, memory_cursor)?;
     for (name, group) in bss_named_groups {
-        layout_bss_group(
-            name,
-            group,
-            shared_memory,
-            omit_bss_from_data,
-            memory_cursor,
-            &mut output_segments,
-            &mut shared_bss_fills,
-            &mut per_object_segment_places,
-        )?;
+        out.place_bss_group(name, &group, shared_memory, omit_bss, memory_cursor)?;
     }
 
-    for (obj_idx, item) in input_passive {
-        let SegmentBucket::InputPassive { name } = item.bucket else {
+    for segment in &input_passive {
+        let SegmentBucket::InputPassive { name } = segment.bucket else {
             unreachable!()
         };
-        let seg_idx =
-            u32::try_from(output_segments.len()).context("Wasm data segment count overflow")?;
-        per_object_segment_places[obj_idx as usize][item.original_index as usize] =
-            SegmentPlace::Passive;
-        per_object_output_segment_indices[obj_idx as usize][item.original_index as usize] =
-            Some(seg_idx);
-        let len = u32::try_from(item.data.len()).context("Wasm data segment too large")?;
-        let chunk_start = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        if len > 0 {
-            output_chunks.push(OutputDataChunk {
-                object_index: obj_idx,
-                data: item.data,
-                reloc_range: item.reloc_range,
-                payload_start: item.payload_start,
-                offset_in_segment: 0,
-            });
+        let chunk_start = out.chunk_count()?;
+        let output_segment = out.next_segment_index()?;
+        out.record_place(segment, SegmentPlace::Passive, Some(output_segment));
+        if !segment.data.is_empty() {
+            out.output_chunks.push(segment.chunk(0));
         }
-        let chunk_end = u32::try_from(output_chunks.len()).context("Wasm data chunk overflow")?;
-        let encoded_output_size =
-            crate::wasm_writer::output_data_segment_encoded_size(len as usize, 0, 0, true)?;
-        output_segments.push(OutputDataSegment {
-            name,
-            output_memory_index: 0,
-            output_memory_offset: 0,
-            size: len,
-            encoded_output_size,
-            passive: true,
-            tls_template: false,
-            shared_init: false,
-            zero_filled_bss: false,
-            chunk_range: chunk_start..chunk_end,
-        });
+        let chunks = chunk_start..out.chunk_count()?;
+        let output = OutputDataSegment::new(name, 0, segment.size()?, true, chunks)?;
+        out.output_segments.push(output);
     }
 
-    Ok(DataSegmentLayoutResult {
-        output_segments,
-        output_chunks,
-        shared_bss_fills,
-        per_object_segment_places,
-        per_object_output_segment_indices,
-        tls_base,
-        tls_size,
-        tls_align,
-        main_thread_tls,
-    })
+    Ok(out)
 }
 
 struct DataIndexImm {
@@ -2603,7 +2325,7 @@ struct WasmObjectLayoutInput<'data> {
     symbols: &'data [WasmSymbol],
     tag_symbol_indices: Vec<usize>,
     init_funcs: &'data [object::wasm::InitFunc],
-    target_features: &'data [WasmTargetFeature<'data>],
+    target_features: &'data [object::wasm::TargetFeature<'data>],
     symbol_id_range: crate::symbol_db::SymbolIdRange,
     file_id: crate::input_data::FileId,
     defined_function_live_ordinal: Vec<u32>,
@@ -3087,17 +2809,17 @@ impl<'data> WasmObjectLayoutInput<'data> {
             .iter()
             .map(|export| {
                 let index = match export.kind {
-                    wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
+                    ExternalKind::Func | ExternalKind::FuncExact => {
                         remap_wasm_index(&index_map.function_indices, export.index, "function")?
                     }
-                    wasmparser::ExternalKind::Global => {
+                    ExternalKind::Global => {
                         remap_wasm_index(&index_map.global_indices, export.index, "global")?
                     }
-                    wasmparser::ExternalKind::Memory => {
+                    ExternalKind::Memory => {
                         remap_wasm_index(&index_map.memory_indices, export.index, "memory")?
                     }
-                    wasmparser::ExternalKind::Table => 0, // single output table
-                    wasmparser::ExternalKind::Tag => {
+                    ExternalKind::Table => 0, // single output table
+                    ExternalKind::Tag => {
                         remap_wasm_index(&index_map.tag_indices, export.index, "tag")?
                     }
                 };
@@ -3568,6 +3290,7 @@ fn resolve_one_import<'data>(
     if def_sym.is_undefined() || def_sym.kind != expected_kind {
         return Ok(ImportResolution::Unresolved);
     }
+    let sym = &input.symbols[sym_offset];
     match expected_kind {
         object::wasm::SYM_TYPE_FUNCTION => {
             ensure!(
@@ -3575,9 +3298,25 @@ fn resolve_one_import<'data>(
                 "defined Wasm function symbol index {} is within import range",
                 def_sym.index
             );
+            let local_defined_index = local_defined_function_index(def_input, def_sym)?;
+            let import_ty = input
+                .function_imports
+                .get(sym.index as usize)
+                .and_then(|import| input.types.get(import.type_index as usize))
+                .context("Wasm function import type out of range")?;
+            let def_ty = def_input
+                .module_functions
+                .get(local_defined_index as usize)
+                .and_then(|&type_index| def_input.types.get(type_index as usize))
+                .context("Wasm defined function type out of range")?;
+            if import_ty != def_ty && is_called_directly(input, sym_offset) {
+                return Err(type_mismatch_error(
+                    "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
+                ));
+            }
             Ok(ImportResolution::ResolvedFunction {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_function_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         object::wasm::SYM_TYPE_GLOBAL => {
@@ -3586,12 +3325,76 @@ fn resolve_one_import<'data>(
                 "defined Wasm global symbol index {} is within import range",
                 def_sym.index
             );
+            let local_defined_index = local_defined_global_index(def_input, def_sym)?;
+            let import_ty = input
+                .global_imports
+                .get(sym.index as usize)
+                .context("Wasm global import index out of range")?
+                .ty;
+            let def_ty = def_input
+                .globals
+                .get(local_defined_index as usize)
+                .context("Wasm defined global index out of range")?
+                .ty;
+            if import_ty.content_type != def_ty.content_type || import_ty.mutable != def_ty.mutable
+            {
+                return Err(type_mismatch_error(
+                    "Global",
+                    symbol_id,
+                    def_input,
+                    &DisplayGlobalType(def_ty),
+                    input,
+                    &DisplayGlobalType(import_ty),
+                    symbol_db,
+                ));
+            }
             Ok(ImportResolution::ResolvedGlobal {
                 object_index: def_obj_idx,
-                local_defined_index: local_defined_global_index(def_input, def_sym)?,
+                local_defined_index,
             })
         }
         _ => Ok(ImportResolution::Unresolved),
+    }
+}
+
+/// Whether live code calls the function symbol directly.
+fn is_called_directly(input: &WasmObjectLayoutInput<'_>, sym_offset: usize) -> bool {
+    input.code_relocations.iter().any(|reloc| {
+        reloc.r_type == object::wasm::R_WASM_FUNCTION_INDEX_LEB
+            && reloc.r_index as usize == sym_offset
+    })
+}
+
+#[cold]
+fn type_mismatch_error(
+    kind: &str,
+    symbol_id: crate::symbol_db::SymbolId,
+    def_input: &WasmObjectLayoutInput<'_>,
+    def_ty: &dyn std::fmt::Display,
+    input: &WasmObjectLayoutInput<'_>,
+    import_ty: &dyn std::fmt::Display,
+    symbol_db: &SymbolDb<'_, Wasm>,
+) -> crate::error::Error {
+    crate::error!(
+        "{kind} type mismatch for symbol {}, defined by\n    {} as {def_ty}\nused by\n    {} as \
+         {import_ty}",
+        symbol_db.symbol_name_for_display(symbol_id),
+        symbol_db.file(def_input.file_id),
+        symbol_db.file(input.file_id),
+    )
+}
+
+/// Formats a global type using WAT syntax, e.g. `(global (mut i32))`.
+struct DisplayGlobalType(GlobalType);
+
+impl std::fmt::Display for DisplayGlobalType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ty = self.0.content_type;
+        if self.0.mutable {
+            write!(f, "(global (mut {ty}))")
+        } else {
+            write!(f, "(global {ty})")
+        }
     }
 }
 
@@ -4817,31 +4620,28 @@ fn linker_function_body(bytes: impl Into<Cow<'static, [u8]>>) -> WasmFunctionBod
 /// `calls` is `(function_index, result_count)`. Result values are dropped so that
 /// `__wasm_call_ctors` can stay `() -> ()` even when a constructor returns a value.
 fn encode_call_sequence_body(calls: &[(u32, usize)]) -> Vec<u8> {
-    let mut bytes = vec![0x00]; // 0 locals
+    let mut func = wasm_encoder::Function::new([]);
+    let mut ins = func.instructions();
     for &(func_index, result_count) in calls {
-        bytes.push(0x10); // call
-        leb128::write::unsigned(&mut bytes, u64::from(func_index))
-            .expect("leb128 write to Vec cannot fail");
-        bytes.extend(std::iter::repeat_n(0x1a, result_count)); // drop each result
+        ins.call(func_index);
+        for _ in 0..result_count {
+            ins.drop();
+        }
     }
-    bytes.push(0x0b); // end
-    bytes
+    ins.end();
+    func.into_raw_body()
 }
 
 fn encode_command_export_wrapper_body(call_ctors: u32, original: u32, n_params: usize) -> Vec<u8> {
-    let mut bytes = vec![0x00]; // 0 locals
-    bytes.push(0x10); // call
-    leb128::write::unsigned(&mut bytes, u64::from(call_ctors))
-        .expect("leb128 write to Vec cannot fail");
-    for i in 0..n_params {
-        bytes.push(0x20); // local.get
-        leb128::write::unsigned(&mut bytes, i as u64).expect("leb128 write to Vec cannot fail");
+    let mut func = wasm_encoder::Function::new([]);
+    let mut ins = func.instructions();
+    ins.call(call_ctors);
+    for param in (0..).take(n_params) {
+        ins.local_get(param);
     }
-    bytes.push(0x10); // call
-    leb128::write::unsigned(&mut bytes, u64::from(original))
-        .expect("leb128 write to Vec cannot fail");
-    bytes.push(0x0b); // end
-    bytes
+    ins.call(original);
+    ins.end();
+    func.into_raw_body()
 }
 
 /// Like wasm-ld, wrap defined function exports when InitFuncs exist and crt / `--export` does not
@@ -4851,46 +4651,25 @@ fn should_wrap_command_exports(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     exports: &[OutputExport<'_>],
 ) -> bool {
+    const CALL_CTORS: &str = "__wasm_call_ctors";
     let call_ctors_used = layout_inputs.iter().any(|input| {
-        input.function_imports.iter().any(|imp| {
-            matches!(
-                WasmLinkerSymbol::parse(imp.name),
-                Some(WasmLinkerSymbol::CallCtors)
-            )
-        }) || input.exports.iter().any(|exp| {
-            matches!(
-                WasmLinkerSymbol::parse(exp.name),
-                Some(WasmLinkerSymbol::CallCtors)
-            )
-        })
+        let imported = input.function_imports.iter().map(|import| import.name);
+        let exported = input.exports.iter().map(|export| export.name);
+        imported.chain(exported).any(|name| name == CALL_CTORS)
     });
-    has_init_funcs && !call_ctors_used && !export_name_exists(exports, "__wasm_call_ctors")
+    has_init_funcs && !call_ctors_used && !export_name_exists(exports, CALL_CTORS)
 }
 
 fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<()> {
-    let (n_func_imports, _) = count_output_imports(layout);
-    let n_func_imports = u32::try_from(n_func_imports).context("too many Wasm function imports")?;
+    let n_func_imports =
+        u32::try_from(count_output_imports(layout).0).context("too many Wasm function imports")?;
 
-    struct PendingWrap {
-        export_index: usize,
-        original: u32,
-        type_index: u32,
-        n_params: usize,
-        export_name: String,
-    }
-
-    let mut pending = Vec::new();
-    for (export_index, export) in layout.exports.iter().enumerate() {
-        if !matches!(
-            export.kind,
-            wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact
-        ) {
-            continue;
-        }
-        if export.name == "__wasm_call_ctors" || export.name == "__wasm_init_tls" {
-            continue;
-        }
-        if export.index < n_func_imports {
+    for export in &mut layout.exports {
+        if !matches!(export.kind, ExternalKind::Func | ExternalKind::FuncExact)
+            || export.name == "__wasm_call_ctors"
+            || export.name == "__wasm_init_tls"
+            || export.index < n_func_imports
+        {
             continue;
         }
         let defined_idx = (export.index - n_func_imports) as usize;
@@ -4909,43 +4688,19 @@ fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<
             .with_context(|| format!("missing Wasm type {type_index}"))?
             .params()
             .len();
-        pending.push(PendingWrap {
-            export_index,
-            original: export.index,
-            type_index,
-            n_params,
-            export_name: export.name.to_owned(),
-        });
-    }
-
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    layout.function_type_indices.reserve(pending.len());
-    layout.function_bodies.reserve(pending.len());
-    layout.command_export_wrapper_names.reserve(pending.len());
-
-    for wrap in pending {
         let wrapper_index = n_func_imports
             .checked_add(
                 u32::try_from(layout.function_type_indices.len())
                     .context("too many Wasm functions")?,
             )
             .context("Wasm function index overflow")?;
-        layout.function_type_indices.push(wrap.type_index);
+        let body = encode_command_export_wrapper_body(call_ctors, export.index, n_params);
+        layout.function_type_indices.push(type_index);
+        layout.function_bodies.push(linker_function_body(body));
         layout
-            .function_bodies
-            .push(linker_function_body(encode_command_export_wrapper_body(
-                call_ctors,
-                wrap.original,
-                wrap.n_params,
-            )));
-        layout.command_export_wrapper_names.push((
-            wrapper_index,
-            format!("{}.command_export", wrap.export_name),
-        ));
-        layout.exports[wrap.export_index].index = wrapper_index;
+            .command_export_wrapper_names
+            .push((wrapper_index, format!("{}.command_export", export.name)));
+        export.index = wrapper_index;
     }
     Ok(())
 }
@@ -5124,7 +4879,7 @@ fn emit_linker_defined_globals(
 fn emit_linker_defined_functions(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
-    call_ctors_body: Option<Vec<u8>>,
+    init_function_calls: &[(u32, usize)],
     init_memory_flag: Option<u32>,
     tls_pointer_fixups: &[TlsPointerFixup],
     tls_got_fixups: &[TlsGotFixup],
@@ -5135,10 +4890,8 @@ fn emit_linker_defined_functions(
         let mut bodies = Vec::with_capacity(indices.num_defined_functions as usize);
         if indices.call_ctors_func.is_some() {
             type_indices.push(merged_type_index(&layout.output_types, &void_void)?);
-            bodies.push(match call_ctors_body {
-                Some(bytes) => linker_function_body(bytes),
-                None => linker_function_body(EMPTY_FUNCTION_BODY),
-            });
+            let body = encode_call_sequence_body(init_function_calls);
+            bodies.push(linker_function_body(body));
         }
         if indices.init_tls_func.is_some() || indices.init_memory_func.is_some() {
             let copies = passive_init_copies(&layout.output_data_segments)?;
@@ -5525,14 +5278,14 @@ fn export_indirect_function_table<'data>(exports: &mut Vec<OutputExport<'data>>)
         .find(|export| export.name == INDIRECT_FUNCTION_TABLE_NAME)
     {
         ensure!(
-            matches!(existing.kind, wasmparser::ExternalKind::Table) && existing.index == 0,
+            matches!(existing.kind, ExternalKind::Table) && existing.index == 0,
             "duplicate export name: {INDIRECT_FUNCTION_TABLE_NAME}"
         );
         return Ok(());
     }
     exports.push(OutputExport {
         name: INDIRECT_FUNCTION_TABLE_NAME,
-        kind: wasmparser::ExternalKind::Table,
+        kind: ExternalKind::Table,
         index: 0,
     });
     Ok(())
@@ -5545,7 +5298,7 @@ fn export_name_exists(exports: &[OutputExport<'_>], name: &str) -> bool {
 fn push_export<'data>(
     exports: &mut Vec<OutputExport<'data>>,
     name: &'data str,
-    kind: wasmparser::ExternalKind,
+    kind: ExternalKind,
     index: u32,
 ) {
     if export_name_exists(exports, name) {
@@ -5582,48 +5335,35 @@ fn lookup_defined_object_symbol<'a, 'data>(
     })
 }
 
-/// Resolved user entry function, if present among the linked objects.
-struct ResolvedEntry<'data> {
-    export_name: &'data str,
-    function_index: u32,
-}
-
 /// Find the defined user entry function (default `_start`) without exporting it yet.
 fn resolve_entry_function<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     object_index_maps: &[WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
-) -> Result<Option<ResolvedEntry<'data>>> {
+) -> Result<Option<OutputExport<'data>>> {
     let Some(entry_name_bytes) = symbol_db.entry_symbol_name() else {
         return Ok(None);
     };
-    let entry_display = String::from_utf8_lossy(entry_name_bytes);
-    let not_defined =
-        || crate::error!("entry symbol not defined (pass --no-entry to suppress): {entry_display}");
-
-    let Some(defined) =
+    let defined =
         lookup_defined_object_symbol(entry_name_bytes, layout_inputs, symbol_db, file_id_to_index)
-    else {
-        return Err(not_defined());
-    };
-    if defined.symbol.kind != object::wasm::SYM_TYPE_FUNCTION {
-        return Err(not_defined());
-    }
+            .filter(|defined| defined.symbol.kind == object::wasm::SYM_TYPE_FUNCTION)
+            .with_context(|| {
+                let name = String::from_utf8_lossy(entry_name_bytes);
+                format!("entry symbol not defined (pass --no-entry to suppress): {name}")
+            })?;
 
-    let index_map = object_index_maps
-        .get(defined.object_index)
-        .context("missing Wasm object index map for entry symbol definition")?;
-    let function_index = remap_wasm_index(
-        &index_map.function_indices,
-        defined.symbol.index,
-        "function",
-    )?;
-    let export_name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
+    let index_map = &object_index_maps[defined.object_index];
+    let name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
         .context("invalid UTF-8 in Wasm entry symbol name")?;
-    Ok(Some(ResolvedEntry {
-        export_name,
-        function_index,
+    Ok(Some(OutputExport {
+        name,
+        kind: ExternalKind::Func,
+        index: remap_wasm_index(
+            &index_map.function_indices,
+            defined.symbol.index,
+            "function",
+        )?,
     }))
 }
 
@@ -5647,11 +5387,11 @@ fn try_export_linker_defined(
 ) -> bool {
     let name = <&str>::from(known);
     if let Some(index) = indices.function_index(known) {
-        push_export(exports, name, wasmparser::ExternalKind::Func, index);
+        push_export(exports, name, ExternalKind::Func, index);
         return true;
     }
     if let Some(index) = indices.global_index(known) {
-        push_export(exports, name, wasmparser::ExternalKind::Global, index);
+        push_export(exports, name, ExternalKind::Global, index);
         return true;
     }
     false
@@ -5834,73 +5574,55 @@ fn ensure_force_exports<'data>(
     dynamic_data: &[DynamicExport<'data>],
     force_data: &[DynamicExport<'data>],
 ) -> Result<()> {
+    let ensure_not_required = |name: &str| {
+        let mut required = symbol_db.args.required_export_symbols.iter();
+        ensure!(
+            !required.any(|required| required == name),
+            "symbol exported via --export not found: {name}"
+        );
+        Ok(())
+    };
+
     for &known in &indices.requested_exports {
-        if try_export_linker_defined(exports, known, indices) {
-            continue;
-        }
-        let name = <&str>::from(known);
-        if symbol_db
-            .args
-            .required_export_symbols
-            .iter()
-            .any(|required| required == name)
-        {
-            bail!("symbol exported via --export not found: {name}");
+        if !try_export_linker_defined(exports, known, indices) {
+            ensure_not_required(known.into())?;
         }
     }
 
     for name in symbol_db.args.force_export_symbol_names() {
-        if indices
-            .requested_exports
-            .iter()
-            .any(|&sym| <&str>::from(sym) == name)
-        {
+        if WasmLinkerSymbol::parse(name).is_some() {
             continue;
         }
-        let required = symbol_db.args.required_export_symbols.contains(name);
         let Some(defined) = lookup_defined_object_symbol(
             name.as_bytes(),
             layout_inputs,
             symbol_db,
             file_id_to_index,
         ) else {
-            if required {
-                bail!("symbol exported via --export not found: {name}");
-            }
+            ensure_not_required(name)?;
             continue;
         };
 
-        let index_map = object_index_maps
-            .get(defined.object_index)
-            .context("missing Wasm object index map for --export symbol definition")?;
+        let index_map = &object_index_maps[defined.object_index];
         let export_name = core::str::from_utf8(symbol_db.symbol_name(defined.def_id)?.bytes())
             .context("invalid UTF-8 in Wasm --export symbol name")?;
-
-        match defined.symbol.kind {
-            object::wasm::SYM_TYPE_FUNCTION => {
-                let index = remap_wasm_index(
-                    &index_map.function_indices,
-                    defined.symbol.index,
-                    "function",
-                )?;
-                push_export(exports, export_name, wasmparser::ExternalKind::Func, index);
-            }
-            object::wasm::SYM_TYPE_GLOBAL => {
-                let index =
-                    remap_wasm_index(&index_map.global_indices, defined.symbol.index, "global")?;
-                push_export(
-                    exports,
-                    export_name,
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            object::wasm::SYM_TYPE_EVENT => {
-                let index = remap_wasm_index(&index_map.tag_indices, defined.symbol.index, "tag")?;
-                push_export(exports, export_name, wasmparser::ExternalKind::Tag, index);
-            }
-            object::wasm::SYM_TYPE_DATA => {
-                let index = exported_data_global_index(
+        let symbol = defined.symbol;
+        let (kind, index) = match symbol.kind {
+            object::wasm::SYM_TYPE_FUNCTION => (
+                ExternalKind::Func,
+                remap_wasm_index(&index_map.function_indices, symbol.index, "function")?,
+            ),
+            object::wasm::SYM_TYPE_GLOBAL => (
+                ExternalKind::Global,
+                remap_wasm_index(&index_map.global_indices, symbol.index, "global")?,
+            ),
+            object::wasm::SYM_TYPE_EVENT => (
+                ExternalKind::Tag,
+                remap_wasm_index(&index_map.tag_indices, symbol.index, "tag")?,
+            ),
+            object::wasm::SYM_TYPE_DATA => (
+                ExternalKind::Global,
+                exported_data_global_index(
                     indices,
                     dynamic_data,
                     force_data,
@@ -5909,20 +5631,13 @@ fn ensure_force_exports<'data>(
                 )
                 .with_context(|| {
                     format!("Wasm --export data symbol `{name}` has no address global")
-                })?;
-                push_export(
-                    exports,
-                    export_name,
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            _ => {
-                bail!(
-                    "Wasm --export of non-function/non-global symbols is not yet supported: {name}"
-                );
-            }
-        }
+                })?,
+            ),
+            _ => bail!(
+                "Wasm --export of non-function/non-global symbols is not yet supported: {name}"
+            ),
+        };
+        push_export(exports, export_name, kind, index);
     }
     Ok(())
 }
@@ -6124,37 +5839,33 @@ fn ensure_dynamic_exports<'data>(
     indices: &LinkerDefinedIndices,
     dynamic_exports: &DynamicExports<'data>,
 ) -> Result {
+    let exports = &mut layout.exports;
     if dynamic_exports.stack_pointer {
-        try_export_linker_defined(&mut layout.exports, WasmLinkerSymbol::StackPointer, indices);
+        try_export_linker_defined(exports, WasmLinkerSymbol::StackPointer, indices);
     }
     for export in &dynamic_exports.direct {
         let sym = &layout.per_object_symbols[export.object_index][export.symbol_offset];
         let index_map = &layout.object_index_maps[export.object_index];
         let (kind, index) = match sym.kind {
             object::wasm::SYM_TYPE_FUNCTION => (
-                wasmparser::ExternalKind::Func,
+                ExternalKind::Func,
                 index_map.output_function_index(export.symbol_offset, sym)?,
             ),
             object::wasm::SYM_TYPE_GLOBAL => (
-                wasmparser::ExternalKind::Global,
+                ExternalKind::Global,
                 remap_wasm_index(&index_map.global_indices, sym.index, "global")?,
             ),
             object::wasm::SYM_TYPE_EVENT => (
-                wasmparser::ExternalKind::Tag,
+                ExternalKind::Tag,
                 remap_wasm_index(&index_map.tag_indices, sym.index, "tag")?,
             ),
             other => bail!("unexpected --export-dynamic symbol kind {other:?}"),
         };
-        push_export(&mut layout.exports, export.name, kind, index);
+        push_export(exports, export.name, kind, index);
     }
     if let Some(base) = indices.dynamic_data_global_base {
-        for (i, export) in dynamic_exports.data.iter().enumerate() {
-            push_export(
-                &mut layout.exports,
-                export.name,
-                wasmparser::ExternalKind::Global,
-                base + i as u32,
-            );
+        for (index, export) in (base..).zip(&dynamic_exports.data) {
+            push_export(exports, export.name, ExternalKind::Global, index);
         }
     }
     Ok(())
@@ -6435,9 +6146,6 @@ where
 
     let init_function_calls =
         collect_sorted_init_function_calls(&layout_inputs, &layout.object_index_maps)?;
-    let call_ctors_body = indices
-        .call_ctors_func
-        .map(|_| encode_call_sequence_body(&init_function_calls));
 
     let entry = resolve_entry_function(
         &layout_inputs,
@@ -6471,12 +6179,12 @@ where
         // so inherited exports always go, whatever the flags.
         layout
             .exports
-            .retain(|export| !matches!(export.kind, wasmparser::ExternalKind::Memory));
+            .retain(|export| !matches!(export.kind, ExternalKind::Memory));
         // Exported by default; --import-memory suppresses that unless --export-memory is passed.
         if import_memory.is_none() || export_memory.is_some() {
             layout.exports.push(OutputExport {
                 name: symbol_db.args.memory_export_name(),
-                kind: wasmparser::ExternalKind::Memory,
+                kind: ExternalKind::Memory,
                 index: 0,
             });
         }
@@ -6525,22 +6233,11 @@ where
             Some(got_base) => collect_tls_got_fixups(&layout, got_mem, got_base)?,
             None => Vec::new(),
         };
-        if !tls_pointer_fixups.is_empty() {
-            indices
-                .tls_base_global
-                .context("shared-memory TLS pointer relocation is missing __tls_base")?;
-            indices
-                .init_tls_func
-                .context("shared-memory TLS pointer relocation is missing __wasm_init_tls")?;
-        }
-        if !tls_got_fixups.is_empty() {
-            indices
-                .tls_base_global
-                .context("shared-memory TLS GOT is missing __tls_base")?;
-            indices
-                .init_tls_func
-                .context("shared-memory TLS GOT is missing __wasm_init_tls")?;
-        }
+        ensure!(
+            indices.init_tls_func.is_some()
+                || (tls_pointer_fixups.is_empty() && tls_got_fixups.is_empty()),
+            "shared-memory TLS relocation is missing __wasm_init_tls"
+        );
         emit_linker_defined_globals(
             &mut layout,
             &indices,
@@ -6553,43 +6250,21 @@ where
         emit_linker_defined_functions(
             &mut layout,
             &indices,
-            call_ctors_body,
+            &init_function_calls,
             init_memory_flag,
             &tls_pointer_fixups,
             &tls_got_fixups,
         )?;
-        if let Some(entry) = entry.as_ref() {
-            push_export(
-                &mut layout.exports,
-                entry.export_name,
-                wasmparser::ExternalKind::Func,
-                entry.function_index,
-            );
+        if let Some(entry) = entry {
+            push_export(&mut layout.exports, entry.name, entry.kind, entry.index);
         }
         if layout.shared_memory_tls {
-            if let Some(index) = indices.tls_size_global {
-                push_export(
-                    &mut layout.exports,
-                    "__tls_size",
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            if let Some(index) = indices.tls_align_global {
-                push_export(
-                    &mut layout.exports,
-                    "__tls_align",
-                    wasmparser::ExternalKind::Global,
-                    index,
-                );
-            }
-            if let Some(index) = indices.init_tls_func {
-                push_export(
-                    &mut layout.exports,
-                    "__wasm_init_tls",
-                    wasmparser::ExternalKind::Func,
-                    index,
-                );
+            for known in [
+                WasmLinkerSymbol::TlsSize,
+                WasmLinkerSymbol::TlsAlign,
+                WasmLinkerSymbol::InitTls,
+            ] {
+                try_export_linker_defined(&mut layout.exports, known, &indices);
             }
         }
         ensure_force_exports(
@@ -6941,7 +6616,7 @@ fn collect_tls_got_fixups(
     got_base: u32,
 ) -> Result<Vec<TlsGotFixup>> {
     let mut fixups = Vec::new();
-    for (i, entry) in got_mem.entries.iter().enumerate() {
+    for (global, entry) in (got_base..).zip(&got_mem.entries) {
         let GotMemDef::Object {
             object_index,
             symbol_offset,
@@ -6957,9 +6632,6 @@ fn collect_tls_got_fixups(
         if !matches!(addr, WasmDataAddress::TlsOffset(_)) {
             continue;
         }
-        let global = got_base
-            .checked_add(u32::try_from(i).context("Wasm GOT.mem index out of range")?)
-            .context("Wasm global index overflow")?;
         fixups.push(TlsGotFixup {
             global,
             offset: tls_reloc_value(addr, 0, 0)? as i32,
@@ -7581,6 +7253,51 @@ impl platform::Platform for Wasm {
         kind == crate::file_kind::FileKind::WasmObject
     }
 
+    #[cfg(feature = "llvm-lto")]
+    fn maybe_init_lto<'data>(
+        args: &'data Self::Args,
+        _linker_plugin_arena: &'data colosseum::sync::Arena<crate::linker_plugins::LoadedPlugin>,
+        herd: &'data bumpalo_herd::Herd,
+    ) -> Result<Option<crate::lto::LtoBackend<'data>>> {
+        crate::lto::LtoBackend::for_wasm(args, herd).map(Some)
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    fn lto_all_symbols_read<'data, F: FileSystem>(
+        backend: &mut crate::lto::LtoBackend<'data>,
+        symbol_db: &mut SymbolDb<'data, Self>,
+        resolver: &mut crate::resolution::Resolver<'data, Self>,
+        file_loader: &mut crate::input_data::FileLoader<'data, F>,
+        per_symbol_flags: &mut crate::value_flags::PerSymbolFlags,
+        output_sections: &mut crate::output_section_id::OutputSections<'data, Self>,
+        layout_rules_builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
+    ) -> Result {
+        backend.all_symbols_read_wasm(
+            symbol_db,
+            resolver,
+            file_loader,
+            per_symbol_flags,
+            output_sections,
+            layout_rules_builder,
+        )
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    fn resolve_lto_symbols<'data, 'scope>(
+        obj: &crate::lto::LtoInput<'data>,
+        resources: &'scope crate::resolution::ResolutionResources<'data, 'scope, Self>,
+        definitions_out: &mut [SymbolId],
+        scope: &rayon::Scope<'scope>,
+    ) -> Result {
+        crate::lto::resolve_undefined_lto_symbols(
+            obj,
+            resources,
+            definitions_out,
+            scope,
+            |symbol| Self::parse_raw_symbol_name(symbol.name.bytes()),
+        )
+    }
+
     fn section_identity<'data>(
         _file: &Self::File<'data>,
         name: SectionName<'data>,
@@ -7614,7 +7331,8 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
     let mut sections: Vec<SectionHeader> = Vec::new();
     let mut segment_infos: Vec<WasmSegmentInfo<'data>> = Vec::new();
     let mut segment_addresses: Vec<u64> = Vec::new();
-    let mut target_features: Vec<WasmTargetFeature<'data>> = Vec::new();
+    let target_features: Vec<object::wasm::TargetFeature<'data>> =
+        parsed.wasm_target_features().to_vec();
     let mut standard_section_index = [None; STANDARD_SECTION_LOOKUP_LEN];
 
     for section in parsed.sections() {
@@ -7628,17 +7346,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
         };
         let id = id.0;
         let (payload_range, name_range) = section_ranges(input, &section)?;
-        if id == object::wasm::SEC_CUSTOM.0 {
-            let name = section
-                .name()
-                .map_err(|err| crate::error!("invalid Wasm section name: {err}"))?;
-            if name == object::wasm::TARGET_FEATURES_SECTION_NAME {
-                let data = section
-                    .data()
-                    .map_err(|err| crate::error!("invalid Wasm target_features section: {err}"))?;
-                target_features.extend(parse_target_features_payload(data)?);
-            }
-        } else if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_TAG.0).contains(&id) {
+        if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_TAG.0).contains(&id) {
             standard_section_index[id as usize] = Some(sections.len() as u32);
         }
 
@@ -7802,18 +7510,16 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
         for export in export_section {
             let export = export?;
             let unit = match export.kind {
-                wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
+                ExternalKind::Func | ExternalKind::FuncExact => {
                     export.index.checked_sub(file.num_function_imports).map_or(
                         WasmGcUnit::FunctionImport(export.index),
                         WasmGcUnit::DefinedFunction,
                     )
                 }
-                wasmparser::ExternalKind::Global => {
-                    export.index.checked_sub(file.num_global_imports).map_or(
-                        WasmGcUnit::GlobalImport(export.index),
-                        WasmGcUnit::DefinedGlobal,
-                    )
-                }
+                ExternalKind::Global => export.index.checked_sub(file.num_global_imports).map_or(
+                    WasmGcUnit::GlobalImport(export.index),
+                    WasmGcUnit::DefinedGlobal,
+                ),
                 _ => continue,
             };
             enqueue_wasm_gc_unit::<A>(object, unit, resources, queue, scope);
@@ -8155,7 +7861,7 @@ mod tests {
 
     fn layout_input_with_features<'data>(
         file: u32,
-        features: &'data [WasmTargetFeature<'data>],
+        features: &'data [object::wasm::TargetFeature<'data>],
     ) -> WasmObjectLayoutInput<'data> {
         WasmObjectLayoutInput {
             data: &[],
@@ -8194,7 +7900,7 @@ mod tests {
 
     fn target_feature_records<'a>(
         file: u32,
-        features: &'a [WasmTargetFeature<'a>],
+        features: &'a [object::wasm::TargetFeature<'a>],
     ) -> Vec<WasmInputTargetFeature<'a>> {
         features
             .iter()
@@ -8207,14 +7913,18 @@ mod tests {
     }
 
     fn emitted_feature_names(section: &wasm_encoder::CustomSection<'_>) -> Vec<String> {
-        let parsed = parse_target_features_payload(section.data.as_ref()).unwrap();
+        let mut module = wasm_encoder::Module::new();
+        module.section(section);
+        let bytes = module.finish();
+
+        let features = parse_wasm_module(&bytes).unwrap().target_features;
         assert!(
-            parsed
+            features
                 .iter()
                 .all(|f| f.prefix == object::wasm::FEATURE_PREFIX_USED),
             "output must only contain used (+) prefixes"
         );
-        parsed.iter().map(|f| f.name.to_owned()).collect()
+        features.iter().map(|f| f.name.to_owned()).collect()
     }
 
     #[test]
@@ -8248,20 +7958,20 @@ mod tests {
     fn target_features_deduplicates_used_features_across_objects() {
         // Both objects use sign-ext. Only the first also uses bulk-memory.
         let features_a = [
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "sign-ext",
             },
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "bulk-memory",
             },
-            WasmTargetFeature {
+            object::wasm::TargetFeature {
                 prefix: object::wasm::FEATURE_PREFIX_USED,
                 name: "sign-ext",
             },
         ];
-        let features_b = [WasmTargetFeature {
+        let features_b = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_USED,
             name: "sign-ext",
         }];
@@ -8275,11 +7985,11 @@ mod tests {
 
     #[test]
     fn target_features_errors_when_used_and_disallowed_conflict() {
-        let used = [WasmTargetFeature {
+        let used = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_USED,
             name: "atomics",
         }];
-        let disallowed = [WasmTargetFeature {
+        let disallowed = [object::wasm::TargetFeature {
             prefix: object::wasm::FEATURE_PREFIX_DISALLOWED,
             name: "atomics",
         }];
@@ -8301,7 +8011,15 @@ mod tests {
             2, b'+', 11, b'b', b'u', b'l', b'k', b'-', b'm', b'e', b'm', b'o', b'r', b'y', b'-', 7,
             b'a', b't', b'o', b'm', b'i', b'c', b's',
         ];
-        let features = parse_target_features_payload(payload).unwrap();
+        let section = wasm_encoder::CustomSection {
+            name: object::wasm::TARGET_FEATURES_SECTION_NAME.into(),
+            data: payload.into(),
+        };
+        let mut module = wasm_encoder::Module::new();
+        module.section(&section);
+
+        let bytes = module.finish();
+        let features = parse_wasm_module(&bytes).unwrap().target_features;
         assert_eq!(features.len(), 2);
         assert_eq!(features[0].prefix, object::wasm::FEATURE_PREFIX_USED);
         assert_eq!(features[0].name, "bulk-memory");

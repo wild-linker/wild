@@ -1109,7 +1109,11 @@ impl platform::Symbol for SymtabEntry {
         let output_section_id = output_section_id::BSS;
         let part_id = output_section_id.regular_part_id::<Coff>(alignment);
 
-        Some(CommonSymbol { size, part_id })
+        Some(CommonSymbol {
+            size,
+            part_id,
+            alignment,
+        })
     }
 
     fn is_undefined(&self) -> bool {

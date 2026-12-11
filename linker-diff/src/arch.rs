@@ -22,6 +22,7 @@ pub(crate) enum ArchKind {
     LoongArch64,
     Ppc64,
     RiscV32,
+    I386,
 }
 
 pub(crate) trait Class: Clone + Copy + Eq + PartialEq + Debug {
@@ -300,6 +301,9 @@ pub(crate) enum PltEntry {
     /// PLT entry then jumped to.
     DerefJmp(u64),
 
+    /// The parameter is an offset relative to the GOT base address.
+    GotRelativeJmp(i64),
+
     /// The parameter is an index into .rela.plt.
     JumpSlot(u32),
 }
@@ -322,6 +326,7 @@ impl ArchKind {
                 let e = file.endian();
                 match file.elf_header().e_machine(e) {
                     object::elf::EM_RISCV => Ok(ArchKind::RiscV32),
+                    object::elf::EM_386 => Ok(ArchKind::I386),
                     other => bail!("Unsupported ELF architecture {other}"),
                 }
             }

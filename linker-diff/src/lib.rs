@@ -41,6 +41,7 @@ mod diagnostics;
 mod eh_frame_diff;
 mod gnu_hash;
 mod header_diff;
+mod i386;
 mod init_order;
 mod loongarch64;
 mod ppc64;
@@ -359,6 +360,7 @@ impl Config {
                 .into_iter()
                 .map(ToOwned::to_owned),
             ),
+            ArchKind::I386 => {}
         }
 
         self.equiv.push((
@@ -387,9 +389,29 @@ impl Config {
                 "wasm.export.extra.__tls_size",
                 "wasm.export.extra.__tls_align",
                 "wasm.export.extra.__wasm_init_tls",
+                "wasm.name.function.extra.__wasm_init_tls",
                 // LLVM (wasm-ld) 23.1 can garbage collect __stack_pointer if unused - leading to
                 // missing 'Global' section in many test-cases.
                 "wasm.section.Global",
+                // TODO(wasm): Wild doesn't emit `producers` or debug sections yet.
+                "wasm.custom.producers",
+                "wasm.custom..debug_*",
+                // Wild names the globals that back exported data symbols, which wasm-ld leaves
+                // unnamed. The globals behind the extra exports above are named too.
+                "wasm.name.global.extra.*",
+                // wasm-ld defines `__tls_base` whenever memory is shared, Wild only when something
+                // uses it.
+                "wasm.name.global.missing.__tls_base",
+                // PIC objects read `__memory_base` and `__table_base` through globals. Wild names
+                // them after the symbol, wasm-ld `GOT.data.internal.{symbol}`.
+                "wasm.name.global.missing.GOT.data.internal.__memory_base",
+                "wasm.name.global.missing.GOT.data.internal.__table_base",
+                // Wild only creates `__wasm_call_ctors` when something references it. wasm-ld also
+                // keeps it under `--no-gc-sections` and `--export-all`.
+                "wasm.name.function.missing.__wasm_call_ctors",
+                // TODO
+                "wasm.name.global.missing.__memory_base",
+                "wasm.name.global.missing.__table_base",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
@@ -650,9 +672,10 @@ impl Report {
             if config.wild_defaults {
                 config.apply_wild_defaults_wasm();
             }
-            let wasm_binaries = file_bytes
-                .iter()
-                .map(|bytes| wasm::WasmBinary::parse(bytes))
+            let wasm_binaries = config
+                .filenames()
+                .zip(&file_bytes)
+                .map(|(path, bytes)| wasm::WasmBinary::parse(path, bytes))
                 .collect_vec();
             let paths = config.filenames().cloned().collect();
             let mut report = Report {
@@ -753,6 +776,10 @@ impl Report {
             ArchKind::RiscV32 => {
                 self.report_arch_specific_diffs::<crate::riscv::RiscV32>(objects);
                 riscv_attributes::report_diffs(self, objects);
+            }
+
+            ArchKind::I386 => {
+                self.report_arch_specific_diffs::<crate::i386::I386>(objects);
             }
         }
     }
