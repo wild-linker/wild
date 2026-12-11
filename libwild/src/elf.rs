@@ -1461,6 +1461,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         merge_target: OutputSectionId,
         output_sections: &OutputSections<'data, Elf<C>>,
         section_id: OutputSectionId,
+        should_load_headers: bool,
     ) -> Result {
         // TODO: Remove the NOTE exception. Non-alloc sections should be placed outside of program
         // segments. NOTE sections are sometimes alloc and sometimes not. Alloc NOTE sections should
@@ -1477,7 +1478,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             // address.
             ensure!(
                 section_layout.mem_offset != 0
-                    || merge_target == crate::output_section_id::FILE_HEADER,
+                    || merge_target == crate::output_section_id::FILE_HEADER
+                    || !should_load_headers,
                 "Missing memory offset for section {} present in a program segment.",
                 output_sections.section_debug(section_id),
             );
@@ -7402,21 +7404,13 @@ impl<C: ElfClass> Elf<C> {
     ) -> bool {
         let mut has_custom_phdrs = false;
         let mut has_filehdr = false;
-        let mut has_sections = false;
-        let mut has_memory_regions = false;
 
         for script in linker_scripts {
             has_custom_phdrs |= !script.program_headers.is_empty();
             has_filehdr |= script.program_headers.iter().any(|phdr| phdr.has_filehdr);
-            has_sections |= !script.ordered_sections.is_empty();
-            has_memory_regions |= !script.memory_regions.is_empty();
         }
 
-        if has_custom_phdrs {
-            has_filehdr
-        } else {
-            !(has_sections && has_memory_regions)
-        }
+        !has_custom_phdrs || has_filehdr
     }
 
     const DEFAULT_DEFS: BuiltInSectionDetails<C> = BuiltInSectionDetails {

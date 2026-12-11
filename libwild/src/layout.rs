@@ -462,17 +462,16 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
 
     P::finalise_output_section_alignments(&section_part_sizes, &mut output_sections);
 
-    let (mut section_part_layouts, mut section_layouts, mut resolved_location_counters) =
-        compute_layout_sections::<A::Platform>(
-            &group_states,
-            &section_part_sizes,
-            &output_sections,
-            &program_segments,
-            &output_order,
-            symbol_db,
-            &mut memory_regions,
-            sizeof_headers,
-        )?;
+    let mut computed = compute_layout_sections::<A::Platform>(
+        &group_states,
+        &section_part_sizes,
+        &output_sections,
+        &program_segments,
+        &output_order,
+        symbol_db,
+        &mut memory_regions,
+        sizeof_headers,
+    )?;
 
     if symbol_db.args.should_relax()
         && !symbol_db.args.should_output_partial_object()
@@ -481,8 +480,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         perform_iterative_relaxation::<A>(
             &mut group_states,
             &mut section_part_sizes,
-            &mut section_part_layouts,
-            &mut section_layouts,
+            &mut computed,
             &output_sections,
             &program_segments,
             &output_order,
@@ -490,18 +488,25 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             per_symbol_flags,
             &mut memory_regions,
             sizeof_headers,
-            &mut resolved_location_counters,
         )?;
     }
+
+    let ComputedSectionLayouts {
+        part_layouts: section_part_layouts,
+        section_layouts,
+        resolved_location_counters,
+        should_load_headers,
+    } = computed;
 
     let merged_section_layouts = merge_secondary_parts(&output_sections, &section_layouts);
 
     let Some(FileLayoutState::Prelude(internal)) =
-        &group_states.first().and_then(|g| g.files.first())
+        group_states.first_mut().and_then(|g| g.files.first_mut())
     else {
         unreachable!();
     };
-    let header_info = internal.header_info.as_ref().unwrap();
+    let header_info = internal.header_info.as_mut().unwrap();
+    header_info.should_load_headers = should_load_headers;
     let segment_layouts = compute_segment_layout::<A::Platform>(
         &section_layouts,
         &output_sections,
@@ -2096,20 +2101,13 @@ impl<'data, P: Platform> Layout<'data, P> {
         self.merged_section_layouts =
             merge_secondary_parts(&self.output_sections, &self.section_layouts);
 
-        let header_info = {
-            let header_info = &self.prelude().header_info;
-            HeaderInfo {
-                num_output_sections_with_content: header_info.num_output_sections_with_content,
-                partial_link_section_name_bytes: header_info.partial_link_section_name_bytes,
-                active_segment_ids: header_info.active_segment_ids.clone(),
-            }
-        };
+        let mut header_info = self.prelude().header_info.clone();
         self.segment_layouts = compute_segment_layout::<P>(
             &self.section_layouts,
             &self.output_sections,
             &self.output_order,
             &self.program_segments,
-            &header_info,
+            &mut header_info,
             self.args(),
             file_layout,
         )?;
@@ -2485,7 +2483,7 @@ fn compute_segment_layout<'data, P: Platform>(
     output_sections: &OutputSections<P>,
     output_order: &OutputOrder<'data>,
     program_segments: &ProgramSegments<P::ProgramSegmentDef>,
-    header_info: &HeaderInfo,
+    header_info: &mut HeaderInfo,
     args: &P::Args,
     file_layout: SegmentFileLayout,
 ) -> Result<SegmentLayouts> {
@@ -2573,6 +2571,10 @@ fn compute_segment_layout<'data, P: Platform>(
                 let section_flags = output_sections.section_flags(merge_target);
                 let section_info = output_sections.output_info(section_id);
 
+                if !header_info.should_load_headers && section_id.is_header::<P>() {
+                    continue;
+                }
+
                 if active_segments.iter().all(|s| s.is_none()) {
                     if output_order.has_custom_phdrs() || section_id.is_header::<P>() {
                         continue;
@@ -2595,6 +2597,7 @@ fn compute_segment_layout<'data, P: Platform>(
                         merge_target,
                         output_sections,
                         section_id,
+                        header_info.should_load_headers,
                     )?;
 
                     for opt_rec in &mut active_segments {
@@ -2648,6 +2651,12 @@ fn compute_segment_layout<'data, P: Platform>(
     complete.sort_by_key(|r| r.segment_id);
 
     assert_eq!(complete.len(), program_segments.len());
+    if !header_info.should_load_headers {
+        header_info.active_segment_ids.retain(|&id| {
+            program_segments.is_stack_segment(id)
+                || complete[id.as_usize()].mem_start <= complete[id.as_usize()].mem_end
+        });
+    }
     let mut tls_layout = None;
 
     let mut segments = header_info
@@ -4252,6 +4261,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                 .map_or(0, |plan| plan.section_name_bytes),
 
             active_segment_ids,
+            should_load_headers: true,
         };
 
         // Allocate space for headers based on segment and section counts.
@@ -4789,11 +4799,12 @@ impl<'data, P: Platform> EpilogueLayoutState<P> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct HeaderInfo {
     pub(crate) num_output_sections_with_content: u32,
     pub(crate) partial_link_section_name_bytes: u64,
     pub(crate) active_segment_ids: Vec<ProgramSegmentId>,
+    pub(crate) should_load_headers: bool,
 }
 
 /// Construct a new inactive instance, which means we don't yet load non-GC sections and only
@@ -6569,8 +6580,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
 fn perform_iterative_relaxation<'data, A: Arch>(
     group_states: &mut [GroupState<'data, A::Platform>],
     section_part_sizes: &mut OutputSectionPartMap<u64>,
-    section_part_layouts: &mut OutputSectionPartMap<OutputRecordLayout>,
-    section_layouts: &mut OutputSectionMap<OutputRecordLayout>,
+    computed: &mut ComputedSectionLayouts,
     output_sections: &OutputSections<'data, A::Platform>,
     program_segments: &ProgramSegments<<A::Platform as Platform>::ProgramSegmentDef>,
     output_order: &OutputOrder<'data>,
@@ -6578,7 +6588,6 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     per_symbol_flags: &PerSymbolFlags,
     memory_regions: &mut HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
-    resolved_location_counters: &mut Vec<ResolvedLocationCounter>,
 ) -> Result {
     verbose_timing_phase!("Iterative relaxation");
 
@@ -6596,7 +6605,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
 
         let (deleted, next_candidates) = relaxation_scan_pass::<A>(
             group_states,
-            section_part_layouts,
+            &computed.part_layouts,
             symbol_db,
             per_symbol_flags,
             section_part_sizes,
@@ -6630,11 +6639,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
                 .collect(),
         );
 
-        (
-            *section_part_layouts,
-            *section_layouts,
-            *resolved_location_counters,
-        ) = compute_layout_sections::<A::Platform>(
+        *computed = compute_layout_sections::<A::Platform>(
             group_states,
             section_part_sizes,
             output_sections,
@@ -6648,6 +6653,13 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     Ok(())
 }
 
+struct ComputedSectionLayouts {
+    part_layouts: OutputSectionPartMap<OutputRecordLayout>,
+    section_layouts: OutputSectionMap<OutputRecordLayout>,
+    resolved_location_counters: Vec<ResolvedLocationCounter>,
+    should_load_headers: bool,
+}
+
 fn compute_layout_sections<'data, P: Platform>(
     group_states: &[GroupState<'data, P>],
     sizes: &OutputSectionPartMap<u64>,
@@ -6657,11 +6669,7 @@ fn compute_layout_sections<'data, P: Platform>(
     symbol_db: &SymbolDb<'data, P>,
     memory_regions: &mut HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
-) -> Result<(
-    OutputSectionPartMap<OutputRecordLayout>,
-    OutputSectionMap<OutputRecordLayout>,
-    Vec<ResolvedLocationCounter>,
-)> {
+) -> Result<ComputedSectionLayouts> {
     let args = symbol_db.args;
     let segment_alignments = compute_segment_alignments::<P>(
         sizes,
@@ -6741,8 +6749,10 @@ fn compute_layout_sections<'data, P: Platform>(
         )?;
     }
     let alignment = args.loadable_segment_alignment().value();
+    let custom_layout_without_phdrs =
+        output_order.has_custom_layout() && !output_order.has_custom_phdrs();
 
-    if (output_order.custom_phdrs_include_headers() || !output_order.has_custom_phdrs())
+    if output_order.custom_phdrs_include_headers()
         && has_custom_base_address
         && base_address < sizeof_headers
     {
@@ -6750,9 +6760,13 @@ fn compute_layout_sections<'data, P: Platform>(
             "base address ({base_address:#x}) is less than the size of headers ({sizeof_headers:#x})"
         );
     }
-    let mut mem_offset = base_address;
-    let header_start_mem_offset = if output_order.custom_phdrs_include_headers()
-        || has_custom_base_address
+    let mut mem_offset = if custom_layout_without_phdrs && has_custom_base_address {
+        0
+    } else {
+        base_address
+    };
+    let header_start_mem_offset = if !custom_layout_without_phdrs
+        && (output_order.custom_phdrs_include_headers() || has_custom_base_address)
     {
         let offset_in_page = mem_offset % alignment;
         if offset_in_page >= sizeof_headers {
@@ -6767,6 +6781,8 @@ fn compute_layout_sections<'data, P: Platform>(
     } else {
         None
     };
+    let mut headers_segment_active = custom_layout_without_phdrs;
+    let mut min_alloc_vaddr: Option<u64> = None;
     let mut lma_offset = mem_offset;
     let mut nonalloc_mem_offsets: OutputSectionMap<u64> =
         OutputSectionMap::with_size(output_sections.num_sections());
@@ -6886,6 +6902,7 @@ fn compute_layout_sections<'data, P: Platform>(
                 if program_segments.is_load_segment(segment_id) {
                     current_load_segment_alignment = None;
                     current_load_segment_delta = None;
+                    headers_segment_active = false;
                 }
             }
             OrderEvent::Section(section_id) => {
@@ -6969,14 +6986,19 @@ fn compute_layout_sections<'data, P: Platform>(
                     mem_offset = offset;
                 } else if let Some(region) = region {
                     mem_offset = region.origin + region.used;
-                    if current_region != section_info.region_name && is_alloc {
-                        let segment_alignment = current_load_segment_alignment
-                            .unwrap_or_else(|| args.loadable_segment_alignment());
-                        file_offset =
-                            segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
-                        current_load_segment_delta =
-                            Some(mem_offset.saturating_sub(file_offset as u64));
-                    }
+                }
+                if is_alloc
+                    && !section_id.is_header::<P>()
+                    && (headers_segment_active
+                        || (region.is_some() && current_region != section_info.region_name))
+                {
+                    let segment_alignment = current_load_segment_alignment
+                        .unwrap_or_else(|| args.loadable_segment_alignment());
+                    file_offset =
+                        segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
+                    current_load_segment_delta =
+                        Some(mem_offset.saturating_sub(file_offset as u64));
+                    headers_segment_active = false;
                 }
                 current_region = section_info.region_name;
 
@@ -7142,6 +7164,16 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     region.used = mem_offset - region.origin;
                 }
+
+                if custom_layout_without_phdrs && !section_id.is_header::<P>() && is_alloc {
+                    let sec_layout = section_layouts.get(section_id);
+                    if sec_layout.mem_size > 0 {
+                        min_alloc_vaddr = Some(
+                            min_alloc_vaddr
+                                .map_or(sec_layout.mem_offset, |m| m.min(sec_layout.mem_offset)),
+                        );
+                    }
+                }
             }
         }
     }
@@ -7157,9 +7189,51 @@ fn compute_layout_sections<'data, P: Platform>(
         );
     }
 
+    let should_load_headers = if custom_layout_without_phdrs {
+        let header_vaddr = min_alloc_vaddr.and_then(|min_vaddr| {
+            let offset_in_page = min_vaddr % alignment;
+            (offset_in_page >= sizeof_headers).then_some(min_vaddr - offset_in_page)
+        });
+        let mapped = header_vaddr.is_some();
+        let vaddr = header_vaddr.unwrap_or(0);
+        set_header_mem_offset::<P>(
+            crate::output_section_id::FILE_HEADER,
+            vaddr,
+            &mut records_out,
+            &mut section_layouts,
+        );
+        for &header_sec in P::CUSTOM_PHDR_EXCLUDED_SECTION_IDS {
+            let offset = vaddr + section_layouts.get(header_sec).file_offset as u64;
+            set_header_mem_offset::<P>(header_sec, offset, &mut records_out, &mut section_layouts);
+        }
+        mapped
+    } else {
+        true
+    };
+
     validate_all_non_empty_sections_emitted(sizes, output_sections, output_order)?;
 
-    Ok((records_out, section_layouts, resolved_lc))
+    Ok(ComputedSectionLayouts {
+        part_layouts: records_out,
+        section_layouts,
+        resolved_location_counters: resolved_lc,
+        should_load_headers,
+    })
+}
+
+fn set_header_mem_offset<P: Platform>(
+    section_id: OutputSectionId,
+    mem_offset: u64,
+    records_out: &mut OutputSectionPartMap<OutputRecordLayout>,
+    section_layouts: &mut OutputSectionMap<OutputRecordLayout>,
+) {
+    let sec = section_layouts.get_mut(section_id);
+    sec.mem_offset = mem_offset;
+    sec.lma_offset = mem_offset;
+    let part_id = section_id.part_id_range::<P>().start;
+    let part = records_out.get_mut(part_id);
+    part.mem_offset = mem_offset;
+    part.lma_offset = mem_offset;
 }
 
 /// Checks if we've allocated space to any sections which aren't listed in our output ordering.
@@ -7544,7 +7618,11 @@ fn test_no_disallowed_overlaps() {
     let symbol_db =
         crate::symbol_db::SymbolDb::<Elf64>::new(&args, output_kind, &auxiliary, &herd).unwrap();
 
-    let (_, section_layouts, _) = compute_layout_sections::<Elf64>(
+    let ComputedSectionLayouts {
+        section_layouts,
+        should_load_headers,
+        ..
+    } = compute_layout_sections::<Elf64>(
         &[],
         &section_part_sizes,
         &output_sections,
@@ -7593,12 +7671,13 @@ fn test_no_disallowed_overlaps() {
         last_section_id = section_id;
     }
 
-    let header_info = HeaderInfo {
+    let mut header_info = HeaderInfo {
         num_output_sections_with_content: 0,
         partial_link_section_name_bytes: 0,
         active_segment_ids: (0..program_segments.len())
             .map(ProgramSegmentId::new)
             .collect(),
+        should_load_headers,
     };
 
     let mut section_index = 0;
@@ -7618,7 +7697,7 @@ fn test_no_disallowed_overlaps() {
         &output_sections,
         &output_order,
         &program_segments,
-        &header_info,
+        &mut header_info,
         &args,
         SegmentFileLayout::FromSections,
     )
