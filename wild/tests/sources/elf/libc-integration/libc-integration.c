@@ -1,8 +1,6 @@
 // This test links against libc and checks that various things work as expected.
 
 //#AbstractConfig:default
-//#DiffIgnore:.got.plt
-//#DiffIgnore:.dynamic.DT_PLTGOT
 //#DiffIgnore:.dynamic.DT_JMPREL
 //#DiffIgnore:.dynamic.DT_PLTREL
 //#DiffIgnore:section.data.alignment

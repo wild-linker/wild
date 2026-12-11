@@ -23,7 +23,7 @@
 //#Config:unsupported:default
 //#ReferenceLinkers:
 //#LinkerScript:linker-script-output-format-unsupported.ld
-//#ExpectError:elf32-i386 is not yet supported
+//#ExpectError:elf32-nonexistent is not yet supported
 //#CompArgs:-fPIE
 //#LinkArgs:-no-pie
 

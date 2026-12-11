@@ -62,7 +62,7 @@ jobs:
 
     container:
       # Note: when updating this image hash, update the other occurrences in this file too.
-      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
 
     steps:
       # https://github.com/actions/runner/issues/3210
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8"
+      image: "ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -147,7 +147,7 @@ jobs:
             target: powerpc64le-unknown-linux-gnu
             config: .cargo/config.toml.cross-ppc64le
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-cross-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-wasm-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - name: Setup Wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -223,7 +223,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
+      image: ghcr.io/wild-linker/wild/${{ matrix.container }}:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:
@@ -254,6 +254,11 @@ jobs:
           echo "WILD_TEST_CONFIG=wild-wasm-test-config.toml" >> "$GITHUB_ENV"
       - run: cargo test --features wasm -- wasm
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+      - name: Test LLVM LTO
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || steps.rust-cache.outputs.cache-hit != 'true'
+        env:
+          WILD_VERIFY_PLATFORM_REQUIREMENTS: 1
+        run: cargo test -p wild-linker --features llvm-lto --test integration_tests -- wasm32/llvm
 
   macho-test:
     name: Test Mach-O (AArch64)
@@ -304,7 +309,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
-      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-c185d85568bba6b285545998b9820e8a4fbea6a8
+      image: ghcr.io/wild-linker/wild/ci-ubuntu-amd64:sha-d4cade56dfd3d047c7f81f8e4e6e629d7c660f51
     steps:
       - uses: actions/checkout@v7
         with:

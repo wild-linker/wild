@@ -40,7 +40,6 @@
 //#Config:llvm-dynamic:default
 //#CompArgs:-C debuginfo=2
 //#DiffIgnore:.dynamic.DT_JMPREL
-//#DiffIgnore:.dynamic.DT_PLTGOT
 //#DiffIgnore:.dynamic.DT_PLTREL
 
 fn foo() {
@@ -71,7 +70,7 @@ fn main() {
     // the case of LTO, that dependency is only added once the linker plugin does its work.
     if (100_f64.log(10.0) - 2_f64).abs() > 0.0001 {
         std::process::exit(104);
-    } 
+    }
 
     std::process::exit(42);
 }

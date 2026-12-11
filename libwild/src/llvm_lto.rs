@@ -1,10 +1,10 @@
 //! Safe wrapper around our LLVM LTO C++ code.
 
 use crate::FileSystem;
+use crate::args::CommonArgs;
 use crate::args::elf::ElfArgs;
+use crate::args::wasm::WasmArgs;
 use crate::bail;
-use crate::elf::Elf;
-use crate::elf::ElfClass;
 use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
@@ -26,6 +26,7 @@ use crate::parsing::InternalSymDefInfo;
 use crate::parsing::ParsedInputObject;
 use crate::parsing::SymbolPlacement;
 use crate::platform::Args as _;
+use crate::platform::Platform;
 use crate::resolution::ResolvedFile;
 use crate::resolution::ResolvedGroup;
 use crate::resolution::Resolver;
@@ -78,6 +79,7 @@ struct Config {
     opt_level: u32,
     jobs: u32,
     relocation_model: u32,
+    format: u32,
     cpu: *const c_char,
     cache_dir: *const c_char,
     cache_policy: *const c_char,
@@ -92,6 +94,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         name: *const c_char,
+        format: u32,
         error: *mut *mut c_char,
     ) -> *mut c_void;
 
@@ -151,10 +154,16 @@ struct InputSymbol<'input> {
 }
 
 impl<'data> Input<'data> {
-    fn new(data: &'data [u8], name: &CStr) -> Result<Self> {
+    fn new(data: &'data [u8], name: &CStr, format: Format) -> Result<Self> {
         let mut error = std::ptr::null_mut();
         let raw = unsafe {
-            wild_llvm_input_create(data.as_ptr(), data.len(), name.as_ptr(), &raw mut error)
+            wild_llvm_input_create(
+                data.as_ptr(),
+                data.len(),
+                name.as_ptr(),
+                format as u32,
+                &raw mut error,
+            )
         };
 
         check_error(error)?;
@@ -238,6 +247,7 @@ impl<'data> Session<'data> {
             } else {
                 0
             },
+            format: options.format as u32,
             cpu: options.cpu.as_ptr(),
             cache_dir: options.cache_dir.as_ptr(),
             cache_policy: options.cache_policy.as_ptr(),
@@ -346,15 +356,22 @@ pub(crate) fn version() -> &'static str {
 }
 
 pub(crate) struct LlvmLto<'data> {
-    args: &'data ElfArgs,
     herd: &'data Herd,
     inputs: Vec<Option<Input<'data>>>,
     libcalls_by_target: HashMap<Vec<u8>, Vec<Vec<u8>>>,
     options: Options,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Format {
+    #[default]
+    Elf = 0,
+    Wasm = 1,
+}
+
 #[derive(Default)]
 struct Options {
+    format: Format,
     opt_level: u32,
     jobs: u32,
     cpu: CString,
@@ -363,19 +380,40 @@ struct Options {
 }
 
 impl<'data> LlvmLto<'data> {
-    pub(crate) fn new(args: &'data ElfArgs, herd: &'data Herd) -> Result<Self> {
+    pub(crate) fn for_elf(args: &ElfArgs, herd: &'data Herd) -> Result<Self> {
+        let options = args
+            .plugin_args
+            .iter()
+            .map(|option| option.to_str())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Self::new(Format::Elf, &args.common, &options, herd)
+    }
+
+    pub(crate) fn for_wasm(args: &WasmArgs, herd: &'data Herd) -> Result<Self> {
+        Self::new(Format::Wasm, &args.common, &args.lto_options, herd)
+    }
+
+    /// `lto_options` use the `--plugin-opt` spelling, e.g. `O2` or `jobs=4`.
+    fn new(
+        format: Format,
+        common: &CommonArgs,
+        lto_options: &[impl AsRef<str>],
+        herd: &'data Herd,
+    ) -> Result<Self> {
         let mut options = Options {
+            format,
             opt_level: 2,
             jobs: u32::try_from(
-                args.common
+                common
                     .num_threads
                     .map_or_else(rayon::current_num_threads, std::num::NonZeroUsize::get),
             )?,
             ..Options::default()
         };
 
-        for option in &args.plugin_args {
-            let option = option.to_str()?;
+        for option in lto_options {
+            let option = option.as_ref();
 
             if let Some(level) = option.strip_prefix('O') {
                 options.opt_level = level.parse().context("Invalid LTO optimization level")?;
@@ -402,7 +440,6 @@ impl<'data> LlvmLto<'data> {
         }
 
         Ok(Self {
-            args,
             herd,
             inputs: Vec::new(),
             libcalls_by_target: HashMap::new(),
@@ -425,7 +462,7 @@ impl<'data> LlvmLto<'data> {
         );
 
         let name = CString::new(format!("{}#{}", input_ref, self.inputs.len()))?;
-        let input = Input::new(input_ref.data(), &name)
+        let input = Input::new(input_ref.data(), &name, self.options.format)
             .with_context(|| format!("Failed to read {input_ref}"))?;
         let triple = input.triple();
 
@@ -466,14 +503,20 @@ impl<'data> LlvmLto<'data> {
         }))
     }
 
-    pub(crate) fn all_symbols_read<F: FileSystem, C: ElfClass>(
+    /// `prepare_symbols` flags the symbols that the format needs LTO to preserve.
+    pub(crate) fn all_symbols_read<F: FileSystem, P: Platform>(
         &mut self,
-        symbol_db: &mut SymbolDb<'data, Elf<C>>,
-        resolver: &mut Resolver<'data, Elf<C>>,
+        symbol_db: &mut SymbolDb<'data, P>,
+        resolver: &mut Resolver<'data, P>,
         file_loader: &FileLoader<'data, F>,
         flags: &mut PerSymbolFlags,
-        output_sections: &mut OutputSections<'data, Elf<C>>,
+        output_sections: &mut OutputSections<'data, P>,
         layout_rules_builder: &mut LayoutRulesBuilder<'data>,
+        prepare_symbols: impl FnOnce(
+            &mut SymbolDb<'data, P>,
+            &mut PerSymbolFlags,
+            &[ResolvedGroup<'data, P>],
+        ),
     ) -> Result {
         if !crate::lto::has_loaded_lto_input(&resolver.resolved_groups) {
             return Ok(());
@@ -489,7 +532,7 @@ impl<'data> LlvmLto<'data> {
 
         crate::lto::resolve_roots(symbol_db, resolver, flags, libcalls)?;
 
-        crate::lto::prepare_symbols_for_lto(symbol_db, flags, &resolver.resolved_groups);
+        prepare_symbols(symbol_db, flags, &resolver.resolved_groups);
 
         let loaded =
             self.generate_inputs(symbol_db, &resolver.resolved_groups, flags, file_loader)?;
@@ -504,18 +547,20 @@ impl<'data> LlvmLto<'data> {
         )
     }
 
-    fn generate_inputs<F: FileSystem, C: ElfClass>(
+    fn generate_inputs<F: FileSystem, P: Platform>(
         &mut self,
-        symbol_db: &SymbolDb<'data, Elf<C>>,
-        resolved_groups: &[ResolvedGroup<'data, Elf<C>>],
+        symbol_db: &SymbolDb<'data, P>,
+        resolved_groups: &[ResolvedGroup<'data, P>],
         flags: &PerSymbolFlags,
         file_loader: &FileLoader<'data, F>,
-    ) -> Result<LoadedInputs<'data, Elf<C>>> {
+    ) -> Result<LoadedInputs<'data, P>> {
+        let args = symbol_db.args;
+
         // Redirects are applied during layout, so a canonical IR definition can still be
         // overridden by --defsym or a linker-script assignment.
         let mut redirected = HashSet::new();
 
-        let mut record_redirects = |definitions: &[InternalSymDefInfo<'data, Elf<C>>]| {
+        let mut record_redirects = |definitions: &[InternalSymDefInfo<'data, P>]| {
             for definition in definitions {
                 if let SymbolPlacement::Redirect(redirect) = &definition.placement
                     && !redirect.is_provide()
@@ -537,9 +582,8 @@ impl<'data> LlvmLto<'data> {
             }
         }
 
-        let wrap = self
-            .args
-            .wrap
+        let wrap = args
+            .symbol_names_to_wrap()
             .iter()
             .map(|s| CString::new(s.as_str()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -559,7 +603,7 @@ impl<'data> LlvmLto<'data> {
                 let input = self.inputs[object.backend_index].take().unwrap();
 
                 let resolutions =
-                    self.symbol_resolutions(object, &input, symbol_db, flags, &redirected);
+                    Self::symbol_resolutions(object, &input, symbol_db, flags, &redirected);
 
                 session
                     .add(input, &resolutions)
@@ -568,7 +612,7 @@ impl<'data> LlvmLto<'data> {
         }
 
         let outputs = session.run(|warnings| {
-            self.args.warning(format!(
+            args.warning(format!(
                 "LLVM {}: {}",
                 version(),
                 String::from_utf8_lossy(warnings)
@@ -588,7 +632,7 @@ impl<'data> LlvmLto<'data> {
                 continue;
             }
 
-            let input = file_loader.generated_input(output, index, self.args)?;
+            let input = file_loader.generated_input(output, index, args)?;
             let data = input.data();
             let modifiers = input.file.modifiers;
 
@@ -597,9 +641,9 @@ impl<'data> LlvmLto<'data> {
                     input,
                     data,
                     modifiers,
-                    kind: FileKind::ElfObject,
+                    kind: FileKind::identify_bytes(data, false)?,
                 },
-                self.args,
+                args,
                 &allocator,
             ));
         }
@@ -607,21 +651,21 @@ impl<'data> LlvmLto<'data> {
         Ok(loaded)
     }
 
-    fn symbol_resolutions<C: ElfClass>(
-        &self,
+    fn symbol_resolutions<P: Platform>(
         object: &LtoInput<'data>,
         input: &Input<'_>,
-        symbol_db: &SymbolDb<'data, Elf<C>>,
+        symbol_db: &SymbolDb<'data, P>,
         flags: &PerSymbolFlags,
         redirected: &HashSet<&[u8]>,
     ) -> Vec<u8> {
+        let args = symbol_db.args;
+
         object
             .symbols_iter()
             .zip(input.symbols())
             .map(|((id, symbol), metadata)| {
-                let wrapped = self
-                    .args
-                    .wrap
+                let wrapped = args
+                    .symbol_names_to_wrap()
                     .iter()
                     .any(|name| name.as_bytes() == symbol.name.bytes());
 
@@ -653,7 +697,7 @@ impl<'data> LlvmLto<'data> {
                 let symbol_flags = flags.flags_for_symbol(id);
                 let exported = symbol_flags.contains(ValueFlags::EXPORT_DYNAMIC);
 
-                let visible = self.args.should_output_partial_object()
+                let visible = args.should_output_partial_object()
                     || redefined
                     || metadata.used
                     || metadata.has_section
@@ -667,7 +711,7 @@ impl<'data> LlvmLto<'data> {
                                 symbol_db.file(symbol_db.file_id_for_symbol(definition)),
                                 SequencedInput::LtoInput(_)
                             )
-                            && (self.args.should_output_executable()
+                            && (args.should_output_executable()
                                 || symbol.visibility != object::elf::STV_DEFAULT.0)
                     });
 
@@ -690,7 +734,7 @@ mod tests {
     fn malformed_bitcode_reports_an_error_and_can_be_retried() {
         for _ in 0..2 {
             let bytes = b"BC\xc0\xde\0\0\0\0";
-            let error = Input::new(bytes, c"broken.o")
+            let error = Input::new(bytes, c"broken.o", super::Format::Elf)
                 .err()
                 .expect("invalid bitcode");
             assert!(error.to_string().contains(&format!("LLVM {}", version())));

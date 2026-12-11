@@ -2168,11 +2168,11 @@ impl<'data, P: Platform> Layout<'data, P> {
             )
         })?;
 
-        if !resolution.flags().has_link_time_address() && !resolution.flags().is_absolute() {
-            bail!(
-                "Entry point must be an address or absolute value. {}",
-                self.symbol_debug(symbol_id)
-            );
+        if !(resolution.flags().has_link_time_address()
+            || resolution.flags().is_absolute()
+            || self.symbol_db.output_kind.is_shared_object())
+        {
+            return Ok(None);
         }
 
         Ok(Some(resolution.value()))
@@ -3931,6 +3931,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             &mut extra_sizes,
             resources.format_specific,
             resources.symbol_db.args,
+            resources.symbol_db.output_kind,
         )?;
 
         self.allocate_symbol_table_sizes(

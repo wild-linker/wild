@@ -3246,6 +3246,9 @@ fn apply_relocations<
         part_id: object.section_part_id(section_index, &layout.symbol_db.section_part_ids),
     };
 
+    let is_sframe =
+        section_info.part_id.output_section_id::<elf::Elf<C>>() == output_section_id::SFRAME;
+
     let mut relocation_count = 0;
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
@@ -3272,6 +3275,18 @@ fn apply_relocations<
             Some(cursor) => cursor.translate(rel.offset()),
             None => rel.offset(),
         };
+
+        // This FDE describes a copy of a function that we discarded. Writing zero makes the
+        // function start point into .sframe itself, which `sort_sframe_section` treats as a dead
+        // FDE.
+        if is_sframe
+            && elf::refers_to_discarded_comdat_copy(object.object, &object.section_groups, &rel)?
+        {
+            A::relocation_from_raw(rel.raw_type())?
+                .write_to_buffer(0, &mut out[offset_in_section as usize..])?;
+            relocation_cache.previous = Some(rel);
+            continue;
+        }
 
         modifier = apply_relocation::<C, A, R, _>(
             object,
@@ -5503,8 +5518,16 @@ fn write_plt_got_entries<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     layout: &ElfLayout<'data, C>,
     table_writer: &mut TableWriter<'_, '_, C>,
 ) -> Result {
-    for _ in 0..prelude.format_specific.got_plt_header_entries {
-        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(0)?;
+    for i in 0..prelude.format_specific.got_plt_header_entries {
+        let value = if i == 0 && A::GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC {
+            layout
+                .section_layouts
+                .get(output_section_id::DYNAMIC)
+                .mem_offset
+        } else {
+            0
+        };
+        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(value)?;
     }
 
     // Write a pair of GOT entries for use by any TLSLD or TLSGD relocations.

@@ -6,7 +6,6 @@
 use crate::OutputKind;
 use crate::elf::Elf64;
 use crate::elf::PLT_ENTRY_SIZE;
-use crate::elf::PropertyClass;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::malfunction_point_ret;
@@ -23,16 +22,6 @@ use linker_utils::relaxation::RelaxedRelocation;
 use linker_utils::relaxation::RelocationModifier;
 use linker_utils::x86_64::RelaxationKind;
 use linker_utils::x86_64::relocation_from_raw;
-use object::elf::GNU_PROPERTY_UINT32_AND_HI;
-use object::elf::GNU_PROPERTY_UINT32_AND_LO;
-use object::elf::GNU_PROPERTY_UINT32_OR_HI;
-use object::elf::GNU_PROPERTY_UINT32_OR_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_AND_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_AND_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_LO;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_HI;
-use object::elf::GNU_PROPERTY_X86_UINT32_OR_LO;
 
 pub(crate) struct ElfX86_64;
 
@@ -65,6 +54,9 @@ macro_rules! rel_info_from_type {
 impl crate::platform::Arch for ElfX86_64 {
     type Relaxation = Relaxation;
     type Platform = Elf64;
+
+    const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 3;
+    const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = true;
 
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_X86_64
@@ -136,20 +128,7 @@ impl crate::platform::Arch for ElfX86_64 {
     }
 
     fn get_property_class(property_type: u32) -> Option<crate::elf::PropertyClass> {
-        match property_type {
-            GNU_PROPERTY_X86_UINT32_AND_LO..=GNU_PROPERTY_X86_UINT32_AND_HI => {
-                Some(PropertyClass::And)
-            }
-            GNU_PROPERTY_X86_UINT32_OR_LO..=GNU_PROPERTY_X86_UINT32_OR_HI => {
-                Some(PropertyClass::Or)
-            }
-            GNU_PROPERTY_X86_UINT32_OR_AND_LO..=GNU_PROPERTY_X86_UINT32_OR_AND_HI => {
-                Some(PropertyClass::AndOr)
-            }
-            GNU_PROPERTY_UINT32_AND_LO..=GNU_PROPERTY_UINT32_AND_HI => Some(PropertyClass::And),
-            GNU_PROPERTY_UINT32_OR_LO..=GNU_PROPERTY_UINT32_OR_HI => Some(PropertyClass::Or),
-            _ => None,
-        }
+        crate::elf::x86_property_class(property_type)
     }
 
     fn merge_eflags(
@@ -285,7 +264,7 @@ impl crate::platform::Arch for ElfX86_64 {
                     }
                 }
             }
-            object::elf::R_X86_64_GOTPCRELX if rel_addend == -4 => {
+            object::elf::R_X86_64_GOTPCRELX if rel_addend == -4 && offset >= 2 => {
                 match section_bytes.get(offset - 2)? {
                     // mov *x(%rip), reg
                     0x8b => {
@@ -449,7 +428,7 @@ impl crate::platform::Arch for ElfX86_64 {
                     mandatory: false,
                 });
             }
-            object::elf::R_X86_64_TLSLD if output_kind.is_executable() => {
+            object::elf::R_X86_64_TLSLD if output_kind.is_executable() && offset >= 3 => {
                 // lea    0x0(%rip),%rdi
                 if section_bytes.get(offset - 3..offset)? == [REX_W, 0x8d, 0x3d] {
                     match section_bytes.get(offset + 4..offset + 6) {

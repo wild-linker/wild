@@ -196,6 +196,9 @@ pub(crate) fn link_for_arch<'data, F: FileSystem>(
         crate::arch::Architecture::RiscV32 => {
             linker.link_for_arch::<Elf32, crate::elf_riscv::ElfRiscV32>(args)
         }
+        crate::arch::Architecture::I386 => {
+            linker.link_for_arch::<Elf32, crate::elf_i386::ElfI386>(args)
+        }
         crate::arch::Architecture::Unsupported => {
             bail!(
                 "No default target architecture known for host platform. \
@@ -2127,12 +2130,16 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         extra_sizes: &mut OutputSectionPartMap<u64>,
         format_specific: &LayoutExt,
         args: &ElfArgs,
+        output_kind: OutputKind,
     ) -> Result {
+        let has_got = current_sizes.get(part_id::GOT) > 0
+            || current_sizes.get(part_id::RELA_PLT) > 0
+            || current_sizes.get(part_id::GOT_RELR) > 0;
         extra_sizes.increment(
             part_id::GOT,
             C::GOT_ENTRY_SIZE
                 * format_specific
-                    .num_got_plt_header_entries(current_sizes.get(part_id::RELA_PLT) > 0),
+                    .num_got_plt_header_entries(output_kind.needs_dynamic() && has_got),
         );
 
         if args.should_write_eh_frame_hdr && current_sizes.get(part_id::EH_FRAME_HDR) != 0 {
@@ -2473,13 +2480,19 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             Self::take_dynsym_index(memory_offsets, resources.section_layouts)?;
         }
 
-        let got_plt_header_entries = resources.format_specific.num_got_plt_header_entries(
-            resources
+        let has_got = resources
+            .section_layouts
+            .get(output_section_id::GOT)
+            .mem_size
+            > 0
+            || resources
                 .section_layouts
                 .get(output_section_id::RELA_PLT)
                 .mem_size
-                > 0,
-        );
+                > 0;
+        let got_plt_header_entries = resources
+            .format_specific
+            .num_got_plt_header_entries(resources.symbol_db.output_kind.needs_dynamic() && has_got);
         memory_offsets.increment(part_id::GOT, C::GOT_ENTRY_SIZE * got_plt_header_entries);
 
         let tlsld_got_entry = prelude.format_specific.needs_tlsld_got_entry.then(|| {
@@ -5694,8 +5707,8 @@ impl LayoutExt {
         })
     }
 
-    fn num_got_plt_header_entries(&self, has_plt_relocations: bool) -> u64 {
-        if has_plt_relocations {
+    fn num_got_plt_header_entries(&self, reserve_got_plt_header: bool) -> u64 {
+        if reserve_got_plt_header {
             self.num_got_plt_header_entries
         } else {
             0
@@ -5803,6 +5816,25 @@ fn check_cet_properties(
                 }
             }
         }
+    }
+}
+
+pub(crate) fn x86_property_class(property_type: u32) -> Option<PropertyClass> {
+    match property_type {
+        object::elf::GNU_PROPERTY_X86_UINT32_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_AND_HI => Some(PropertyClass::And),
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_LO..=object::elf::GNU_PROPERTY_X86_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_HI => Some(PropertyClass::AndOr),
+        object::elf::GNU_PROPERTY_UINT32_AND_LO..=object::elf::GNU_PROPERTY_UINT32_AND_HI => {
+            Some(PropertyClass::And)
+        }
+        object::elf::GNU_PROPERTY_UINT32_OR_LO..=object::elf::GNU_PROPERTY_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        _ => None,
     }
 }
 
@@ -7792,12 +7824,18 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
 
     let section_part_id =
         state.section_part_id(section_index, &resources.symbol_db.section_part_ids);
+    let is_sframe = section_part_id.output_section_id::<Elf<C>>() == output_section_id::SFRAME;
 
     state
         .relocations(section_index)?
         .for_each({
             #[inline(always)]
             |rel| {
+                if is_sframe
+                    && refers_to_discarded_comdat_copy(state.object, &state.section_groups, &rel)?
+                {
+                    return Ok(RelocationModifier::Normal);
+                }
                 process_relocation::<C, A, _>(
                     state,
                     common,
@@ -7818,6 +7856,24 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
                 layout::section_debug::<Elf<C>>(state.object, section_index)
             )
         })
+}
+
+/// Returns whether `rel` refers to a section that we discarded because we kept another copy of its
+/// COMDAT group. The assembler writes an SFrame FDE for each copy of a COMDAT function, so .sframe
+/// can have relocations like this. We don't load anything for them, and the writer drops their
+/// FDEs.
+pub(crate) fn refers_to_discarded_comdat_copy<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
+    object: &File<'_, C>,
+    section_groups: &crate::comdat::ObjectSectionGroups,
+    rel: &R,
+) -> Result<bool> {
+    let Some(symbol_index) = rel.symbol() else {
+        return Ok(false);
+    };
+    let symbol = object.symbol(symbol_index)?;
+    Ok(object
+        .symbol_section(symbol, symbol_index)?
+        .is_some_and(|section_index| section_groups.is_discarded(section_index)))
 }
 
 pub(crate) const fn relr_bitmap_slots<C: ElfClass>() -> u64 {
