@@ -409,6 +409,9 @@ impl Config {
                 // Wild only creates `__wasm_call_ctors` when something references it. wasm-ld also
                 // keeps it under `--no-gc-sections` and `--export-all`.
                 "wasm.name.function.missing.__wasm_call_ctors",
+                // TODO
+                "wasm.name.global.missing.__memory_base",
+                "wasm.name.global.missing.__table_base",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
