@@ -55,6 +55,9 @@ impl crate::platform::Arch for ElfX86_64 {
     type Relaxation = Relaxation;
     type Platform = Elf64;
 
+    const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 3;
+    const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = true;
+
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_X86_64
     }

@@ -2130,12 +2130,16 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         extra_sizes: &mut OutputSectionPartMap<u64>,
         format_specific: &LayoutExt,
         args: &ElfArgs,
+        output_kind: OutputKind,
     ) -> Result {
+        let has_got = current_sizes.get(part_id::GOT) > 0
+            || current_sizes.get(part_id::RELA_PLT) > 0
+            || current_sizes.get(part_id::GOT_RELR) > 0;
         extra_sizes.increment(
             part_id::GOT,
             C::GOT_ENTRY_SIZE
                 * format_specific
-                    .num_got_plt_header_entries(current_sizes.get(part_id::RELA_PLT) > 0),
+                    .num_got_plt_header_entries(output_kind.needs_dynamic() && has_got),
         );
 
         if args.should_write_eh_frame_hdr && current_sizes.get(part_id::EH_FRAME_HDR) != 0 {
@@ -2476,13 +2480,19 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             Self::take_dynsym_index(memory_offsets, resources.section_layouts)?;
         }
 
-        let got_plt_header_entries = resources.format_specific.num_got_plt_header_entries(
-            resources
+        let has_got = resources
+            .section_layouts
+            .get(output_section_id::GOT)
+            .mem_size
+            > 0
+            || resources
                 .section_layouts
                 .get(output_section_id::RELA_PLT)
                 .mem_size
-                > 0,
-        );
+                > 0;
+        let got_plt_header_entries = resources
+            .format_specific
+            .num_got_plt_header_entries(resources.symbol_db.output_kind.needs_dynamic() && has_got);
         memory_offsets.increment(part_id::GOT, C::GOT_ENTRY_SIZE * got_plt_header_entries);
 
         let tlsld_got_entry = prelude.format_specific.needs_tlsld_got_entry.then(|| {
@@ -5697,8 +5707,8 @@ impl LayoutExt {
         })
     }
 
-    fn num_got_plt_header_entries(&self, has_plt_relocations: bool) -> u64 {
-        if has_plt_relocations {
+    fn num_got_plt_header_entries(&self, reserve_got_plt_header: bool) -> u64 {
+        if reserve_got_plt_header {
             self.num_got_plt_header_entries
         } else {
             0
