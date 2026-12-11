@@ -84,6 +84,7 @@ use crate::program_segments::ProgramSegmentId;
 use crate::program_segments::ProgramSegments;
 use crate::program_segments::SegmentEntry;
 use crate::resolution::LoadedMetrics;
+use crate::resolution::SectionSlot;
 use crate::string_merging::MergedStringStartAddresses;
 use crate::string_merging::MergedStringsSection;
 use crate::symbol::UnversionedSymbolName;
@@ -1387,6 +1388,20 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                                 continue;
                             };
                             let local_symbol_id = state.symbol_id_range.input_to_id(s);
+
+                            // relocation ref to local sym in a section that is discarded like copy
+                            // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
+                            // discarded. Such a symbol has no output address, so we mustn't request
+                            // it or flag it for writing to the symbol table. The relocation is
+                            // written against symbol 0 instead.
+                            let symbol = state.object.symbol(s)?;
+                            if platform::Symbol::is_local(symbol)
+                                && let Some(symbol_section) =
+                                    state.object.symbol_section(symbol, s)?
+                                && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
+                            {
+                                continue;
+                            }
 
                             // Request the definition so that its section gets
                             // loaded. We only need the symbol's value, so we deliberately don't
