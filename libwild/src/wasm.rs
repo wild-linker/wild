@@ -5568,6 +5568,16 @@ fn layout_tags<'data>(
     for (obj, input) in inputs.iter().enumerate() {
         for (idx, &ty) in input.tags.iter().enumerate() {
             let local = input.tag_imports.len() + idx;
+            // Skip definitions overridden by another object's definition (e.g. duplicate weak
+            // tags such as `__cpp_exception`); they're never referenced in the output.
+            if targets[obj][local]
+                != (TagTarget {
+                    object_index: obj,
+                    tag_index: local,
+                })
+            {
+                continue;
+            }
             output_indices[obj][local] =
                 u32::try_from(imports.len() + tags.len()).context("too many Wasm tags")?;
             tags.push(convert_tag_ty(obj, ty)?);
