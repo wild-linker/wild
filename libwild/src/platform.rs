@@ -1275,6 +1275,11 @@ pub(crate) trait Platform:
         SectionRuleOutcome::Custom
     }
 
+    /// Whether GC should keep a custom section that nothing references, as it does debug info.
+    fn retain_unreferenced_section(_section_name: &[u8], _section: &Self::SectionHeader) -> bool {
+        false
+    }
+
     fn requires_symtab_shndx(_num_sections: usize) -> bool {
         false
     }

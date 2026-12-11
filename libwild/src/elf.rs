@@ -3508,6 +3508,15 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         SectionRuleOutcome::Custom
     }
 
+    fn retain_unreferenced_section(section_name: &[u8], section: &Self::SectionHeader) -> bool {
+        // Other types, e.g. SHT_GNU_ATTRIBUTES, can't simply be concatenated. GNU ld consumes
+        // `.gnu.warning.*` rather than copying it to the output.
+        !section.is_alloc()
+            && section.is_prog_bits()
+            && section.link_order_target().is_none()
+            && !section_name.starts_with(b".gnu.warning.")
+    }
+
     fn requires_symtab_shndx(num_sections: usize) -> bool {
         num_sections >= object::elf::SHN_LORESERVE as usize
     }
@@ -8803,10 +8812,16 @@ const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
 
 /// Rules for input sections that the linker writes its own version of, which take precedence over
 /// linker script rules.
-const LINKER_REPLACED_SECTION_RULES: &[SectionRule<'static>] = &[SectionRule::exact(
-    secnames::NOTE_GNU_BUILD_ID_SECTION_NAME,
-    SectionRuleOutcome::Discard,
-)];
+const LINKER_REPLACED_SECTION_RULES: &[SectionRule<'static>] = &[
+    SectionRule::exact(
+        secnames::NOTE_GNU_BUILD_ID_SECTION_NAME,
+        SectionRuleOutcome::Discard,
+    ),
+    SectionRule::exact(
+        secnames::GDB_INDEX_SECTION_NAME,
+        SectionRuleOutcome::Discard,
+    ),
+];
 
 /// Rules for input sections that the linker processes itself instead of copying them into an output
 /// section.
