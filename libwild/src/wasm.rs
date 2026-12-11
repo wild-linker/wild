@@ -7019,6 +7019,51 @@ impl platform::Platform for Wasm {
         kind == crate::file_kind::FileKind::WasmObject
     }
 
+    #[cfg(feature = "llvm-lto")]
+    fn maybe_init_lto<'data>(
+        args: &'data Self::Args,
+        _linker_plugin_arena: &'data colosseum::sync::Arena<crate::linker_plugins::LoadedPlugin>,
+        herd: &'data bumpalo_herd::Herd,
+    ) -> Result<Option<crate::lto::LtoBackend<'data>>> {
+        crate::lto::LtoBackend::for_wasm(args, herd).map(Some)
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    fn lto_all_symbols_read<'data, F: FileSystem>(
+        backend: &mut crate::lto::LtoBackend<'data>,
+        symbol_db: &mut SymbolDb<'data, Self>,
+        resolver: &mut crate::resolution::Resolver<'data, Self>,
+        file_loader: &mut crate::input_data::FileLoader<'data, F>,
+        per_symbol_flags: &mut crate::value_flags::PerSymbolFlags,
+        output_sections: &mut crate::output_section_id::OutputSections<'data, Self>,
+        layout_rules_builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
+    ) -> Result {
+        backend.all_symbols_read_wasm(
+            symbol_db,
+            resolver,
+            file_loader,
+            per_symbol_flags,
+            output_sections,
+            layout_rules_builder,
+        )
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    fn resolve_lto_symbols<'data, 'scope>(
+        obj: &crate::lto::LtoInput<'data>,
+        resources: &'scope crate::resolution::ResolutionResources<'data, 'scope, Self>,
+        definitions_out: &mut [SymbolId],
+        scope: &rayon::Scope<'scope>,
+    ) -> Result {
+        crate::lto::resolve_undefined_lto_symbols(
+            obj,
+            resources,
+            definitions_out,
+            scope,
+            |symbol| Self::parse_raw_symbol_name(symbol.name.bytes()),
+        )
+    }
+
     fn section_identity<'data>(
         _file: &Self::File<'data>,
         name: SectionName<'data>,

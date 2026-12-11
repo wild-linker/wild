@@ -28,6 +28,8 @@ typedef struct WildLlvmConfig {
   uint32_t opt_level;
   uint32_t jobs;
   uint32_t relocation_model;
+  // 0 = ELF, 1 = Wasm
+  uint32_t format;
   const char *cpu;
   const char *cache_dir;
   const char *cache_policy;
@@ -45,8 +47,9 @@ extern "C" {
 
 const char *wild_llvm_version();
 
+// The format is the one WildLlvmConfig takes; other targets are rejected.
 WildLlvmInput *wild_llvm_input_create(const uint8_t *, size_t, const char *,
-                                      char **);
+                                      uint32_t format, char **);
 
 void wild_llvm_input_destroy(WildLlvmInput *);
 
