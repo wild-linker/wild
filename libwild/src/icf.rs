@@ -33,6 +33,7 @@ use crate::thunks::ThunkLayoutBuilder;
 use crate::timing_phase;
 use crate::value_flags::FlagsForSymbol as _;
 use crate::value_flags::PerSymbolFlags;
+use crate::value_flags::ValueFlags;
 use crate::verbose_timing_phase;
 use hashbrown::HashMap;
 use linker_utils::relaxation::RelocationModifier;
@@ -155,8 +156,13 @@ impl<'a, 'data, C: ElfClass> IcfContext<'a, 'data, C> {
         flags.merge(self.per_symbol_flags.flags_for_symbol(local_sym_id));
 
         // Interposable symbols may be preempted at runtime, so references to distinct
-        // interposable symbols must remain distinct.
-        if flags.is_interposable() || flags.is_dynamic() || flags.is_ifunc() || flags.is_absolute()
+        // interposable symbols must remain distinct. A size relocation resolves to the size of its
+        // symbol, so symbols that have one must remain distinct too.
+        if flags.is_interposable()
+            || flags.is_dynamic()
+            || flags.is_ifunc()
+            || flags.is_absolute()
+            || flags.contains(ValueFlags::SYMBOL_SIZE)
         {
             return Ok((RelocTarget::FixedSymbol(def_sym_id, addend), None));
         }
