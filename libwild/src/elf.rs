@@ -4745,6 +4745,7 @@ fn process_section_exception_frames<
         let eh_frame_section = object
             .object
             .section(frame_data.eh_frame_section_index.into())?;
+        let dynamic_relocations_before = EhFrameDynamicRelocations::allocated(common);
         for rel in frame_data.relocations.rel_iter() {
             process_relocation::<C, A, <R::Sequence<'data> as RelocationSequence>::Rel>(
                 object,
@@ -4761,6 +4762,15 @@ fn process_section_exception_frames<
         }
         common.format_specific.exception_frame_relocations +=
             frame_data.relocations.num_relocations();
+
+        // If ICF folds the section, `allocate_exception_frames` gives this space back.
+        let dynamic_relocations =
+            EhFrameDynamicRelocations::allocated(common).since(dynamic_relocations_before);
+        if dynamic_relocations != EhFrameDynamicRelocations::default() {
+            entries
+                .frame_dynamic_relocations
+                .push((frame_index, dynamic_relocations));
+        }
 
         // The first FDE that we load for a CIE causes that CIE to be loaded too. CIEs that no
         // loaded FDE references don't get written, so we don't process their relocations. Once
@@ -5003,8 +5013,8 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
     }
 }
 
-/// Space in .rela.dyn that we allocated for the relocations of a CIE.
-#[derive(Default, Clone, Copy)]
+/// Space in .rela.dyn that we allocated for the relocations of a CIE or an FDE.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct EhFrameDynamicRelocations {
     general: u64,
     relative: u64,
@@ -7157,6 +7167,9 @@ struct EhFrameEntries<'data, R: Relocation> {
 
     /// Indexed by `ExceptionFrame::cie_index`.
     cies: Vec<CieAtOffset<'data, R>>,
+
+    /// The space in .rela.dyn that we allocated for each frame that needed any.
+    frame_dynamic_relocations: Vec<(FrameIndex, EhFrameDynamicRelocations)>,
 }
 
 impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
@@ -7187,6 +7200,8 @@ impl<'data, R: Relocation> EhFrameEntries<'data, R> {
     fn extend(&mut self, other: Self) {
         self.frames.extend(other.frames);
         self.cies.extend(other.cies);
+        self.frame_dynamic_relocations
+            .extend(other.frame_dynamic_relocations);
     }
 
     fn is_empty(&self) -> bool {
@@ -7221,6 +7236,12 @@ impl<'data, R: Relocation> EhFrameEntries<'data, R> {
         }
 
         if unloaded_frames {
+            for &(frame_index, dynamic_relocations) in &self.frame_dynamic_relocations {
+                if !self.frames[frame_index.as_usize()].loaded {
+                    unused_dynamic_relocations.add(dynamic_relocations);
+                }
+            }
+
             let mut referenced = vec![false; self.cies.len()];
             for frame in self.frames.iter().filter(|frame| frame.loaded) {
                 referenced[frame.cie_index as usize] = true;
@@ -7249,6 +7270,7 @@ impl<'data, R: Relocation> Default for EhFrameEntries<'data, R> {
         Self {
             frames: Vec::new(),
             cies: Vec::new(),
+            frame_dynamic_relocations: Vec::new(),
         }
     }
 }
