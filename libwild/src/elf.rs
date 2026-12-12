@@ -4620,15 +4620,9 @@ fn process_eh_frame_relocations<
             {
                 // The CIE pointer is relative to its own position and always points backwards, so
                 // the CIE is one that we've already seen in this section.
-                let cie_pointer_pos = offset as u32 + 4;
-                let input_cie_pos = cie_pointer_pos
-                    .checked_sub(record.cie_id)
-                    .with_context(|| {
-                        format!(
-                            "CIE pointer is {}, but we're at offset {cie_pointer_pos} in .eh_frame of {}",
-                            record.cie_id, object.input
-                        )
-                    })?;
+                let input_cie_pos = record
+                    .cie_offset()
+                    .with_context(|| format!("Invalid .eh_frame in {}", object.input))?;
                 let cie_index = entries
                     .cies
                     .iter()
@@ -5324,6 +5318,19 @@ struct EhFrameEntryPrefix {
 pub(crate) struct EhFrameRecord {
     pub(crate) range: Range<usize>,
     pub(crate) cie_id: u32,
+}
+
+impl EhFrameRecord {
+    /// Returns the input offset of the CIE referenced by this FDE.
+    pub(crate) fn cie_offset(&self) -> Result<u32> {
+        let cie_pointer_pos = self.range.start as u32 + 4;
+        cie_pointer_pos.checked_sub(self.cie_id).with_context(|| {
+            format!(
+                "CIE pointer is {}, but we're at offset {cie_pointer_pos}",
+                self.cie_id
+            )
+        })
+    }
 }
 
 pub(crate) struct EhFrameRecords<'data> {
