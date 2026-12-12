@@ -5894,6 +5894,8 @@ fn write_epilogue<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
         if let SectionSlot::Sorted(sec) = &object.sections[sorted_section.section_index.as_usize()]
         {
+            table_writer.reset_relr_run();
+
             write_object_section::<C, A>(
                 object,
                 layout,
