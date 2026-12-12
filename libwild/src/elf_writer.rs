@@ -1754,24 +1754,18 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
             )?));
         }
 
-        let section_id = match &object.sections[section_index.0] {
-            SectionSlot::Loaded(_)
-            | SectionSlot::IcfFolded(_)
-            | SectionSlot::Sorted(_)
-            | SectionSlot::LoadedDebugInfo(_)
-            | SectionSlot::MergeStrings(_) => object
-                .section_part_id(section_index, &layout.symbol_db.section_part_ids)
-                .output_section_id::<elf::Elf<C>>(),
-            SectionSlot::FrameData(..) => output_section_id::EH_FRAME,
-            _ => {
-                if layout.symbol_db.is_mapping_symbol(symbol_id) {
-                    return Ok(None);
-                }
-                bail!(
-                    "Tried to copy a symbol in a section we didn't load. {}",
-                    layout.symbol_debug(symbol_id)
-                )
+        let Some(section_id) = output_section_id_for_input_section(
+            object,
+            section_index,
+            &layout.symbol_db.section_part_ids,
+        ) else {
+            if layout.symbol_db.is_mapping_symbol(symbol_id) {
+                return Ok(None);
             }
+            bail!(
+                "Tried to copy a symbol in a section we didn't load. {}",
+                layout.symbol_debug(symbol_id)
+            )
         };
 
         let section_id = layout.output_sections.primary_output_section(section_id);
@@ -2318,24 +2312,13 @@ fn build_sym_index_map<C: ElfClass>(layout: &ElfLayout<'_, C>) -> Vec<Option<u32
                                 {
                                     map[symbol_id.as_usize() - start_symbol_index] =
                                         Some(singleton_section_sym_base + singleton.ordinal);
-                                } else if let Some(output_section_id) = match object.sections
-                                    [input_section_index.0]
+                                } else if let Some(output_section_id) =
+                                    output_section_id_for_input_section(
+                                        object,
+                                        input_section_index,
+                                        &layout.symbol_db.section_part_ids,
+                                    )
                                 {
-                                    SectionSlot::Loaded(_)
-                                    | SectionSlot::IcfFolded(_)
-                                    | SectionSlot::Sorted(_)
-                                    | SectionSlot::LoadedDebugInfo(_)
-                                    | SectionSlot::MergeStrings(_) => Some(
-                                        object
-                                            .section_part_id(
-                                                input_section_index,
-                                                &layout.symbol_db.section_part_ids,
-                                            )
-                                            .output_section_id::<elf::Elf<C>>(),
-                                    ),
-                                    SectionSlot::FrameData(..) => Some(output_section_id::EH_FRAME),
-                                    _ => None,
-                                } {
                                     let primary_id = layout
                                         .output_sections
                                         .primary_output_section(output_section_id);
@@ -6287,6 +6270,26 @@ fn write_linker_script_dynsym<C: ElfClass>(
     write_internal_dynsym(dynsym_writer, layout, symbol_id, info)
 }
 
+fn output_section_id_for_input_section<C: ElfClass>(
+    object: &ObjectLayout<elf::Elf<C>>,
+    section_index: object::SectionIndex,
+    section_part_ids: &[PartId],
+) -> Option<OutputSectionId> {
+    match &object.sections[section_index.0] {
+        SectionSlot::Loaded(_)
+        | SectionSlot::IcfFolded(_)
+        | SectionSlot::Sorted(_)
+        | SectionSlot::LoadedDebugInfo(_)
+        | SectionSlot::MergeStrings(_) => Some(
+            object
+                .section_part_id(section_index, section_part_ids)
+                .output_section_id::<elf::Elf<C>>(),
+        ),
+        SectionSlot::FrameData(..) => Some(output_section_id::EH_FRAME),
+        _ => None,
+    }
+}
+
 /// Get the section index and type for a symbol.
 /// This is used to copy attributes from a target symbol to a defsym alias.
 fn get_symbol_attributes<C: ElfClass>(
@@ -6308,26 +6311,19 @@ fn get_symbol_attributes<C: ElfClass>(
                     .object
                     .symbol_section(sym, local_index)?
                     .and_then(|section_index| {
-                        let slot = &obj.sections[section_index.0];
-                        match slot {
-                            SectionSlot::PartialLinkSingleton(singleton) => {
-                                Some(layout.partial_link.output_index(singleton))
-                            }
-                            SectionSlot::Loaded(_)
-                            | SectionSlot::MergeStrings(_)
-                            | SectionSlot::Sorted(_) => {
-                                let output_section_id = obj
-                                    .section_part_id(
-                                        section_index,
-                                        &layout.symbol_db.section_part_ids,
-                                    )
-                                    .output_section_id::<elf::Elf<C>>();
-                                layout
-                                    .output_sections
-                                    .output_index_of_section(output_section_id)
-                            }
-                            _ => None,
+                        if let SectionSlot::PartialLinkSingleton(singleton) =
+                            &obj.sections[section_index.0]
+                        {
+                            return Some(layout.partial_link.output_index(singleton));
                         }
+                        let output_section_id = output_section_id_for_input_section(
+                            obj,
+                            section_index,
+                            &layout.symbol_db.section_part_ids,
+                        )?;
+                        layout
+                            .output_sections
+                            .output_index_of_section(output_section_id)
                     })
                     .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
 
