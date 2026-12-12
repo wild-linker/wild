@@ -4551,33 +4551,16 @@ fn process_eh_frame_relocations<
     data: &'data [u8],
     relocations: &R::Sequence<'data>,
 ) -> Result<EhFrameEntries<'data, R>> {
-    const PREFIX_LEN: usize = size_of::<EhFrameEntryPrefix>();
-
     let mut rel_iter = relocations.rel_iter().enumerate().peekable();
-    let mut offset = 0;
+    let mut records = EhFrameRecords::new(data);
     let mut entries = EhFrameEntries::default();
 
-    while offset + PREFIX_LEN <= data.len() {
-        // Although the section data will be aligned within the object file, there's
-        // no guarantee that the object is aligned within the archive to any more
-        // than 2 bytes, so we can't rely on alignment here. Archives are annoying!
-        // See https://www.airs.com/blog/archives/170
-        let prefix =
-            EhFrameEntryPrefix::read_from_bytes(&data[offset..offset + PREFIX_LEN]).unwrap();
-        if prefix.length == 0 {
-            offset = data.len();
-            // Note, linker behaviour differs here. We match lld's behaviour, which is to stop when
-            // a zero-length frame is encountered. BFD ignores the frame, but continues.
-            break;
-        }
-        let size = size_of_val(&prefix.length) + prefix.length as usize;
-        let next_offset = offset + size;
+    while let Some(record) = records.next()? {
+        let offset = record.range.start;
+        let next_offset = record.range.end;
+        let size = record.range.len();
 
-        if next_offset > data.len() {
-            bail!("Invalid .eh_frame data");
-        }
-
-        if prefix.cie_id == 0 {
+        if record.cie_id == 0 {
             // This is a CIE. We only keep it if an FDE that we load references it, so we hold on to
             // its relocations until then.
             let rel_start_index = rel_iter.peek().map_or(0, |(i, _)| *i);
@@ -4639,11 +4622,11 @@ fn process_eh_frame_relocations<
                 // the CIE is one that we've already seen in this section.
                 let cie_pointer_pos = offset as u32 + 4;
                 let input_cie_pos = cie_pointer_pos
-                    .checked_sub(prefix.cie_id)
+                    .checked_sub(record.cie_id)
                     .with_context(|| {
                         format!(
                             "CIE pointer is {}, but we're at offset {cie_pointer_pos} in .eh_frame of {}",
-                            prefix.cie_id, object.input
+                            record.cie_id, object.input
                         )
                     })?;
                 let cie_index = entries
@@ -4673,14 +4656,13 @@ fn process_eh_frame_relocations<
                 });
             }
         }
-        offset = next_offset;
     }
 
     common.format_specific.exception_frame_count += entries.frames.len();
 
     // Allocate space for any remaining bytes in .eh_frame that aren't large enough to constitute an
     // actual entry. crtend.o has a single u32 equal to 0 as an end marker.
-    let remaining = &data[offset..];
+    let remaining = records.remaining();
     if !is_eh_frame_terminator(remaining) {
         object.format_specific.eh_frame_size += remaining.len() as u64;
     }
@@ -5334,9 +5316,57 @@ pub(crate) struct EhFrameHdrEntry {
 
 #[derive(FromBytes, Clone, Copy)]
 #[repr(C)]
-pub(crate) struct EhFrameEntryPrefix {
-    pub(crate) length: u32,
+struct EhFrameEntryPrefix {
+    length: u32,
+    cie_id: u32,
+}
+
+pub(crate) struct EhFrameRecord {
+    pub(crate) range: Range<usize>,
     pub(crate) cie_id: u32,
+}
+
+pub(crate) struct EhFrameRecords<'data> {
+    data: &'data [u8],
+    offset: usize,
+}
+
+impl<'data> EhFrameRecords<'data> {
+    pub(crate) fn new(data: &'data [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<EhFrameRecord>> {
+        let Some(bytes) = self.remaining().get(..size_of::<EhFrameEntryPrefix>()) else {
+            return Ok(None);
+        };
+
+        // Archive members need not be aligned, so read the prefix by value.
+        let prefix = EhFrameEntryPrefix::read_from_bytes(bytes).unwrap();
+
+        if prefix.length == 0 {
+            // Like LLD, stop at a zero-length record even if more records follow.
+            self.offset = self.data.len();
+            return Ok(None);
+        }
+
+        let end = self.offset + size_of::<u32>() + prefix.length as usize;
+        ensure!(
+            prefix.length >= size_of::<u32>() as u32 && end <= self.data.len(),
+            "Invalid .eh_frame data"
+        );
+        let range = self.offset..end;
+        self.offset = end;
+
+        Ok(Some(EhFrameRecord {
+            range,
+            cie_id: prefix.cie_id,
+        }))
+    }
+
+    pub(crate) fn remaining(&self) -> &'data [u8] {
+        &self.data[self.offset..]
+    }
 }
 
 pub(crate) fn is_eh_frame_terminator(data: &[u8]) -> bool {
