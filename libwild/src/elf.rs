@@ -4691,12 +4691,11 @@ fn process_eh_frame_relocations<
                 let cie_index = (cie_index_offset + cie_index) as u32;
 
                 if icf_enabled {
-                    let body_start = (offset + PREFIX_LEN).min(next_offset);
                     object.format_specific.icf_fdes.push(IcfFdeInfo {
                         target_section: section_index.into(),
                         cie_index,
                         pc_begin_offset,
-                        bytes_after_header: &data[body_start..next_offset],
+                        bytes_after_header: &data[offset + FDE_PC_BEGIN_OFFSET..next_offset],
                         relocations: icf_fde_rels,
                     });
                 }
