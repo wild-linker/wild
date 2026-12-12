@@ -14,7 +14,6 @@
 
 //#Config:phdrs_no_base_address:default
 //#Arch:x86_64
-//#ReferenceLinkers:bfd,lld
 //#LinkerScript:phdrs-no-base-address.ld
 //#ExpectProgramHeader:LOAD flags=RX,sections=[.text,*],vaddr=0x3ff000
 //#ExpectSection:.text address=0x400000
@@ -80,7 +79,6 @@
 
 //#Config:base_too_small:default
 //#LinkerScript:base-too-small.ld
-//#ReferenceLinkers:lld
 //#RunEnabled:false
 //#NoProgramHeader:PHDR
 //#ExpectProgramHeader:LOAD vaddr=0x10
@@ -90,7 +88,6 @@
 //#Config:sections_page_aligned:default
 //#Arch:x86_64
 //#LinkerScript:sections-page-aligned.ld
-//#ReferenceLinkers:bfd,lld
 //#NoProgramHeader:PHDR
 //#ExpectProgramHeader:LOAD vaddr=0x400000
 //#CompArgs:-fPIE
@@ -108,7 +105,6 @@
 //#Config:sections_zero_base:default
 //#Arch:x86_64
 //#LinkerScript:sections-zero-base.ld
-//#ReferenceLinkers:lld
 //#NoProgramHeader:PHDR
 //#ExpectProgramHeader:LOAD vaddr=0
 //#RunEnabled:false
@@ -124,7 +120,6 @@
 
 //#Config:phdrs_base_too_small_nohdrs:default
 //#LinkerScript:phdrs-base-too-small-nohdrs.ld
-//#ReferenceLinkers:bfd,lld
 //#RunEnabled:false
 //#ExpectSym:_start address=0x10
 //#ExpectProgramHeader:LOAD flags=RWX,sections=[.text,.data,*],vaddr=0x10

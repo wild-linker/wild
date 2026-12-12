@@ -6878,7 +6878,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         mem_offset = addr;
                         lma_offset = mem_offset;
                         file_offset =
-                            segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
+                            align_file_offset_to_mem(segment_alignment, mem_offset, file_offset);
                     } else {
                         let segment_def = *program_segments.segment_def(segment_id);
                         P::align_load_segment_start(
@@ -6995,7 +6995,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     let segment_alignment = current_load_segment_alignment
                         .unwrap_or_else(|| args.loadable_segment_alignment());
                     file_offset =
-                        segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
+                        align_file_offset_to_mem(segment_alignment, mem_offset, file_offset);
                     current_load_segment_delta =
                         Some(mem_offset.saturating_sub(file_offset as u64));
                     headers_segment_active = false;
@@ -7219,6 +7219,21 @@ fn compute_layout_sections<'data, P: Platform>(
         resolved_location_counters: resolved_lc,
         should_load_headers,
     })
+}
+
+fn align_file_offset_to_mem(
+    segment_alignment: Alignment,
+    mem_offset: u64,
+    file_offset: usize,
+) -> usize {
+    let mask = segment_alignment.mask();
+    let file_offset_u64 = file_offset as u64;
+    let aligned = (file_offset_u64 & !mask) | (mem_offset & mask);
+    if aligned >= file_offset_u64 {
+        aligned as usize
+    } else {
+        (aligned + segment_alignment.value()) as usize
+    }
 }
 
 fn set_header_mem_offset<P: Platform>(
