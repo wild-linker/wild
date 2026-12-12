@@ -2698,6 +2698,26 @@ struct TotalSectionSizes<'data, P: Platform> {
     program_segments: ProgramSegments<P::ProgramSegmentDef>,
 }
 
+const MAX_TOTAL_OUTPUT_SIZE: u128 = 1 << 63;
+
+/// Reports an error if the sizes of all the groups add and are too large. Sizes that
+/// overflowed while being accumulated saturate at `u64::MAX`, so they're rejected here. Once this
+/// has passed, adding up the sizes can't overflow.
+fn validate_total_size<P: Platform>(group_states: &[GroupState<P>]) -> Result {
+    let total: u128 = group_states
+        .iter()
+        .flat_map(|group| group.common.mem_sizes.iter())
+        .map(|(_, &size)| u128::from(size))
+        .sum();
+    if total > MAX_TOTAL_OUTPUT_SIZE {
+        bail!(
+            "The output would be too large. Its parts total at least {total} bytes. This is often \
+            caused by very large COMMON symbols or NOBITS sections in an input file"
+        );
+    }
+    Ok(())
+}
+
 fn compute_total_section_part_sizes<'data, P: Platform>(
     group_states: &mut [GroupState<'data, P>],
     output_sections: &mut OutputSections<'data, P>,
@@ -2709,6 +2729,8 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
     partial_link_plan: Option<&PartialLinkPlan>,
 ) -> Result<TotalSectionSizes<'data, P>> {
     verbose_timing_phase!("Compute total section sizes");
+
+    validate_total_size(group_states)?;
 
     let mut total_sizes: OutputSectionPartMap<u64> = output_sections.new_part_map();
     for group_state in group_states.iter() {
