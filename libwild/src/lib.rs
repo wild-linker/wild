@@ -34,6 +34,7 @@ pub(crate) mod glob_match;
 pub(crate) mod grouping;
 pub(crate) mod hash;
 pub(crate) mod host;
+pub(crate) mod icf;
 pub mod incremental;
 pub(crate) mod incremental_elf;
 pub(crate) mod input_data;

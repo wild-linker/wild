@@ -759,6 +759,12 @@ pub(crate) struct NotLoaded {
     pub(crate) section_id_range: SectionIdRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcfLeader {
+    pub(crate) file_id: FileId,
+    pub(crate) section_index: InputSectionIndex,
+}
+
 /// A section, but where we may or may not yet have decided to load it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SectionSlot {
@@ -773,6 +779,9 @@ pub(crate) enum SectionSlot {
 
     /// We've already loaded the section.
     Loaded(crate::layout::Section),
+
+    /// Folded into an identical leader section by ICF.
+    IcfFolded(IcfLeader),
 
     /// As for `Loaded`, but responsibility for allocating and writing the section is held by the
     /// epilogue due to being part of a sorted section.

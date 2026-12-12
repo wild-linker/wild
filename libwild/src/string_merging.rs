@@ -34,6 +34,7 @@ use crate::hash::PassThroughHashMap;
 use crate::hash::PreHashed;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
+use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::OutputSections;
 use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
@@ -1086,6 +1087,49 @@ fn format_merge_string_oob<'data, O: ObjectFile<'data>>(
     )
 }
 
+/// Returns a canonical key identifying a merged string reference for ICF.
+/// Returns `Ok(None)` if the target is not a merged-string section or if the offset cannot be
+/// mapped cleanly.
+pub(crate) fn get_merged_string_key<'data, P: Platform>(
+    symbol_index: object::SymbolIndex,
+    addend: i64,
+    object: &P::File<'data>,
+    sections: &[SectionSlot],
+    section_part_ids: &[PartId],
+    section_id_range: SectionIdRange,
+    merged_strings: &OutputSectionMap<MergedStringsSection>,
+) -> Result<Option<(OutputSectionId, u32, i64)>> {
+    let symbol = object.symbol(symbol_index)?;
+    let Some(section_index) = object.symbol_section(symbol, symbol_index)? else {
+        return Ok(None);
+    };
+
+    let SectionSlot::MergeStrings(merge_slot) = &sections[section_index.0] else {
+        return Ok(None);
+    };
+
+    let mut input_offset = object.symbol_offset_in_section(symbol, section_index)?;
+    let symbol_has_name = symbol.has_name();
+    let residual_addend = if symbol_has_name {
+        addend
+    } else {
+        let Some(adjusted) = input_offset.checked_add_signed(addend) else {
+            return Ok(None);
+        };
+        input_offset = adjusted;
+        0
+    };
+
+    let input_section_id = section_id_range.input_to_id(section_index);
+    let part_id = section_part_ids[input_section_id.as_usize()];
+    let section_id = part_id.output_section_id::<P>();
+    let strings_section = merged_strings.get(section_id);
+    let Ok(string_offset) = find_string(*merge_slot, input_offset, strings_section) else {
+        return Ok(None);
+    };
+
+    Ok(Some((section_id, string_offset.0, residual_addend)))
+}
 #[inline(always)]
 fn find_string(
     merge_slot: StringMergeSectionSlot,
