@@ -41,6 +41,7 @@ use crate::incremental_elf;
 use crate::layout::DynamicLayout;
 use crate::layout::EpilogueLayout;
 use crate::layout::FileLayout;
+use crate::layout::GroupLayout;
 use crate::layout::HeaderInfo;
 use crate::layout::InternalSymbols;
 use crate::layout::Layout;
@@ -149,6 +150,7 @@ use rayon::iter::IntoParallelRefMutIterator as _;
 use rayon::iter::ParallelBridge as _;
 use rayon::iter::ParallelIterator as _;
 use rayon::slice::ParallelSliceMut as _;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::Cursor;
@@ -310,11 +312,14 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         };
 
     let mut writable_buckets = split_buffers_by_alignment(&mut section_buffers, layout);
-    let groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
+    let mut groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
 
+    sort_write_groups(&mut groups_and_buffers);
+
+    // Note, the par_bridge ensures the order supplied by sort_write_groups is actually used.
     groups_and_buffers
-        .into_par_iter()
-        .with_max_len(1)
+        .into_iter()
+        .par_bridge()
         .try_for_each(|(group, mut buffers)| -> Result {
             verbose_timing_phase!("Write group");
 
@@ -418,6 +423,23 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     fill_padding(section_buffers);
 
     Ok(())
+}
+
+#[expect(clippy::type_complexity)]
+fn sort_write_groups<C: ElfClass>(
+    groups_and_buffers: &mut [(&GroupLayout<elf::Elf<C>>, OutputSectionPartMap<&mut [u8]>)],
+) {
+    timing_phase!("Sort write groups");
+
+    groups_and_buffers.sort_by_cached_key(|(group, _)| {
+        let size = group
+            .file_sizes
+            .iter()
+            .map(|(_, size)| *size)
+            .sum::<usize>();
+
+        Reverse(size)
+    });
 }
 
 fn fill_padding_for_sections<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
