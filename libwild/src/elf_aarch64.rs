@@ -112,15 +112,27 @@ fn collect_bti_pad_targets(
             continue;
         };
 
+        // The code of a target that ICF folded is in the section that it was folded into.
+        let (pad_file_id, pad_section_index) = match obj.sections.get(section_index.0) {
+            Some(SectionSlot::IcfFolded(leader)) => (leader.file_id, leader.section_index.into()),
+            _ => (file_id, section_index),
+        };
+        let Some(FileLayoutState::Object(pad_obj)) = group_states[pad_file_id.group()]
+            .files
+            .get(pad_file_id.file())
+        else {
+            continue;
+        };
+
         // Pads are placed while laying out each object's sections. Linker-script-sorted sections
         // are laid out in a separate pass, so pads aren't supported for targets in them.
-        let in_sorted_section = match obj.sections.get(section_index.0) {
+        let in_sorted_section = match pad_obj.sections.get(pad_section_index.0) {
             Some(SectionSlot::Loaded(_)) => false,
             Some(SectionSlot::Sorted(_)) => true,
             _ => continue,
         };
 
-        let part_id = symbol_db.part_id_for_symbol(symbol_id);
+        let part_id = pad_obj.section_part_id(pad_section_index, &symbol_db.section_part_ids);
         if !output_sections
             .output_info(part_id.output_section_id::<Elf64>())
             .section_attributes
@@ -149,8 +161,8 @@ fn collect_bti_pad_targets(
         );
 
         plan.add(
-            file_id,
-            section_index.0,
+            pad_file_id,
+            pad_section_index.0,
             crate::thunks::LandingPad {
                 target: symbol_id,
                 part_id,
