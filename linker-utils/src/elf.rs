@@ -949,6 +949,17 @@ impl RelocationInstruction {
         }
     }
 
+    /// The minimum number of bytes that must be available in the output at the relocation's offset
+    /// for `write_to_value` to succeed. Architectures whose instructions vary in length, e.g.
+    /// RISC-V with its compressed instructions, return 0, meaning that we don't check.
+    #[must_use]
+    pub fn min_write_len(self) -> usize {
+        match self {
+            Self::AArch64(..) => 4,
+            Self::RiscV(..) | Self::LoongArch64(..) | Self::Ppc64(..) => 0,
+        }
+    }
+
     /// The number of bytes the relocation actually can modify in the output data.
     #[must_use]
     pub fn write_windows_size(self) -> usize {
@@ -1243,6 +1254,10 @@ impl RelocationKindInfo {
                     range,
                     instruction: insn,
                 }) => {
+                    anyhow::ensure!(
+                        insn.min_write_len() <= output.len(),
+                        "Relocation outside of bounds of section"
+                    );
                     let extracted_value =
                         value.extract_bit_range(u32::from(range.start)..u32::from(range.end));
                     let negative = (value as i64).is_negative();
