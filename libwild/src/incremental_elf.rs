@@ -39,6 +39,7 @@ use crate::incremental::ObjectWrite;
 use crate::incremental::Options;
 use crate::incremental::RangeAllocator;
 use crate::incremental::ReferenceIndex;
+use crate::incremental::Replacement;
 use crate::incremental::SectionAllocationRequest;
 use crate::incremental::clear_output_ranges;
 use crate::incremental::defined_symbol_value;
@@ -221,7 +222,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
 }
 
 impl<'data, F: FileSystem> Session<'data, F> {
-    pub(crate) fn update<P: AsRef<Path>>(&mut self, paths: &[P]) -> Result<F::Output> {
+    pub(crate) fn update<P: AsRef<Path>>(&mut self, paths: &[Replacement<P>]) -> Result<F::Output> {
         let mut clear_ranges = Vec::new();
         let replacements = self.prepare_replacements(paths, &mut clear_ranges)?;
 
@@ -318,7 +319,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
 
     fn prepare_replacements<P: AsRef<Path>>(
         &mut self,
-        paths: &[P],
+        paths: &[Replacement<P>],
         clear_ranges: &mut Vec<Allocation>,
     ) -> Result<Vec<PreparedReplacement<'data, F::Input>>> {
         timing_phase!("Prepare replacements");
@@ -329,16 +330,16 @@ impl<'data, F: FileSystem> Session<'data, F> {
         )?;
         let mut inputs = Vec::with_capacity(indices.len());
 
-        for index in indices {
+        for (index, path) in indices {
             let file_id = self.objects[index].current_file_id;
             let preferred = self.release_object_allocations(file_id, clear_ranges)?;
-            inputs.push((index, preferred));
+            inputs.push((index, path, preferred));
         }
 
         let mut replacements = Vec::new();
 
-        for (index, preferred) in inputs {
-            replacements.push(self.prepare_replacement(index, preferred)?);
+        for (index, path, preferred) in inputs {
+            replacements.push(self.prepare_replacement(index, &path, preferred)?);
         }
 
         Ok(replacements)
@@ -362,10 +363,10 @@ impl<'data, F: FileSystem> Session<'data, F> {
     fn prepare_replacement(
         &mut self,
         index: usize,
+        path: &Path,
         preferred: HashMap<PartId, u64>,
     ) -> Result<PreparedReplacement<'data, F::Input>> {
         let input_object = &mut self.objects[index];
-        let path = &input_object.path;
         let layout = self.linked.layout();
 
         let FileLayout::Object(object) = layout.file_layout(input_object.current_file_id) else {
@@ -373,10 +374,12 @@ impl<'data, F: FileSystem> Session<'data, F> {
         };
 
         if input_object.state.is_none() {
-            input_object.state = Some(
-                ObjectState::capture(object, layout)
-                    .with_context(|| format!("Object `{}` cannot be replaced", path.display()))?,
-            );
+            input_object.state = Some(ObjectState::capture(object, layout).with_context(|| {
+                format!(
+                    "Object `{}` cannot be replaced",
+                    input_object.path.display()
+                )
+            })?);
         }
 
         let state = input_object.state.as_mut().unwrap();
@@ -387,7 +390,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
             self.linker
                 .inputs_arena
                 .alloc(crate::input_data::InputFile::replacement(
-                    path.clone(),
+                    path.to_path_buf(),
                     input,
                     modifiers,
                 ));
@@ -661,7 +664,9 @@ impl<'data, F: FileSystem> Session<'data, F> {
 
         for replacement in replacements {
             let input = &mut self.objects[replacement.input_index];
+            let path = replacement.object.parsed.input.file.filename.to_path_buf();
             let write = replacement.register(&mut self.linked)?;
+            input.path = path;
             input.current_file_id = write.file_id;
             replaced_objects.push((input.original_file_id, write.file_id));
 

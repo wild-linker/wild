@@ -94,6 +94,9 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// Number of entries reserved by the runtime at the start of the table addressed by DT_PLTGOT.
     const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 0;
 
+    /// Whether the first reserved GOT header entry holds the address of the `.dynamic` section.
+    const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = false;
+
     /// Returns the identifier to be written into the output file that identifies the file as
     /// belonging to this architecture. e.g. for ELF, this is the header magic for the architecture.
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier;
@@ -1018,6 +1021,7 @@ pub(crate) trait Platform:
         _extra_sizes: &mut OutputSectionPartMap<u64>,
         _format_specific: &Self::FinaliseSizesExt<'_>,
         _args: &Self::Args,
+        _output_kind: OutputKind,
     ) -> Result {
         Ok(())
     }

@@ -41,6 +41,7 @@ use crate::incremental_elf;
 use crate::layout::DynamicLayout;
 use crate::layout::EpilogueLayout;
 use crate::layout::FileLayout;
+use crate::layout::GroupLayout;
 use crate::layout::HeaderInfo;
 use crate::layout::InternalSymbols;
 use crate::layout::Layout;
@@ -149,6 +150,7 @@ use rayon::iter::IntoParallelRefMutIterator as _;
 use rayon::iter::ParallelBridge as _;
 use rayon::iter::ParallelIterator as _;
 use rayon::slice::ParallelSliceMut as _;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::Cursor;
@@ -310,11 +312,14 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         };
 
     let mut writable_buckets = split_buffers_by_alignment(&mut section_buffers, layout);
-    let groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
+    let mut groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
 
+    sort_write_groups(&mut groups_and_buffers);
+
+    // Note, the par_bridge ensures the order supplied by sort_write_groups is actually used.
     groups_and_buffers
-        .into_par_iter()
-        .with_max_len(1)
+        .into_iter()
+        .par_bridge()
         .try_for_each(|(group, mut buffers)| -> Result {
             verbose_timing_phase!("Write group");
 
@@ -418,6 +423,23 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     fill_padding(section_buffers);
 
     Ok(())
+}
+
+#[expect(clippy::type_complexity)]
+fn sort_write_groups<C: ElfClass>(
+    groups_and_buffers: &mut [(&GroupLayout<elf::Elf<C>>, OutputSectionPartMap<&mut [u8]>)],
+) {
+    timing_phase!("Sort write groups");
+
+    groups_and_buffers.sort_by_cached_key(|(group, _)| {
+        let size = group
+            .file_sizes
+            .iter()
+            .map(|(_, size)| *size)
+            .sum::<usize>();
+
+        Reverse(size)
+    });
 }
 
 fn fill_padding_for_sections<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
@@ -3231,6 +3253,9 @@ fn apply_relocations<
         part_id: object.section_part_id(section_index, &layout.symbol_db.section_part_ids),
     };
 
+    let is_sframe =
+        section_info.part_id.output_section_id::<elf::Elf<C>>() == output_section_id::SFRAME;
+
     let mut relocation_count = 0;
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
@@ -3257,6 +3282,18 @@ fn apply_relocations<
             Some(cursor) => cursor.translate(rel.offset()),
             None => rel.offset(),
         };
+
+        // This FDE describes a copy of a function that we discarded. Writing zero makes the
+        // function start point into .sframe itself, which `sort_sframe_section` treats as a dead
+        // FDE.
+        if is_sframe
+            && elf::refers_to_discarded_comdat_copy(object.object, &object.section_groups, &rel)?
+        {
+            A::relocation_from_raw(rel.raw_type())?
+                .write_to_buffer(0, &mut out[offset_in_section as usize..])?;
+            relocation_cache.previous = Some(rel);
+            continue;
+        }
 
         modifier = apply_relocation::<C, A, R, _>(
             object,
@@ -3716,12 +3753,11 @@ fn write_eh_frame_relocations<
     mut rela_out: Option<&mut [elf::Rela<C>]>,
 ) -> std::result::Result<(), error::Error> {
     let data = object.object.raw_section_data(eh_frame_section)?;
-    const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
     let section_flags = eh_frame_section.sh_flags(LittleEndian);
     let relocations = elf::ordered_eh_frame_relocations(relocations);
     let live_cies = live_cie_offsets(object, data, relocations.clone())?;
     let mut relocations = relocations.peekable();
-    let mut input_pos = 0;
+    let mut records = elf::EhFrameRecords::new(data);
     let mut output_pos = 0;
     let mut rela_idx = 0;
     let frame_info_ptr_base = table_writer.eh_frame_start_address;
@@ -3733,23 +3769,13 @@ fn write_eh_frame_relocations<
     // earlier in the output.
     let mut cie_addresses: HashMap<u32, u64> = HashMap::new();
 
-    while input_pos + PREFIX_LEN <= data.len() {
-        let prefix =
-            elf::EhFrameEntryPrefix::read_from_bytes(&data[input_pos..input_pos + PREFIX_LEN])
-                .unwrap();
-        if prefix.length == 0 {
-            input_pos = data.len();
-            break;
-        }
-        let size = size_of_val(&prefix.length) + prefix.length as usize;
-        let next_input_pos = input_pos + size;
-        let next_output_pos = output_pos + size;
-        if next_input_pos > data.len() {
-            bail!("Invalid .eh_frame data");
-        }
+    while let Some(record) = records.next()? {
+        let input_pos = record.range.start;
+        let next_input_pos = record.range.end;
+        let next_output_pos = output_pos + record.range.len();
         let mut should_keep = false;
         let mut output_cie_offset = None;
-        if prefix.cie_id == 0 {
+        if record.cie_id == 0 {
             // This is a CIE. We only keep it if an FDE that we're keeping references it and we
             // don't write an identical CIE earlier in the output.
             if live_cies.contains(&(input_pos as u32)) {
@@ -3785,7 +3811,7 @@ fn write_eh_frame_relocations<
         {
             // This is an FDE for a section that we're keeping.
             should_keep = true;
-            let input_cie_pos = input_cie_position(input_pos, prefix.cie_id)?;
+            let input_cie_pos = input_cie_position(input_pos, record.cie_id)?;
 
             if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
                 // When relaxation has deleted bytes from the target section, the symbol's input
@@ -3898,17 +3924,16 @@ fn write_eh_frame_relocations<
                 }
             }
         }
-        input_pos = next_input_pos;
     }
 
     // Copy any remaining bytes in .eh_frame that aren't large enough to constitute an actual
     // entry. crtend.o has a single u32 equal to 0 as an end marker.
-    let remaining = data.len() - input_pos;
-    if remaining > 0 && !elf::is_eh_frame_terminator(&data[input_pos..input_pos + remaining]) {
+    let remaining = records.remaining();
+    if !remaining.is_empty() && !elf::is_eh_frame_terminator(remaining) {
         table_writer
-            .take_eh_frame_data(remaining)?
-            .copy_from_slice(&data[input_pos..input_pos + remaining]);
-        output_pos += remaining;
+            .take_eh_frame_data(remaining.len())?
+            .copy_from_slice(remaining);
+        output_pos += remaining.len();
     }
 
     if let Some(rela_out) = &mut rela_out {
@@ -4011,29 +4036,23 @@ fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
     data: &[u8],
     relocations: impl Iterator<Item = R>,
 ) -> Result<HashSet<u32>> {
-    const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
     let mut relocations = relocations.peekable();
     let mut live_cies = HashSet::new();
-    let mut input_pos = 0;
+    let mut records = elf::EhFrameRecords::new(data);
 
-    while input_pos + PREFIX_LEN <= data.len() {
-        let prefix =
-            elf::EhFrameEntryPrefix::read_from_bytes(&data[input_pos..input_pos + PREFIX_LEN])
-                .unwrap();
-        if prefix.length == 0 {
-            break;
-        }
-        let next_input_pos = input_pos + size_of_val(&prefix.length) + prefix.length as usize;
-        if prefix.cie_id != 0
+    while let Some(record) = records.next()? {
+        let input_pos = record.range.start;
+        let next_input_pos = record.range.end;
+
+        if record.cie_id != 0
             && kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?.is_some()
         {
-            live_cies.insert(input_cie_position(input_pos, prefix.cie_id)?);
+            live_cies.insert(input_cie_position(input_pos, record.cie_id)?);
         }
         while relocations
             .next_if(|rel| rel.offset() < next_input_pos as u64)
             .is_some()
         {}
-        input_pos = next_input_pos;
     }
 
     Ok(live_cies)
@@ -5493,8 +5512,16 @@ fn write_plt_got_entries<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     layout: &ElfLayout<'data, C>,
     table_writer: &mut TableWriter<'_, '_, C>,
 ) -> Result {
-    for _ in 0..prelude.format_specific.got_plt_header_entries {
-        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(0)?;
+    for i in 0..prelude.format_specific.got_plt_header_entries {
+        let value = if i == 0 && A::GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC {
+            layout
+                .section_layouts
+                .get(output_section_id::DYNAMIC)
+                .mem_offset
+        } else {
+            0
+        };
+        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(value)?;
     }
 
     // Write a pair of GOT entries for use by any TLSLD or TLSGD relocations.

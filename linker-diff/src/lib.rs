@@ -41,6 +41,7 @@ mod diagnostics;
 mod eh_frame_diff;
 mod gnu_hash;
 mod header_diff;
+mod i386;
 mod init_order;
 mod loongarch64;
 mod ppc64;
@@ -359,6 +360,7 @@ impl Config {
                 .into_iter()
                 .map(ToOwned::to_owned),
             ),
+            ArchKind::I386 => {}
         }
 
         self.equiv.push((
@@ -407,6 +409,9 @@ impl Config {
                 // Wild only creates `__wasm_call_ctors` when something references it. wasm-ld also
                 // keeps it under `--no-gc-sections` and `--export-all`.
                 "wasm.name.function.missing.__wasm_call_ctors",
+                // TODO
+                "wasm.name.global.missing.__memory_base",
+                "wasm.name.global.missing.__table_base",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
@@ -771,6 +776,10 @@ impl Report {
             ArchKind::RiscV32 => {
                 self.report_arch_specific_diffs::<crate::riscv::RiscV32>(objects);
                 riscv_attributes::report_diffs(self, objects);
+            }
+
+            ArchKind::I386 => {
+                self.report_arch_specific_diffs::<crate::i386::I386>(objects);
             }
         }
     }

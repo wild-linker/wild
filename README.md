@@ -112,6 +112,8 @@ LLVM_CONFIG=llvm-config-21 cargo build --release -p wild-linker --features llvm-
 
 Dynamicially linking against LLVM means that wild will start up a bit slower - generally about 10ms.
 
+The same feature enables LTO for WebAssembly, where LLVM bitcode inputs are compiled without a plugin.
+
 ## Contributing
 
 For more information on contributing to Wild, see [CONTRIBUTING.md](CONTRIBUTING.md).

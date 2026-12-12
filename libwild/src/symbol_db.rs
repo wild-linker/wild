@@ -1064,6 +1064,23 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         }
     }
 
+    /// Returns whether the def of `symbol_id` is a thread-local one. Only symbols from
+    /// regular objects are considered.
+    #[inline(always)]
+    fn resolved_symbol_is_tls(
+        &self,
+        symbol_id: SymbolId,
+        resolved: &[ResolvedGroup<'data, P>],
+    ) -> Option<bool> {
+        let file_id = self.file_id_for_symbol(symbol_id);
+        let ResolvedFile::Object(obj) = &resolved[file_id.group()].files[file_id.file()] else {
+            return None;
+        };
+        let index = obj.common.symbol_id_range.id_to_input(symbol_id);
+        let symbol = obj.common.object.symbol(index).ok()?;
+        Some(symbol.is_tls())
+    }
+
     pub(crate) fn entry_point(&self) -> crate::platform::EntryPoint<'_> {
         self.args.entry_point(self.entry)
     }
@@ -1660,6 +1677,8 @@ fn select_symbol<'data, P: Platform>(
     resolved: &[ResolvedGroup<'data, P>],
 ) -> Result<SymbolId> {
     let mut selector = SymbolPrioritySelector::new();
+    let mut first_tls_definition = None;
+    let mut first_non_tls_definition = None;
 
     for id in candidates.clone() {
         let flags = per_symbol_flags.flags_for_symbol(id);
@@ -1689,7 +1708,32 @@ fn select_symbol<'data, P: Platform>(
             );
         }
 
+        // A symbol can't be both thread-local and not, so definitions that disagree can't be
+        // merged. err rather than silently picking one, which would leave some code accessing the
+        // per-thread instance and other code accessing the initialisation image as if it were an
+        // ordinary variable.
+        if strength != SymbolStrength::Undefined {
+            match symbol_db.db.resolved_symbol_is_tls(id, resolved) {
+                Some(true) => {
+                    first_tls_definition.get_or_insert(id);
+                }
+                Some(false) => {
+                    first_non_tls_definition.get_or_insert(id);
+                }
+                None => {}
+            }
+        }
+
         selector.consider(id, strength);
+    }
+
+    if let (Some(tls), Some(non_tls)) = (first_tls_definition, first_non_tls_definition) {
+        bail!(
+            "{}, TLS definition in {} mismatches non-TLS definition in {}",
+            symbol_db.symbol_name_for_display(first_id),
+            symbol_db.file(symbol_db.file_id_for_symbol(tls)),
+            symbol_db.file(symbol_db.file_id_for_symbol(non_tls)),
+        );
     }
 
     if let Some(best) = selector.best::<P>() {

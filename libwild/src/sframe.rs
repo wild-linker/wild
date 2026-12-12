@@ -230,6 +230,15 @@ pub(crate) fn sort_sframe_section(
                 section_base + start_value
             };
 
+            // The writer puts a function start of zero in FDEs of functions that we discarded, so
+            // they point into this section. Leave them and their FREs out.
+            if (section_base..section_base + section.len() as i128).contains(&func_addr) {
+                total_num_fres = total_num_fres
+                    .checked_sub(read_u32(&bytes, 12) as usize)
+                    .context("SFrame FRE count underflow")?;
+                continue;
+            }
+
             let curr_fre_offset = read_u32(&bytes, 8);
 
             // Find the length of the FRE data for this function.
@@ -260,7 +269,8 @@ pub(crate) fn sort_sframe_section(
         }
     }
 
-    if entries.is_empty() {
+    // If we dropped every FDE, we still need to write a header without them.
+    if first_section {
         return Ok(());
     }
 
