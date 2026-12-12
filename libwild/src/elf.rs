@@ -4602,7 +4602,7 @@ fn process_eh_frame_relocations<
                 relocations: relocations.subsequence(rel_start_index..rel_end_index),
                 loaded: false,
                 frames_before: (frame_index_offset + entries.frames.len()) as u32,
-                dynamic_relocations: CieDynamicRelocations::default(),
+                dynamic_relocations: EhFrameDynamicRelocations::default(),
             });
         } else {
             // This is an FDE
@@ -4769,7 +4769,7 @@ fn process_section_exception_frames<
         let cie = &mut entries.cies[frame_data.cie_index as usize];
         if !cie.loaded {
             cie.loaded = true;
-            let dynamic_relocations_before = CieDynamicRelocations::allocated(common);
+            let dynamic_relocations_before = EhFrameDynamicRelocations::allocated(common);
 
             for rel in cie.relocations.rel_iter() {
                 process_relocation::<C, A, <R::Sequence<'data> as RelocationSequence>::Rel>(
@@ -4788,7 +4788,7 @@ fn process_section_exception_frames<
 
             // If we don't write this CIE after all, `deduplicate_cies` gives this space back.
             cie.dynamic_relocations =
-                CieDynamicRelocations::allocated(common).since(dynamic_relocations_before);
+                EhFrameDynamicRelocations::allocated(common).since(dynamic_relocations_before);
         }
     }
 
@@ -4805,7 +4805,7 @@ fn allocate_exception_frames<C: ElfClass>(
 
     groups.par_iter_mut().for_each(|group| {
         let mut num_frames = 0;
-        let mut unused_dynamic_relocations = CieDynamicRelocations::default();
+        let mut unused_dynamic_relocations = EhFrameDynamicRelocations::default();
 
         for file in &mut group.files {
             let layout::FileLayoutState::Object(object) = file else {
@@ -4863,7 +4863,7 @@ fn deduplicate_cies<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         let mut offset_in_group = 0;
 
         // The space in .rela.dyn that the CIEs that we leave out had allocated.
-        let mut unused_dynamic_relocations = CieDynamicRelocations::default();
+        let mut unused_dynamic_relocations = EhFrameDynamicRelocations::default();
 
         for file in &mut group.files {
             let layout::FileLayoutState::Object(object) = file else {
@@ -4911,7 +4911,7 @@ struct ObjectCieDedup<'a, 'data, C: ElfClass> {
 
     eh_frame_size: &'a mut u64,
 
-    unused_dynamic_relocations: &'a mut CieDynamicRelocations,
+    unused_dynamic_relocations: &'a mut EhFrameDynamicRelocations,
 }
 
 impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
@@ -5005,12 +5005,12 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
 
 /// Space in .rela.dyn that we allocated for the relocations of a CIE.
 #[derive(Default, Clone, Copy)]
-struct CieDynamicRelocations {
+struct EhFrameDynamicRelocations {
     general: u64,
     relative: u64,
 }
 
-impl CieDynamicRelocations {
+impl EhFrameDynamicRelocations {
     fn allocated<C: ElfClass>(common: &layout::CommonGroupState<'_, Elf<C>>) -> Self {
         Self {
             general: common.allocated(part_id::RELA_DYN_GENERAL),
@@ -7081,7 +7081,7 @@ struct CieAtOffset<'data, R: Relocation> {
     frames_before: u32,
 
     /// The space in .rela.dyn that we allocated when we loaded this CIE.
-    dynamic_relocations: CieDynamicRelocations,
+    dynamic_relocations: EhFrameDynamicRelocations,
 }
 
 /// What makes two CIEs identical for deduplication: the same bytes, and relocations at the same
@@ -7199,7 +7199,7 @@ impl<'data, R: Relocation> EhFrameEntries<'data, R> {
     fn unload_folded(
         &mut self,
         sections: &[SectionSlot],
-        unused_dynamic_relocations: &mut CieDynamicRelocations,
+        unused_dynamic_relocations: &mut EhFrameDynamicRelocations,
     ) -> EhFrameSizes {
         let mut sizes = EhFrameSizes {
             num_frames: 0,
