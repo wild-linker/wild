@@ -9,8 +9,14 @@
 .weak answer
 .type answer,@function
 answer:
+#ifdef UNWIND
+    .cfi_startproc
+#endif
     mov .Lvalue(%rip), %eax
     ret
+#ifdef UNWIND
+    .cfi_endproc
+#endif
 .size answer,.-answer
 .section .data.answer,"awG",@progbits,answer,comdat
 .Lvalue:

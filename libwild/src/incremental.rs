@@ -17,7 +17,6 @@
 //! Not supported:
 //!
 //! - Debug information. Links require `--strip-debug` or `--strip-all`.
-//! - Unwind sections in replacement objects.
 //! - New dynamic exports or changes to existing dynamic symbol records.
 //! - New canonical PLT entries and TLS entries.
 //! - Growth beyond initial per-part allocations.
@@ -779,6 +778,19 @@ impl RangeAllocator {
     }
 
     pub(super) fn allocate(&mut self, size: usize, preferred: usize) -> Option<Range<usize>> {
+        self.allocate_with_minimum_remainder(size, preferred, 0)
+    }
+
+    pub(super) fn ranges(&self) -> &[Range<usize>] {
+        &self.ranges
+    }
+
+    pub(super) fn allocate_with_minimum_remainder(
+        &mut self,
+        size: usize,
+        preferred: usize,
+        minimum: usize,
+    ) -> Option<Range<usize>> {
         if size == 0 {
             return Some(preferred..preferred);
         }
@@ -787,7 +799,10 @@ impl RangeAllocator {
             .ranges
             .iter()
             .position(|range| {
-                range.start <= preferred && preferred <= range.end && size <= range.end - preferred
+                range.start <= preferred
+                    && preferred <= range.end
+                    && size <= range.end - preferred
+                    && (preferred == range.start || preferred - range.start >= minimum)
             })
             .map(|index| (index, preferred))
             .or_else(|| {
@@ -798,7 +813,11 @@ impl RangeAllocator {
             })?;
 
         let range = self.ranges.remove(index);
-        let end = start + size;
+        let mut end = start + size;
+
+        if range.end - end < minimum {
+            end = range.end;
+        }
 
         if end < range.end {
             self.ranges.insert(index, end..range.end);
