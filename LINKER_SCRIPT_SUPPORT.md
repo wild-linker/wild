@@ -57,7 +57,7 @@ end lists the features required to link the Linux kernel.
 | `SORT(...)`, `SORT_BY_NAME(...)` | ✅ | |
 | `SORT_BY_ALIGNMENT(...)` | ✅ | Parsed and ignored, as sections are sorted by alignment by default |
 | `SORT_BY_INIT_PRIORITY(...)` | 📅 | |
-| `EXCLUDE_FILE(...)` inside input section matchers | 📅 | |
+| `EXCLUDE_FILE(...)` inside input section matchers | ✅ | |
 | `BYTE(expr)`, `SHORT(expr)`, `LONG(expr)`, `QUAD(expr)` output data | ❌ | |
 | `SUBALIGN(n)` forced input alignment | ❌ | |
 | `ONLY_IF_RO` / `ONLY_IF_RW` output section constraints | ❌ | |
@@ -126,7 +126,7 @@ see at a glance what remains before Wild can link the kernel.
 | `>region` and `AT>region` memory region placement | 📅 | |
 | `SORT(...)`, `SORT_BY_NAME(...)` | ✅ | |
 | `SORT_BY_ALIGNMENT(...)` | ✅ | Parsed and ignored, as sections are sorted by alignment by default |
-| `EXCLUDE_FILE(...)` inside input section matchers | 📅 | |
+| `EXCLUDE_FILE(...)` inside input section matchers | ✅ | |
 | `CONSTRUCTORS` command | ✅ | Parsed and ignored, it is a nop for ELF.  |
 | `PHDRS` command for explicit program header definition | ✅ | |
 | Ternary operator (`condition ? a : b`) | ✅ | |
