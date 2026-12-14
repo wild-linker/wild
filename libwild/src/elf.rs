@@ -2667,9 +2667,10 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         for section in [secnames::CTORS_SECTION_NAME, secnames::DTORS_SECTION_NAME] {
             for file in [
                 b"*crtbegin.o".as_slice(),
-                b"*crtbegin?.o",
+                b"*crtbeginS.o",
+                b"*crtbeginT.o",
                 b"*crtend.o",
-                b"*crtend?.o",
+                b"*crtendS.o",
             ] {
                 rules.push(
                     SectionRule::new_built_in(section, file, SectionRuleOutcome::CustomKeep)
