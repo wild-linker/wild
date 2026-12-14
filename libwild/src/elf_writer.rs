@@ -3826,7 +3826,7 @@ fn write_eh_frame_relocations<
         {
             // This is an FDE for a section that we're keeping.
             should_keep = true;
-            let input_cie_pos = input_cie_position(input_pos, record.cie_id)?;
+            let input_cie_pos = record.cie_offset()?;
 
             if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
                 // When relaxation has deleted bytes from the target section, the symbol's input
@@ -4031,14 +4031,6 @@ fn shared_cie_address<C: ElfClass>(layout: &ElfLayout<'_, C>, cie: &elf::SharedC
         + location.offset_in_group
 }
 
-/// Returns the input offset of the CIE referenced by the FDE at `input_pos`.
-fn input_cie_position(input_pos: usize, cie_pointer: u32) -> Result<u32> {
-    let cie_pointer_pos = input_pos as u32 + 4;
-    cie_pointer_pos.checked_sub(cie_pointer).with_context(|| {
-        format!("CIE pointer is {cie_pointer}, but we're at offset {cie_pointer_pos}")
-    })
-}
-
 /// Returns the input offsets of the CIEs in `data` that are referenced by at least one FDE that
 /// we're keeping. We leave the other CIEs out of the output.
 fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
@@ -4057,7 +4049,7 @@ fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
         if record.cie_id != 0
             && kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?.is_some()
         {
-            live_cies.insert(input_cie_position(input_pos, record.cie_id)?);
+            live_cies.insert(record.cie_offset()?);
         }
         while relocations
             .next_if(|rel| rel.offset() < next_input_pos as u64)
