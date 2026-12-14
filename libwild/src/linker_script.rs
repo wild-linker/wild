@@ -1458,10 +1458,7 @@ fn parse_exclude_file<'input>(input: &mut &'input BStr) -> winnow::Result<Vec<&'
     skip_comments_and_whitespace(input)?;
     let (files, _) = repeat_till(
         1..,
-        winnow::combinator::terminated(
-            take_while(1.., |b: u8| b != b')' && !b.is_ascii_whitespace()),
-            skip_comments_and_whitespace,
-        ),
+        winnow::combinator::terminated(parse_token, skip_comments_and_whitespace),
         ')',
     )
     .parse_next(input)?;
