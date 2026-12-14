@@ -86,6 +86,8 @@ pub struct WasmArgs {
     /// Section names passed to `--keep-section`.
     pub(crate) keep_sections: Vec<String>,
     pub(crate) soname: Option<String>,
+    /// LTO settings in the `--plugin-opt` spelling that the LLVM backend parses, e.g. `O2`.
+    pub(crate) lto_options: Vec<String>,
 }
 
 impl WasmArgs {
@@ -168,6 +170,7 @@ impl Default for WasmArgs {
             strip_all: false,
             keep_sections: Vec::new(),
             soname: None,
+            lto_options: Vec::new(),
         }
     }
 }
@@ -503,6 +506,43 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("mllvm")
         .help("Pass an LLVM option")
         .execute(|args, _modifier_stack, value| args.warn_unsupported(&format!("-mllvm {value}")));
+
+    parser
+        .declare_with_param()
+        .long("lto-O")
+        .prefix("-lto-O")
+        .help("Set the LLVM LTO optimization level (0-3)")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("O{value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-jobs")
+        .help("Set the number of ThinLTO code generation jobs")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("jobs={value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-cache-dir")
+        .help("Set the ThinLTO cache directory")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("cache-dir={value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-cache-policy")
+        .help("Set the ThinLTO cache pruning policy")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("cache-policy={value}"));
+            Ok(())
+        });
 
     parser
         .declare_with_param()

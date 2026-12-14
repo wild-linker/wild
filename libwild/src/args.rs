@@ -91,6 +91,7 @@ pub struct CommonArgs {
     pub(crate) prepopulate_maps: bool,
     pub(crate) debug_fuel: Option<AtomicI64>,
     pub(crate) should_fork: bool,
+    pub(crate) incremental_batches: Vec<Vec<crate::incremental::Replacement>>,
     pub(crate) demangle: bool,
     pub(crate) validate_output: bool,
     pub(crate) write_layout: bool,
@@ -402,6 +403,7 @@ impl Default for CommonArgs {
             prepopulate_maps: false,
             debug_fuel: None,
             should_fork: true,
+            incremental_batches: Vec::new(),
             demangle: true,
             version_mode: VersionMode::None,
             verbose: false,
@@ -593,7 +595,7 @@ impl CommonArgs {
     }
 
     pub fn should_fork(&self) -> bool {
-        self.should_fork
+        self.should_fork && self.incremental_batches.is_empty()
     }
 
     pub(crate) fn numeric_experiment(&self, exp: Experiment, default: u64) -> u64 {
@@ -1838,6 +1840,17 @@ fn declare_common_args<T: platform::Args>(parser: &mut ArgumentParser<T>) {
         .help("Use a single thread")
         .execute(|args, _modifier_stack| {
             args.common_mut().num_threads = Some(NonZeroUsize::new(1).unwrap());
+            Ok(())
+        });
+
+    // Intended for benchmarking incremental. Apply an incremental update after initial link. May be
+    // repeated. "old.o=new.o[,old2.o=new2.o]"
+    parser
+        .declare_with_param()
+        .long("wild-incremental-batch")
+        .execute(|args, _modifier_stack, value| {
+            let batch = crate::incremental::parse_batch(value)?;
+            args.common_mut().incremental_batches.push(batch);
             Ok(())
         });
 

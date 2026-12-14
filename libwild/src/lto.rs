@@ -2,6 +2,8 @@
 
 use crate::FileSystem;
 use crate::args::elf::ElfArgs;
+#[cfg(feature = "llvm-lto")]
+use crate::args::wasm::WasmArgs;
 use crate::elf;
 use crate::elf::Elf;
 use crate::elf::ElfClass;
@@ -34,6 +36,8 @@ use crate::value_flags::FlagsForSymbol;
 use crate::value_flags::PerSymbolFlags;
 use crate::value_flags::ValueFlags;
 use crate::verbose_timing_phase;
+#[cfg(feature = "llvm-lto")]
+use crate::wasm::Wasm;
 use bumpalo_herd::Herd;
 use colosseum::sync::Arena;
 use crossbeam_utils::atomic::AtomicCell;
@@ -58,10 +62,17 @@ impl<'data> LtoBackend<'data> {
         }
 
         #[cfg(feature = "llvm-lto")]
-        return Ok(Some(Self::Llvm(crate::llvm_lto::LlvmLto::new(args, herd)?)));
+        return Ok(Some(Self::Llvm(crate::llvm_lto::LlvmLto::for_elf(
+            args, herd,
+        )?)));
 
         #[cfg(not(feature = "llvm-lto"))]
         Ok(None)
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    pub(crate) fn for_wasm(args: &WasmArgs, herd: &'data Herd) -> Result<Self> {
+        Ok(Self::Llvm(crate::llvm_lto::LlvmLto::for_wasm(args, herd)?))
     }
 
     pub(crate) fn uses_embedded_ir(&self) -> bool {
@@ -123,8 +134,34 @@ impl<'data> LtoBackend<'data> {
                 per_symbol_flags,
                 output_sections,
                 layout_rules_builder,
+                prepare_symbols_for_lto,
             ),
         }
+    }
+
+    #[cfg(feature = "llvm-lto")]
+    pub(crate) fn all_symbols_read_wasm<F: FileSystem>(
+        &mut self,
+        symbol_db: &mut SymbolDb<'data, Wasm>,
+        resolver: &mut Resolver<'data, Wasm>,
+        file_loader: &FileLoader<'data, F>,
+        per_symbol_flags: &mut PerSymbolFlags,
+        output_sections: &mut OutputSections<'data, Wasm>,
+        layout_rules_builder: &mut LayoutRulesBuilder<'data>,
+    ) -> Result {
+        let Self::Llvm(llvm) = self else {
+            unreachable!("Wasm only creates the LLVM backend");
+        };
+
+        llvm.all_symbols_read(
+            symbol_db,
+            resolver,
+            file_loader,
+            per_symbol_flags,
+            output_sections,
+            layout_rules_builder,
+            prepare_wasm_symbols_for_lto,
+        )
     }
 }
 
@@ -272,6 +309,22 @@ pub(crate) fn resolve_lto_symbols<'data, 'scope, C: ElfClass>(
     definitions_out: &mut [SymbolId],
     scope: &Scope<'scope>,
 ) -> Result {
+    resolve_undefined_lto_symbols(obj, resources, definitions_out, scope, |symbol| {
+        let mut name_info = Elf::<C>::parse_raw_symbol_name(symbol.name.bytes());
+        if let Some(version) = symbol.version {
+            name_info.version_name = Some(version);
+        }
+        name_info
+    })
+}
+
+pub(crate) fn resolve_undefined_lto_symbols<'data, 'scope, P: Platform>(
+    obj: &crate::lto::LtoInput<'data>,
+    resources: &'scope ResolutionResources<'data, 'scope, P>,
+    definitions_out: &mut [SymbolId],
+    scope: &Scope<'scope>,
+    raw_name: impl Fn(&LtoSymbol<'data>) -> P::RawSymbolName<'data>,
+) -> Result {
     obj.symbols
         .iter()
         .enumerate()
@@ -279,13 +332,8 @@ pub(crate) fn resolve_lto_symbols<'data, 'scope, C: ElfClass>(
         .try_for_each(
             |((local_symbol_index, local_symbol), definition)| -> Result {
                 if !local_symbol.is_definition() {
-                    let mut name_info = Elf::<C>::parse_raw_symbol_name(local_symbol.name.bytes());
-                    if let Some(version) = local_symbol.version {
-                        name_info.version_name = Some(version);
-                    }
-
                     let symbol_attributes = SymbolAttributes {
-                        name_info,
+                        name_info: raw_name(local_symbol),
                         is_local: false,
                         default_visibility: local_symbol.visibility == object::elf::STV_DEFAULT.0,
                         is_weak: local_symbol.kind == Some(crate::lto::SymbolKind::WeakUndef),
@@ -309,9 +357,9 @@ pub(crate) fn resolve_lto_symbols<'data, 'scope, C: ElfClass>(
 }
 
 #[cfg(feature = "llvm-lto")]
-pub(crate) fn resolve_roots<'data, 'names, C: ElfClass>(
-    symbol_db: &mut SymbolDb<'data, Elf<C>>,
-    resolver: &mut Resolver<'data, Elf<C>>,
+pub(crate) fn resolve_roots<'data, 'names, P: Platform>(
+    symbol_db: &mut SymbolDb<'data, P>,
+    resolver: &mut Resolver<'data, P>,
     flags: &mut PerSymbolFlags,
     names: impl IntoIterator<Item = &'names [u8]>,
 ) -> Result {
@@ -413,10 +461,10 @@ fn hide_excluded_symbols<C: ElfClass>(
     }
 }
 
-fn mark_native_symbols_as_non_ir_ref<C: ElfClass>(
-    symbol_db: &SymbolDb<Elf<C>>,
+fn mark_native_symbols_as_non_ir_ref<P: Platform>(
+    symbol_db: &SymbolDb<P>,
     per_symbol_flags: &mut PerSymbolFlags,
-    resolved_groups: &[ResolvedGroup<Elf<C>>],
+    resolved_groups: &[ResolvedGroup<P>],
 ) {
     verbose_timing_phase!("Mark native symbols HAS_NON_IR_REF");
 
@@ -543,6 +591,51 @@ fn mark_lto_symbols_for_dynamic_export<C: ElfClass>(
     }
 }
 
+/// Flags the LTO definitions that a Wasm link uses without any IR referring to them.
+#[cfg(feature = "llvm-lto")]
+fn prepare_wasm_symbols_for_lto(
+    symbol_db: &mut SymbolDb<Wasm>,
+    per_symbol_flags: &mut PerSymbolFlags,
+    resolved_groups: &[ResolvedGroup<Wasm>],
+) {
+    mark_native_symbols_as_non_ir_ref(symbol_db, per_symbol_flags, resolved_groups);
+
+    // These are the names given to --export, --export-if-defined and -u.
+    for name in symbol_db.args.export_archive_root_names() {
+        if let Some(symbol_id) =
+            symbol_db.get_unversioned(&UnversionedSymbolName::prehashed(name.as_bytes()))
+        {
+            let definition = symbol_db.definition(symbol_id);
+
+            if !definition.is_undefined() {
+                per_symbol_flags.set_flag(definition, ValueFlags::HAS_NON_IR_REF);
+            }
+        }
+    }
+
+    if !symbol_db.args.should_export_all_dynamic_symbols() {
+        return;
+    }
+
+    for group in resolved_groups {
+        for file in &group.files {
+            let ResolvedFile::LtoInput(file) = file else {
+                continue;
+            };
+
+            let SequencedInput::LtoInput(object) = symbol_db.file(file.file_id) else {
+                unreachable!();
+            };
+
+            for (symbol_id, symbol) in object.symbols_iter() {
+                if symbol.is_definition() && symbol.visibility != object::elf::STV_HIDDEN.0 {
+                    per_symbol_flags.set_flag(symbol_id, ValueFlags::HAS_NON_IR_REF);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn has_loaded_lto_input<P: Platform>(resolved_groups: &[ResolvedGroup<P>]) -> bool {
     resolved_groups.iter().any(|group| {
         group
@@ -552,12 +645,12 @@ pub(crate) fn has_loaded_lto_input<P: Platform>(resolved_groups: &[ResolvedGroup
     })
 }
 
-pub(crate) fn ingest_generated_inputs<'data, C: ElfClass>(
-    plugin_loaded: crate::input_data::LoadedInputs<'data, Elf<C>>,
-    symbol_db: &mut SymbolDb<'data, Elf<C>>,
-    resolver: &mut crate::resolution::Resolver<'data, Elf<C>>,
+pub(crate) fn ingest_generated_inputs<'data, P: Platform>(
+    plugin_loaded: crate::input_data::LoadedInputs<'data, P>,
+    symbol_db: &mut SymbolDb<'data, P>,
+    resolver: &mut crate::resolution::Resolver<'data, P>,
     per_symbol_flags: &mut PerSymbolFlags,
-    output_sections: &mut crate::output_section_id::OutputSections<'data, Elf<C>>,
+    output_sections: &mut crate::output_section_id::OutputSections<'data, P>,
     layout_rules_builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
 ) -> Result {
     // Temporarily restore original (pre-wrap) name mappings so that definitions of wrapped

@@ -1,6 +1,7 @@
 use crate::bail;
 use crate::elf::ElfClass;
 use crate::error::Result;
+use object::elf::EM_386;
 use object::elf::EM_AARCH64;
 use object::elf::EM_LOONGARCH;
 use object::elf::EM_PPC64;
@@ -16,6 +17,7 @@ pub(crate) enum Architecture {
     LoongArch64,
     Ppc64,
     RiscV32,
+    I386,
     Unsupported,
 }
 
@@ -33,6 +35,7 @@ impl Architecture {
         } else {
             match machine {
                 EM_RISCV => Ok(Self::RiscV32),
+                EM_386 => Ok(Self::I386),
                 _ => bail!("Unsupported 32-bit architecture: 0x{:x}", machine),
             }
         }
@@ -48,6 +51,7 @@ impl Display for Architecture {
             Architecture::LoongArch64 => "loongarch64",
             Architecture::Ppc64 => "ppc64",
             Architecture::RiscV32 => "riscv32",
+            Architecture::I386 => "i386",
             Architecture::Unsupported => "unsupported",
         };
         write!(f, "{arch}")
@@ -68,6 +72,7 @@ impl Architecture {
         } else if let Some(format) = format.strip_prefix(b"elf32-") {
             match format {
                 b"littleriscv" => Self::RiscV32,
+                b"i386" => Self::I386,
                 _ => Self::Unsupported,
             }
         } else {

@@ -71,6 +71,13 @@ impl Display for UnversionedSymbolName<'_> {
 }
 
 impl<'data> PreHashedSymbolName<'data> {
+    pub(crate) fn hash(&self) -> u64 {
+        match self {
+            Self::Unversioned(name) => name.hash(),
+            Self::Versioned(name) => name.hash(),
+        }
+    }
+
     pub(crate) fn from_raw(
         name_info: &impl platform::RawSymbolName<'data>,
     ) -> PreHashedSymbolName<'data> {
@@ -80,5 +87,11 @@ impl<'data> PreHashedSymbolName<'data> {
         } else {
             PreHashedSymbolName::Unversioned(name)
         }
+    }
+}
+
+impl std::hash::Hash for PreHashedSymbolName<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash());
     }
 }

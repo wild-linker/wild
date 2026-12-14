@@ -151,6 +151,23 @@ impl InputFileRef<'_> {
 }
 
 impl<I: InputFileData> InputFile<I> {
+    pub(crate) fn replacement(filename: PathBuf, data: I, modifiers: Modifiers) -> Self {
+        Self {
+            original_filename: filename.clone(),
+            filename,
+            modifiers,
+            data: InputStorage::File(data),
+        }
+    }
+
+    pub(crate) fn input_ref(&self) -> InputRef<'_> {
+        InputRef {
+            file: self.as_ref(),
+            data: self.data(),
+            entry: None,
+        }
+    }
+
     fn data(&self) -> &[u8] {
         match &self.data {
             InputStorage::Empty => &[],

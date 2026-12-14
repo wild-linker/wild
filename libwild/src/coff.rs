@@ -1167,7 +1167,9 @@ impl platform::Symbol for SymtabEntry {
     }
 
     fn is_tls(&self) -> bool {
-        todo!()
+        // TODO: COFF has no symbol type for TLS. Whether a symbol is thread-local depends on the
+        // section it's defined in, so this should be derived from that once we handle TLS.
+        false
     }
 
     fn is_func(&self) -> bool {

@@ -84,6 +84,7 @@ use crate::program_segments::ProgramSegmentId;
 use crate::program_segments::ProgramSegments;
 use crate::program_segments::SegmentEntry;
 use crate::resolution::LoadedMetrics;
+use crate::resolution::SectionSlot;
 use crate::string_merging::MergedStringStartAddresses;
 use crate::string_merging::MergedStringsSection;
 use crate::symbol::UnversionedSymbolName;
@@ -195,6 +196,9 @@ pub(crate) fn link_for_arch<'data, F: FileSystem>(
         }
         crate::arch::Architecture::RiscV32 => {
             linker.link_for_arch::<Elf32, crate::elf_riscv::ElfRiscV32>(args)
+        }
+        crate::arch::Architecture::I386 => {
+            linker.link_for_arch::<Elf32, crate::elf_i386::ElfI386>(args)
         }
         crate::arch::Architecture::Unsupported => {
             bail!(
@@ -1373,16 +1377,53 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             if header.sh_type(LittleEndian) == object::elf::SHT_CREL {
                 bail!("CREL with partial linking isn't yet supported: {state}");
             }
-            if !resources.symbol_db.args.discard_none() {
+            let keep_referenced_locals = !resources.symbol_db.args.discard_none();
+            let gc_sections = resources.symbol_db.args.should_gc_sections();
+            if keep_referenced_locals || gc_sections {
                 match state.relocations(section_index)? {
                     RelocationList::Rela(relocations) => {
                         for raw in relocations {
                             let rel = ElfRela::<C>::new(*raw);
-                            if let Some(s) = rel.symbol() {
-                                let symbol_id = state.symbol_id_range.input_to_id(s);
-                                resources
+                            let Some(s) = rel.symbol() else {
+                                continue;
+                            };
+                            let local_symbol_id = state.symbol_id_range.input_to_id(s);
+
+                            // relocation ref to local sym in a section that is discarded like copy
+                            // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
+                            // discarded. Such a symbol has no output address, so we mustn't request
+                            // it or flag it for writing to the symbol table. The relocation is
+                            // written against symbol 0 instead.
+                            let symbol = state.object.symbol(s)?;
+                            if platform::Symbol::is_local(symbol)
+                                && let Some(symbol_section) =
+                                    state.object.symbol_section(symbol, s)?
+                                && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
+                            {
+                                continue;
+                            }
+
+                            // Request the definition so that its section gets
+                            // loaded. We only need the symbol's value, so we deliberately don't
+                            // reuse `note_relocation_symbol_reference`, which would also account
+                            // for GOT / PLT entries that a relocatable object doesn't have.
+                            //
+                            // This must come before we flag `local_symbol_id` .
+                            if gc_sections {
+                                let symbol_id = resources.symbol_db.definition(local_symbol_id);
+                                let previous_flags = resources
                                     .per_symbol_flags
                                     .get_atomic(symbol_id)
+                                    .fetch_or(ValueFlags::DIRECT);
+                                if !previous_flags.has_resolution() {
+                                    queue.send_symbol_request::<A>(symbol_id, resources, scope);
+                                }
+                            }
+
+                            if keep_referenced_locals {
+                                resources
+                                    .per_symbol_flags
+                                    .get_atomic(local_symbol_id)
                                     .fetch_or(ValueFlags::DIRECT);
                             }
                         }
@@ -2104,12 +2145,16 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         extra_sizes: &mut OutputSectionPartMap<u64>,
         format_specific: &LayoutExt,
         args: &ElfArgs,
+        output_kind: OutputKind,
     ) -> Result {
+        let has_got = current_sizes.get(part_id::GOT) > 0
+            || current_sizes.get(part_id::RELA_PLT) > 0
+            || current_sizes.get(part_id::GOT_RELR) > 0;
         extra_sizes.increment(
             part_id::GOT,
             C::GOT_ENTRY_SIZE
                 * format_specific
-                    .num_got_plt_header_entries(current_sizes.get(part_id::RELA_PLT) > 0),
+                    .num_got_plt_header_entries(output_kind.needs_dynamic() && has_got),
         );
 
         if args.should_write_eh_frame_hdr && current_sizes.get(part_id::EH_FRAME_HDR) != 0 {
@@ -2450,13 +2495,19 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             Self::take_dynsym_index(memory_offsets, resources.section_layouts)?;
         }
 
-        let got_plt_header_entries = resources.format_specific.num_got_plt_header_entries(
-            resources
+        let has_got = resources
+            .section_layouts
+            .get(output_section_id::GOT)
+            .mem_size
+            > 0
+            || resources
                 .section_layouts
                 .get(output_section_id::RELA_PLT)
                 .mem_size
-                > 0,
-        );
+                > 0;
+        let got_plt_header_entries = resources
+            .format_specific
+            .num_got_plt_header_entries(resources.symbol_db.output_kind.needs_dynamic() && has_got);
         memory_offsets.increment(part_id::GOT, C::GOT_ENTRY_SIZE * got_plt_header_entries);
 
         let tlsld_got_entry = prelude.format_specific.needs_tlsld_got_entry.then(|| {
@@ -2482,15 +2533,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         output_kind: OutputKind,
         is_linker_script_symbol: bool,
     ) -> Resolution<Elf<C>> {
-        let mut resolution: Resolution<Elf<C>> = Resolution {
-            raw_value,
-            dynamic_symbol_index,
-            format_specific: ResolutionExt {
-                got_address: None,
-                plt_address: None,
-            },
-            flags,
-        };
+        let mut resolution = Resolution::<Elf<C>>::new(raw_value, flags);
+        resolution.dynamic_symbol_index = dynamic_symbol_index;
 
         if flags.needs_plt() {
             let plt_address = allocate_plt(memory_offsets, plt_entry_size(args.architecture()));
@@ -4507,33 +4551,16 @@ fn process_eh_frame_relocations<
     data: &'data [u8],
     relocations: &R::Sequence<'data>,
 ) -> Result<EhFrameEntries<'data, R>> {
-    const PREFIX_LEN: usize = size_of::<EhFrameEntryPrefix>();
-
     let mut rel_iter = relocations.rel_iter().enumerate().peekable();
-    let mut offset = 0;
+    let mut records = EhFrameRecords::new(data);
     let mut entries = EhFrameEntries::default();
 
-    while offset + PREFIX_LEN <= data.len() {
-        // Although the section data will be aligned within the object file, there's
-        // no guarantee that the object is aligned within the archive to any more
-        // than 2 bytes, so we can't rely on alignment here. Archives are annoying!
-        // See https://www.airs.com/blog/archives/170
-        let prefix =
-            EhFrameEntryPrefix::read_from_bytes(&data[offset..offset + PREFIX_LEN]).unwrap();
-        if prefix.length == 0 {
-            offset = data.len();
-            // Note, linker behaviour differs here. We match lld's behaviour, which is to stop when
-            // a zero-length frame is encountered. BFD ignores the frame, but continues.
-            break;
-        }
-        let size = size_of_val(&prefix.length) + prefix.length as usize;
-        let next_offset = offset + size;
+    while let Some(record) = records.next()? {
+        let offset = record.range.start;
+        let next_offset = record.range.end;
+        let size = record.range.len();
 
-        if next_offset > data.len() {
-            bail!("Invalid .eh_frame data");
-        }
-
-        if prefix.cie_id == 0 {
+        if record.cie_id == 0 {
             // This is a CIE. We only keep it if an FDE that we load references it, so we hold on to
             // its relocations until then.
             let rel_start_index = rel_iter.peek().map_or(0, |(i, _)| *i);
@@ -4593,15 +4620,9 @@ fn process_eh_frame_relocations<
             {
                 // The CIE pointer is relative to its own position and always points backwards, so
                 // the CIE is one that we've already seen in this section.
-                let cie_pointer_pos = offset as u32 + 4;
-                let input_cie_pos = cie_pointer_pos
-                    .checked_sub(prefix.cie_id)
-                    .with_context(|| {
-                        format!(
-                            "CIE pointer is {}, but we're at offset {cie_pointer_pos} in .eh_frame of {}",
-                            prefix.cie_id, object.input
-                        )
-                    })?;
+                let input_cie_pos = record
+                    .cie_offset()
+                    .with_context(|| format!("Invalid .eh_frame in {}", object.input))?;
                 let cie_index = entries
                     .cies
                     .iter()
@@ -4629,14 +4650,13 @@ fn process_eh_frame_relocations<
                 });
             }
         }
-        offset = next_offset;
     }
 
     common.format_specific.exception_frame_count += entries.frames.len();
 
     // Allocate space for any remaining bytes in .eh_frame that aren't large enough to constitute an
     // actual entry. crtend.o has a single u32 equal to 0 as an end marker.
-    let remaining = &data[offset..];
+    let remaining = records.remaining();
     if !is_eh_frame_terminator(remaining) {
         object.format_specific.eh_frame_size += remaining.len() as u64;
     }
@@ -5150,6 +5170,10 @@ impl<T: ElfSymbol> platform::Symbol for T {
         object::read::elf::Sym::st_name(self, LittleEndian) != 0
     }
 
+    fn is_file_symbol(&self) -> bool {
+        self.st_type() == object::elf::STT_FILE
+    }
+
     fn is_default_strippable(&self, name: &[u8]) -> bool {
         (self.is_local() && name.starts_with(b".L"))
             || crate::symbol_db::is_mapping_symbol_name(name)
@@ -5286,9 +5310,70 @@ pub(crate) struct EhFrameHdrEntry {
 
 #[derive(FromBytes, Clone, Copy)]
 #[repr(C)]
-pub(crate) struct EhFrameEntryPrefix {
-    pub(crate) length: u32,
+struct EhFrameEntryPrefix {
+    length: u32,
+    cie_id: u32,
+}
+
+pub(crate) struct EhFrameRecord {
+    pub(crate) range: Range<usize>,
     pub(crate) cie_id: u32,
+}
+
+impl EhFrameRecord {
+    /// Returns the input offset of the CIE referenced by this FDE.
+    pub(crate) fn cie_offset(&self) -> Result<u32> {
+        let cie_pointer_pos = self.range.start as u32 + 4;
+        cie_pointer_pos.checked_sub(self.cie_id).with_context(|| {
+            format!(
+                "CIE pointer is {}, but we're at offset {cie_pointer_pos}",
+                self.cie_id
+            )
+        })
+    }
+}
+
+pub(crate) struct EhFrameRecords<'data> {
+    data: &'data [u8],
+    offset: usize,
+}
+
+impl<'data> EhFrameRecords<'data> {
+    pub(crate) fn new(data: &'data [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<EhFrameRecord>> {
+        let Some(bytes) = self.remaining().get(..size_of::<EhFrameEntryPrefix>()) else {
+            return Ok(None);
+        };
+
+        // Archive members need not be aligned, so read the prefix by value.
+        let prefix = EhFrameEntryPrefix::read_from_bytes(bytes).unwrap();
+
+        if prefix.length == 0 {
+            // Like LLD, stop at a zero-length record even if more records follow.
+            self.offset = self.data.len();
+            return Ok(None);
+        }
+
+        let end = self.offset + size_of::<u32>() + prefix.length as usize;
+        ensure!(
+            prefix.length >= size_of::<u32>() as u32 && end <= self.data.len(),
+            "Invalid .eh_frame data"
+        );
+        let range = self.offset..end;
+        self.offset = end;
+
+        Ok(Some(EhFrameRecord {
+            range,
+            cie_id: prefix.cie_id,
+        }))
+    }
+
+    pub(crate) fn remaining(&self) -> &'data [u8] {
+        &self.data[self.offset..]
+    }
 }
 
 pub(crate) fn is_eh_frame_terminator(data: &[u8]) -> bool {
@@ -5592,6 +5677,7 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
 #[derive(Debug)]
 pub(crate) struct LayoutExt {
+    pub(crate) incremental_symbols: Option<crate::incremental_elf::InitialSymbolTable>,
     pub(crate) gnu_property_notes: Vec<GnuProperty>,
     pub(crate) riscv_attributes: RiscVAttributes,
     pub(crate) eflags: object::elf::FileFlags,
@@ -5659,6 +5745,7 @@ impl LayoutExt {
             has_eh_frame_input,
             num_got_plt_header_entries: A::NUM_GOT_PLT_HEADER_ENTRIES,
             shared_cies: SharedCies::default(),
+            incremental_symbols: None,
         })
     }
 
@@ -5672,8 +5759,8 @@ impl LayoutExt {
         })
     }
 
-    fn num_got_plt_header_entries(&self, has_plt_relocations: bool) -> u64 {
-        if has_plt_relocations {
+    fn num_got_plt_header_entries(&self, reserve_got_plt_header: bool) -> u64 {
+        if reserve_got_plt_header {
             self.num_got_plt_header_entries
         } else {
             0
@@ -5781,6 +5868,25 @@ fn check_cet_properties(
                 }
             }
         }
+    }
+}
+
+pub(crate) fn x86_property_class(property_type: u32) -> Option<PropertyClass> {
+    match property_type {
+        object::elf::GNU_PROPERTY_X86_UINT32_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_AND_HI => Some(PropertyClass::And),
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_LO..=object::elf::GNU_PROPERTY_X86_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_LO
+            ..=object::elf::GNU_PROPERTY_X86_UINT32_OR_AND_HI => Some(PropertyClass::AndOr),
+        object::elf::GNU_PROPERTY_UINT32_AND_LO..=object::elf::GNU_PROPERTY_UINT32_AND_HI => {
+            Some(PropertyClass::And)
+        }
+        object::elf::GNU_PROPERTY_UINT32_OR_LO..=object::elf::GNU_PROPERTY_UINT32_OR_HI => {
+            Some(PropertyClass::Or)
+        }
+        _ => None,
     }
 }
 
@@ -7770,12 +7876,18 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
 
     let section_part_id =
         state.section_part_id(section_index, &resources.symbol_db.section_part_ids);
+    let is_sframe = section_part_id.output_section_id::<Elf<C>>() == output_section_id::SFRAME;
 
     state
         .relocations(section_index)?
         .for_each({
             #[inline(always)]
             |rel| {
+                if is_sframe
+                    && refers_to_discarded_comdat_copy(state.object, &state.section_groups, &rel)?
+                {
+                    return Ok(RelocationModifier::Normal);
+                }
                 process_relocation::<C, A, _>(
                     state,
                     common,
@@ -7796,6 +7908,24 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
                 layout::section_debug::<Elf<C>>(state.object, section_index)
             )
         })
+}
+
+/// Returns whether `rel` refers to a section that we discarded because we kept another copy of its
+/// COMDAT group. The assembler writes an SFrame FDE for each copy of a COMDAT function, so .sframe
+/// can have relocations like this. We don't load anything for them, and the writer drops their
+/// FDEs.
+pub(crate) fn refers_to_discarded_comdat_copy<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
+    object: &File<'_, C>,
+    section_groups: &crate::comdat::ObjectSectionGroups,
+    rel: &R,
+) -> Result<bool> {
+    let Some(symbol_index) = rel.symbol() else {
+        return Ok(false);
+    };
+    let symbol = object.symbol(symbol_index)?;
+    Ok(object
+        .symbol_section(symbol, symbol_index)?
+        .is_some_and(|section_index| section_groups.is_discarded(section_index)))
 }
 
 pub(crate) const fn relr_bitmap_slots<C: ElfClass>() -> u64 {
@@ -8009,7 +8139,7 @@ pub(crate) struct ClassifiedSymbolRelocation {
     r_type: object::elf::RelocationType,
     pub(crate) rel_kind: linker_utils::elf::RelocationKind,
     rel_size: RelocationSize,
-    next_modifier: RelocationModifier,
+    pub(crate) next_modifier: RelocationModifier,
     section_is_writable: bool,
 }
 

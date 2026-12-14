@@ -63,8 +63,11 @@ const char *wild_llvm_version() { return LLVM_VERSION_STRING; }
 
 void wild_llvm_error_destroy(char *error) { delete[] error; }
 
+static const uint32_t FORMAT_WASM = 1;
+
 WildLlvmInput *wild_llvm_input_create(const uint8_t *data, size_t len,
-                                      const char *name, char **error) {
+                                      const char *name, uint32_t format,
+                                      char **error) {
   auto result = std::make_unique<WildLlvmInput>();
   result->name = name;
 
@@ -79,7 +82,12 @@ WildLlvmInput *wild_llvm_input_create(const uint8_t *data, size_t len,
   result->input = std::move(*input);
   Triple triple(result->input->getTargetTriple());
 
-  if (!triple.isOSBinFormatELF()) {
+  if (format == FORMAT_WASM) {
+    if (!triple.isOSBinFormatWasm()) {
+      *error = errorString("LLVM LTO requires a Wasm target");
+      return nullptr;
+    }
+  } else if (!triple.isOSBinFormatELF()) {
     *error = errorString("LLVM LTO requires an ELF target");
     return nullptr;
   }
@@ -207,14 +215,17 @@ WildLlvmSession *wild_llvm_session_create(const WildLlvmConfig *config) {
   conf.CPU = config->cpu;
   conf.Options.FunctionSections = true;
   conf.Options.DataSections = true;
-  conf.Options.EmitAddrsig = true;
 
   if (config->relocation_model != 2)
     conf.RelocModel =
         config->relocation_model == 1 ? Reloc::PIC_ : Reloc::Static;
 
-  conf.PTO.LoopVectorization = config->opt_level > 1;
-  conf.PTO.SLPVectorization = config->opt_level > 1;
+  // wasm-ld leaves these at LLVM's defaults.
+  if (config->format != FORMAT_WASM) {
+    conf.Options.EmitAddrsig = true;
+    conf.PTO.LoopVectorization = config->opt_level > 1;
+    conf.PTO.SLPVectorization = config->opt_level > 1;
+  }
 
   conf.DiagHandler = [s = session.get()](const DiagnosticInfo &info) {
     if (info.getSeverity() == DS_Error || info.getSeverity() == DS_Warning) {

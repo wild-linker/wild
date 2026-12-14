@@ -33,6 +33,11 @@ jobs:
             container: ci-ubuntu-base-arm64
             runs-on: ubuntu-24.04-arm
             platform: linux/arm64
+          - file: docker/ci/ubuntu-base.Dockerfile
+            container: ci-ubuntu-devel-base-amd64
+            runs-on: ubuntu-24.04
+            platform: linux/amd64
+            build-args: UBUNTU_IMAGE=ubuntu:devel
           - file: docker/ci/alpine.Dockerfile
             container: ci-alpine-amd64
             runs-on: ubuntu-24.04
@@ -78,6 +83,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           provenance: false
           platforms: ${{ matrix.platform }}
+          build-args: ${{ matrix.build-args }}
           tags: |
             ghcr.io/${{ github.repository }}/${{ matrix.container }}:latest
             ghcr.io/${{ github.repository }}/${{ matrix.container }}:sha-${{ github.sha }}
@@ -99,6 +105,7 @@ jobs:
           context: .
           file: ${{ matrix.file }}
           platforms: ${{ matrix.platform }}
+          build-args: ${{ matrix.build-args }}
           tags: ghcr.io/${{ github.repository }}/${{ matrix.container }}:sha-${{ github.sha }}
           outputs: type=docker,dest=${{ runner.temp }}/base_image.tar
 
@@ -142,6 +149,12 @@ jobs:
             runs-on: ubuntu-24.04
             base_image: ghcr.io/${{ github.repository }}/ci-ubuntu-base-amd64:sha-${{ github.sha }}
             base_image_container: ci-ubuntu-base-amd64
+          - file: docker/ci/ubuntu-devel-wasm.Dockerfile
+            container: ci-ubuntu-devel-wasm-amd64
+            platform: linux/amd64
+            runs-on: ubuntu-24.04
+            base_image: ghcr.io/${{ github.repository }}/ci-ubuntu-devel-base-amd64:sha-${{ github.sha }}
+            base_image_container: ci-ubuntu-devel-base-amd64
 
     runs-on: ${{ matrix.runs-on }}
 

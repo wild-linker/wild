@@ -38,9 +38,11 @@ use crate::file_writer::insufficient_allocation;
 use crate::file_writer::split_buffers_by_alignment;
 use crate::file_writer::split_output_by_group;
 use crate::file_writer::split_output_into_sections;
+use crate::incremental_elf;
 use crate::layout::DynamicLayout;
 use crate::layout::EpilogueLayout;
 use crate::layout::FileLayout;
+use crate::layout::GroupLayout;
 use crate::layout::HeaderInfo;
 use crate::layout::InternalSymbols;
 use crate::layout::Layout;
@@ -147,6 +149,7 @@ use rayon::iter::IntoParallelRefMutIterator as _;
 use rayon::iter::ParallelBridge as _;
 use rayon::iter::ParallelIterator as _;
 use rayon::slice::ParallelSliceMut as _;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::Cursor;
@@ -308,10 +311,14 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         };
 
     let mut writable_buckets = split_buffers_by_alignment(&mut section_buffers, layout);
-    let groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
+    let mut groups_and_buffers = split_output_by_group(layout, &mut writable_buckets);
+
+    sort_write_groups(&mut groups_and_buffers);
+
+    // Note, the par_bridge ensures the order supplied by sort_write_groups is actually used.
     groups_and_buffers
-        .into_par_iter()
-        .with_max_len(1)
+        .into_iter()
+        .par_bridge()
         .try_for_each(|(group, mut buffers)| -> Result {
             verbose_timing_phase!("Write group");
 
@@ -323,7 +330,24 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                 group.format_specific.eh_frame_start_address,
             );
 
+            let mut contributions = Vec::new();
+            let symbol_writer = &table_writer.debug_symbol_writer;
+            let local_end =
+                group.symtab_local_start_index as usize + symbol_writer.local_entries.len();
+
+            let global_end = layout
+                .section_part_layouts
+                .get(part_id::SYMTAB_LOCAL)
+                .file_size
+                / size_of::<elf::SymtabEntry<C>>()
+                + group.symtab_global_start_index as usize
+                + symbol_writer.global_entries.len();
+
             for file in &group.files {
+                let symbol_writer = &table_writer.debug_symbol_writer;
+                let local_start = local_end - symbol_writer.local_entries.len();
+                let global_start = global_end - symbol_writer.global_entries.len();
+                let strings_start = symbol_writer.strtab_writer.next_offset as usize;
                 write_file::<C, A>(
                     file,
                     &mut buffers,
@@ -333,12 +357,43 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
                     &sym_index_map,
                 )
                 .with_context(|| format!("Failed copying from {file} to output file"))?;
+
+                if layout.format_specific.incremental_symbols.is_some()
+                    && let FileLayout::Object(object) = file
+                {
+                    let symbol_writer = &table_writer.debug_symbol_writer;
+
+                    contributions.push(incremental_elf::InitialObjectSymbolAllocation {
+                        file: object.file_id,
+                        locals: local_start..local_end - symbol_writer.local_entries.len(),
+                        globals: global_start..global_end - symbol_writer.global_entries.len(),
+                        strings: strings_start..symbol_writer.strtab_writer.next_offset as usize,
+                    });
+                }
             }
+
+            if let Some(initial) = &layout.format_specific.incremental_symbols {
+                initial.objects.lock().unwrap().extend(contributions);
+            }
+
             table_writer
                 .validate_empty(&group.mem_sizes)
                 .with_context(|| format!("validate_empty failed for {group}"))?;
             Ok(())
         })?;
+
+    for (part, _) in layout.section_part_layouts.iter() {
+        let bytes = writable_buckets.get_mut(part);
+
+        if !bytes.is_empty() {
+            fill_section_padding::<C, A>(
+                bytes,
+                layout
+                    .output_sections
+                    .output_info(part.output_section_id::<elf::Elf<C>>()),
+            );
+        }
+    }
 
     for (output_section_id, _) in layout.output_sections.ids_with_info() {
         let relocations = layout
@@ -367,6 +422,23 @@ fn write_file_contents<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     fill_padding(section_buffers);
 
     Ok(())
+}
+
+#[expect(clippy::type_complexity)]
+fn sort_write_groups<C: ElfClass>(
+    groups_and_buffers: &mut [(&GroupLayout<elf::Elf<C>>, OutputSectionPartMap<&mut [u8]>)],
+) {
+    timing_phase!("Sort write groups");
+
+    groups_and_buffers.sort_by_cached_key(|(group, _)| {
+        let size = group
+            .file_sizes
+            .iter()
+            .map(|(_, size)| *size)
+            .sum::<usize>();
+
+        Reverse(size)
+    });
 }
 
 fn fill_padding_for_sections<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
@@ -700,6 +772,8 @@ impl<'out> VersionWriter<'out> {
 }
 
 struct TableWriter<'layout, 'out, C: ElfClass> {
+    incremental_relocations: Option<&'out mut Vec<elf::Rela<C>>>,
+    symbol_size_overrides: Option<&'layout HashMap<SymbolId, u64>>,
     output_kind: OutputKind,
     got: &'out mut [elf::Word<C>],
     got_relr: &'out mut [elf::Word<C>],
@@ -773,7 +847,10 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             buffers.take(part_id::GNU_VERSION_R),
             versym.is_empty().not().then_some(versym),
         );
+
         TableWriter {
+            incremental_relocations: None,
+            symbol_size_overrides: None,
             output_kind,
             got: slice_from_all_bytes_mut(buffers.take(part_id::GOT)),
             got_relr: slice_from_all_bytes_mut(buffers.take(part_id::GOT_RELR)),
@@ -1350,10 +1427,7 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             entry.set_value(place)?;
             Ok(relative_address)
         } else {
-            let rela = self
-                .rela_dyn_relative
-                .split_off_first_mut()
-                .ok_or_else(|| insufficient_allocation(".rela.dyn (relative)"))?;
+            let rela = self.take_relative_relocation()?;
             rela.set_offset(place)?;
             rela.set_addend(relative_address as i64)?;
             rela.set_info(
@@ -1376,6 +1450,7 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             self.output_kind.is_position_independent(),
             "write_address_relocation called when output is not position-independent"
         );
+
         if let Some(relr_writer) = &mut self.relr_dyn
             && relr_eligible
         {
@@ -1400,10 +1475,7 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             })?;
             Ok(relative_address)
         } else {
-            let rela = self
-                .rela_dyn_relative
-                .split_off_first_mut()
-                .ok_or_else(|| insufficient_allocation(".rela.dyn (relative)"))?;
+            let rela = self.take_relative_relocation()?;
             rela.set_offset(place)?;
             rela.set_addend(relative_address as i64)?;
             rela.set_info(
@@ -1466,7 +1538,23 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         Ok(())
     }
 
+    fn take_relative_relocation(&mut self) -> Result<&mut elf::Rela<C>> {
+        if let Some(relocations) = &mut self.incremental_relocations {
+            relocations.push(elf::Rela::<C>::empty());
+            return Ok(relocations.last_mut().unwrap());
+        }
+
+        self.rela_dyn_relative
+            .split_off_first_mut()
+            .ok_or_else(|| insufficient_allocation(".rela.dyn (relative)"))
+    }
+
     fn take_rela_dyn(&mut self) -> Result<&mut elf::Rela<C>> {
+        if let Some(relocations) = &mut self.incremental_relocations {
+            relocations.push(elf::Rela::<C>::empty());
+            return Ok(relocations.last_mut().unwrap());
+        }
+
         tracing::trace!("Consume .rela.dyn general");
         self.rela_dyn_general
             .split_off_first_mut()
@@ -1553,14 +1641,14 @@ fn object_symbol_size<C: ElfClass>(
     Ok(end_output - start_output)
 }
 
-struct SymbolTableWriter<'layout, 'out, C: ElfClass> {
-    local_entries: &'out mut [elf::SymtabEntry<C>],
-    global_entries: &'out mut [elf::SymtabEntry<C>],
-    output_sections: &'layout OutputSections<'layout, elf::Elf<C>>,
-    strtab_writer: StrTabWriter<'out>,
-    is_dynamic: bool,
-    symtab_shndx_local_entries: Option<&'out mut [u32]>,
-    symtab_shndx_global_entries: Option<&'out mut [u32]>,
+pub(crate) struct SymbolTableWriter<'layout, 'out, C: ElfClass> {
+    pub(crate) local_entries: &'out mut [elf::SymtabEntry<C>],
+    pub(crate) global_entries: &'out mut [elf::SymtabEntry<C>],
+    pub(crate) output_sections: &'layout OutputSections<'layout, elf::Elf<C>>,
+    pub(crate) strtab_writer: StrTabWriter<'out>,
+    pub(crate) is_dynamic: bool,
+    pub(crate) symtab_shndx_local_entries: Option<&'out mut [u32]>,
+    pub(crate) symtab_shndx_global_entries: Option<&'out mut [u32]>,
 }
 
 impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
@@ -2097,7 +2185,12 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     }
 
     if !layout.args().should_strip_all() || layout.args().should_output_partial_object() {
-        write_symbols(object, &mut table_writer.debug_symbol_writer, layout)?;
+        write_symbols(
+            object,
+            &mut table_writer.debug_symbol_writer,
+            layout,
+            |index, flags| (object.symbol_id_range.input_to_id(index), flags),
+        )?;
     }
 
     if object.owns_thunk_block
@@ -2776,6 +2869,54 @@ fn relocate_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     Ok(())
 }
 
+/// Writes a section into its retained allocation and collects its runtime relocations.
+pub(crate) fn write_fixed_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
+    object: &ObjectLayout<'data, elf::Elf<C>>,
+    layout: &ElfLayout<'data, C>,
+    section_index: object::SectionIndex,
+    symbol_sizes: &HashMap<SymbolId, u64>,
+    out: &mut [u8],
+    relocations: &mut Vec<elf::Rela<C>>,
+) -> Result {
+    let mut buffers = OutputSectionPartMap::default();
+    let mut tables = TableWriter::from_layout(layout, 0, 0, &mut buffers, 0);
+    tables.symbol_size_overrides = Some(symbol_sizes);
+    tables.incremental_relocations = Some(relocations);
+    let trace = TraceOutput::new(false, layout.args().output());
+
+    let SectionSlot::Loaded(section) = object.sections[section_index.0] else {
+        unreachable!("Retained allocations must have loaded sections");
+    };
+
+    let (out, instruction_mapping) =
+        write_section_contents::<C, A>(object, layout, section, section_index, out)?;
+
+    relocate_section::<C, A>(
+        object,
+        layout,
+        section_index,
+        out,
+        &instruction_mapping,
+        &mut tables,
+        &trace,
+    )
+}
+
+pub(crate) fn write_fixed_got<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
+    layout: &ElfLayout<C>,
+    resolution: &Resolution<elf::Elf<C>>,
+    got: &mut [u8],
+    plt: &mut [u8],
+    relocations: &mut Vec<elf::Rela<C>>,
+) -> Result {
+    let mut buffers = OutputSectionPartMap::default();
+    *buffers.get_mut(part_id::GOT) = got;
+    *buffers.get_mut(part_id::PLT_GOT) = plt;
+    let mut tables = TableWriter::from_layout(layout, 0, 0, &mut buffers, 0);
+    tables.incremental_relocations = Some(relocations);
+    tables.process_resolution::<A>(layout, layout.args(), resolution, false)
+}
+
 fn write_section_reversed<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     layout: &ElfLayout<'data, C>,
@@ -2999,10 +3140,11 @@ fn write_section_contents<'out, 'data, C: ElfClass, A: Arch<Platform = elf::Elf<
 }
 
 /// Writes debug symbols.
-fn write_symbols<'data, C: ElfClass>(
+pub(crate) fn write_symbols<'data, C: ElfClass>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     symbol_writer: &mut SymbolTableWriter<'_, '_, C>,
     layout: &ElfLayout<'data, C>,
+    symbol_state: impl Fn(SymbolIndex, ValueFlags) -> (SymbolId, ValueFlags),
 ) -> Result {
     for ((sym_index, sym), flags) in object
         .object
@@ -3010,18 +3152,19 @@ fn write_symbols<'data, C: ElfClass>(
         .enumerate()
         .zip(layout.per_symbol_flags.raw_range(object.symbol_id_range))
     {
-        let symbol_id = object.symbol_id_range.input_to_id(sym_index);
+        let (symbol_id, flags) = symbol_state(sym_index, flags.get());
 
         if layout.args().should_emit_got_plt_syms() {
             write_got_plt_syms(layout, symbol_writer, symbol_id)?;
         }
+
         if let Some(info) = SymbolCopyInfo::new(
             object.object,
             sym_index,
             sym,
             symbol_id,
             &layout.symbol_db,
-            flags.get(),
+            flags,
             &object.sections,
         ) {
             let Some(res) = layout.local_symbol_resolution(symbol_id) else {
@@ -3043,7 +3186,7 @@ fn write_symbols<'data, C: ElfClass>(
                     object,
                     layout,
                     symbol_value,
-                    flags.get(),
+                    flags,
                 )
                 .with_context(|| format!("Failed to copy {}", layout.symbol_debug(symbol_id)))?;
         }
@@ -3124,6 +3267,9 @@ fn apply_relocations<
         part_id: object.section_part_id(section_index, &layout.symbol_db.section_part_ids),
     };
 
+    let is_sframe =
+        section_info.part_id.output_section_id::<elf::Elf<C>>() == output_section_id::SFRAME;
+
     let mut relocation_count = 0;
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
@@ -3150,6 +3296,18 @@ fn apply_relocations<
             Some(cursor) => cursor.translate(rel.offset()),
             None => rel.offset(),
         };
+
+        // This FDE describes a copy of a function that we discarded. Writing zero makes the
+        // function start point into .sframe itself, which `sort_sframe_section` treats as a dead
+        // FDE.
+        if is_sframe
+            && elf::refers_to_discarded_comdat_copy(object.object, &object.section_groups, &rel)?
+        {
+            A::relocation_from_raw(rel.raw_type())?
+                .write_to_buffer(0, &mut out[offset_in_section as usize..])?;
+            relocation_cache.previous = Some(rel);
+            continue;
+        }
 
         modifier = apply_relocation::<C, A, R, _>(
             object,
@@ -3598,12 +3756,11 @@ fn write_eh_frame_relocations<
     mut rela_out: Option<&mut [elf::Rela<C>]>,
 ) -> std::result::Result<(), error::Error> {
     let data = object.object.raw_section_data(eh_frame_section)?;
-    const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
     let section_flags = eh_frame_section.sh_flags(LittleEndian);
     let relocations = elf::ordered_eh_frame_relocations(relocations);
     let live_cies = live_cie_offsets(object, data, relocations.clone())?;
     let mut relocations = relocations.peekable();
-    let mut input_pos = 0;
+    let mut records = elf::EhFrameRecords::new(data);
     let mut output_pos = 0;
     let mut rela_idx = 0;
     let frame_info_ptr_base = table_writer.eh_frame_start_address;
@@ -3615,23 +3772,13 @@ fn write_eh_frame_relocations<
     // earlier in the output.
     let mut cie_addresses: HashMap<u32, u64> = HashMap::new();
 
-    while input_pos + PREFIX_LEN <= data.len() {
-        let prefix =
-            elf::EhFrameEntryPrefix::read_from_bytes(&data[input_pos..input_pos + PREFIX_LEN])
-                .unwrap();
-        if prefix.length == 0 {
-            input_pos = data.len();
-            break;
-        }
-        let size = size_of_val(&prefix.length) + prefix.length as usize;
-        let next_input_pos = input_pos + size;
-        let next_output_pos = output_pos + size;
-        if next_input_pos > data.len() {
-            bail!("Invalid .eh_frame data");
-        }
+    while let Some(record) = records.next()? {
+        let input_pos = record.range.start;
+        let next_input_pos = record.range.end;
+        let next_output_pos = output_pos + record.range.len();
         let mut should_keep = false;
         let mut output_cie_offset = None;
-        if prefix.cie_id == 0 {
+        if record.cie_id == 0 {
             // This is a CIE. We only keep it if an FDE that we're keeping references it and we
             // don't write an identical CIE earlier in the output.
             if live_cies.contains(&(input_pos as u32)) {
@@ -3667,7 +3814,7 @@ fn write_eh_frame_relocations<
         {
             // This is an FDE for a section that we're keeping.
             should_keep = true;
-            let input_cie_pos = input_cie_position(input_pos, prefix.cie_id)?;
+            let input_cie_pos = record.cie_offset()?;
 
             if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
                 // When relaxation has deleted bytes from the target section, the symbol's input
@@ -3780,17 +3927,16 @@ fn write_eh_frame_relocations<
                 }
             }
         }
-        input_pos = next_input_pos;
     }
 
     // Copy any remaining bytes in .eh_frame that aren't large enough to constitute an actual
     // entry. crtend.o has a single u32 equal to 0 as an end marker.
-    let remaining = data.len() - input_pos;
-    if remaining > 0 && !elf::is_eh_frame_terminator(&data[input_pos..input_pos + remaining]) {
+    let remaining = records.remaining();
+    if !remaining.is_empty() && !elf::is_eh_frame_terminator(remaining) {
         table_writer
-            .take_eh_frame_data(remaining)?
-            .copy_from_slice(&data[input_pos..input_pos + remaining]);
-        output_pos += remaining;
+            .take_eh_frame_data(remaining.len())?
+            .copy_from_slice(remaining);
+        output_pos += remaining.len();
     }
 
     if let Some(rela_out) = &mut rela_out {
@@ -3873,14 +4019,6 @@ fn shared_cie_address<C: ElfClass>(layout: &ElfLayout<'_, C>, cie: &elf::SharedC
         + location.offset_in_group
 }
 
-/// Returns the input offset of the CIE referenced by the FDE at `input_pos`.
-fn input_cie_position(input_pos: usize, cie_pointer: u32) -> Result<u32> {
-    let cie_pointer_pos = input_pos as u32 + 4;
-    cie_pointer_pos.checked_sub(cie_pointer).with_context(|| {
-        format!("CIE pointer is {cie_pointer}, but we're at offset {cie_pointer_pos}")
-    })
-}
-
 /// Returns the input offsets of the CIEs in `data` that are referenced by at least one FDE that
 /// we're keeping. We leave the other CIEs out of the output.
 fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
@@ -3888,29 +4026,23 @@ fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
     data: &[u8],
     relocations: impl Iterator<Item = R>,
 ) -> Result<HashSet<u32>> {
-    const PREFIX_LEN: usize = size_of::<elf::EhFrameEntryPrefix>();
     let mut relocations = relocations.peekable();
     let mut live_cies = HashSet::new();
-    let mut input_pos = 0;
+    let mut records = elf::EhFrameRecords::new(data);
 
-    while input_pos + PREFIX_LEN <= data.len() {
-        let prefix =
-            elf::EhFrameEntryPrefix::read_from_bytes(&data[input_pos..input_pos + PREFIX_LEN])
-                .unwrap();
-        if prefix.length == 0 {
-            break;
-        }
-        let next_input_pos = input_pos + size_of_val(&prefix.length) + prefix.length as usize;
-        if prefix.cie_id != 0
+    while let Some(record) = records.next()? {
+        let input_pos = record.range.start;
+        let next_input_pos = record.range.end;
+
+        if record.cie_id != 0
             && kept_fde_target(object, relocations.peek(), input_pos, next_input_pos)?.is_some()
         {
-            live_cies.insert(input_cie_position(input_pos, prefix.cie_id)?);
+            live_cies.insert(record.cie_offset()?);
         }
         while relocations
             .next_if(|rel| rel.offset() < next_input_pos as u64)
             .is_some()
         {}
-        input_pos = next_input_pos;
     }
 
     Ok(live_cies)
@@ -4035,6 +4167,7 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
     let sym = object_layout.object.symbol(symbol_index)?;
     let section_index = object_layout.object.symbol_section(sym, symbol_index)?;
     let flags = layout.flags_for_symbol(local_symbol_id);
+
     let resolution = layout
         .symbol_resolution_with_flags(local_symbol_id, flags)
         .or_else(|| {
@@ -4046,12 +4179,10 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
                     crate::platform::Symbol::value(sym),
                 );
 
-                Some(Resolution {
-                    raw_value: section_address + output_offset,
-                    dynamic_symbol_index: None,
-                    flags: ValueFlags::empty(),
-                    format_specific: Default::default(),
-                })
+                Some(Resolution::new(
+                    section_address + output_offset,
+                    ValueFlags::empty(),
+                ))
             })
         })
         .with_context(|| {
@@ -4060,6 +4191,7 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
                 layout.symbol_debug(local_symbol_id)
             )
         })?;
+
     Ok(RelocationResolution {
         resolution,
         symbol_index,
@@ -4391,6 +4523,7 @@ fn apply_relocation<
     // Set when a ppc64 branch targets a PLT stub. The stub's first instruction saves r2 and the nop
     // after `bl` has to load it back.
     let mut restore_caller_toc = false;
+
     let mut value = match rel_info.kind {
         RelocationKind::Absolute => write_absolute_relocation::<C, A>(
             table_writer,
@@ -4419,7 +4552,14 @@ fn apply_relocation<
 
                 0
             } else {
-                canonical_symbol_size(layout, local_symbol_id)?.wrapping_add(addend as u64)
+                let canonical = layout.symbol_db.definition(local_symbol_id);
+
+                let size = table_writer
+                    .symbol_size_overrides
+                    .and_then(|sizes| sizes.get(&canonical).copied())
+                    .map_or_else(|| canonical_symbol_size(layout, local_symbol_id), Ok)?;
+
+                size.wrapping_add(addend as u64)
             }
         }
         RelocationKind::AbsoluteSet
@@ -5267,7 +5407,11 @@ fn write_prelude_except_gdb_index<'data, C: ElfClass, A: Arch<Platform = elf::El
     if !layout.args().only_keep_debug() {
         write_plt_got_entries::<C, A>(prelude, layout, table_writer)?;
     } else if layout.args().should_emit_got_plt_syms() {
-        write_internal_got_plt_symbols(&prelude.internal_symbols, table_writer, layout)?;
+        write_internal_got_plt_symbols(
+            &prelude.internal_symbols,
+            &mut table_writer.debug_symbol_writer,
+            layout,
+        )?;
     }
 
     if layout.args().should_write_eh_frame_hdr
@@ -5358,8 +5502,16 @@ fn write_plt_got_entries<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     layout: &ElfLayout<'data, C>,
     table_writer: &mut TableWriter<'_, '_, C>,
 ) -> Result {
-    for _ in 0..prelude.format_specific.got_plt_header_entries {
-        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(0)?;
+    for i in 0..prelude.format_specific.got_plt_header_entries {
+        let value = if i == 0 && A::GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC {
+            layout
+                .section_layouts
+                .get(output_section_id::DYNAMIC)
+                .mem_offset
+        } else {
+            0
+        };
+        *table_writer.take_next_got_entry()? = elf::Word::<C>::from_u64(value)?;
     }
 
     // Write a pair of GOT entries for use by any TLSLD or TLSGD relocations.
@@ -5584,6 +5736,7 @@ fn write_epilogue_dynamic_entries<C: ElfClass>(
         && layout.format_specific.has_aarch64_bti();
 
     let inputs = DynamicEntryInputs {
+        incremental: layout.symbol_db.incremental,
         args: layout.args(),
         has_static_tls: layout.has_static_tls,
         has_textrel: layout.has_textrel,
@@ -6776,6 +6929,11 @@ const EPILOGUE_DYNAMIC_ENTRY_WRITERS: &[DynamicEntryWriter] = &[
     // Note, rela-count is just the count of the relative relocations and doesn't include any
     // glob-dat relocations. This is as opposed to rela-size, which includes both.
     DynamicEntryWriter::new(object::elf::DT_RELACOUNT, |inputs| {
+        if inputs.incremental {
+            // Incremental updates can leave R_NONE slots among the relative relocations.
+            return 0;
+        }
+
         inputs
             .section_part_layouts
             .get(part_id::RELA_DYN_RELATIVE)
@@ -6922,6 +7080,7 @@ fn init_fini_symbol_address<C: ElfClass>(layout: &ElfLayout<C>, name: Option<&st
 }
 
 struct DynamicEntryInputs<'layout> {
+    incremental: bool,
     args: &'layout ElfArgs,
     has_static_tls: bool,
     has_textrel: bool,
@@ -7169,7 +7328,13 @@ fn write_section_headers<C: ElfClass>(
                 link = 0;
             }
         } else {
-            size = section_layout.mem_size;
+            size = if layout.format_specific.incremental_symbols.is_some() {
+                incremental_elf::used_section_size(layout, section_id)
+                    .unwrap_or(section_layout.mem_size)
+            } else {
+                section_layout.mem_size
+            };
+
             alignment = section_layout.alignment.value();
 
             while let Some(OrderEvent::Section(next_section_id)) = order.peek()
@@ -7277,6 +7442,7 @@ fn write_section_headers<C: ElfClass>(
 
         name_offset += name.len() as u32 + 1;
     }
+
     write_partial_link_singleton_headers(table_writer, layout, &mut name_offset, sym_index_map)?;
     Ok(())
 }
@@ -7553,9 +7719,15 @@ fn write_internal_symbols_plt_got_entries<'data, C: ElfClass, A: Arch<Platform =
                 })?;
         }
     }
+
     if layout.args().should_emit_got_plt_syms() {
-        write_internal_got_plt_symbols(internal_symbols, table_writer, layout)?;
+        write_internal_got_plt_symbols(
+            internal_symbols,
+            &mut table_writer.debug_symbol_writer,
+            layout,
+        )?;
     }
+
     Ok(())
 }
 
@@ -7563,13 +7735,44 @@ fn write_internal_symbols_plt_got_entries<'data, C: ElfClass, A: Arch<Platform =
 /// without writing any GOT/PLT section content.
 fn write_internal_got_plt_symbols<C: ElfClass>(
     internal_symbols: &InternalSymbols<elf::Elf<C>>,
-    table_writer: &mut TableWriter<'_, '_, C>,
+    symbol_writer: &mut SymbolTableWriter<'_, '_, C>,
     layout: &ElfLayout<C>,
 ) -> Result {
     for i in 0..internal_symbols.symbol_definitions.len() {
         let symbol_id = internal_symbols.start_symbol_id.add_usize(i);
-        write_got_plt_syms(layout, &mut table_writer.debug_symbol_writer, symbol_id)?;
+        write_got_plt_syms(layout, symbol_writer, symbol_id)?;
     }
+
+    Ok(())
+}
+
+fn write_dynamic_debug_symbol<C: ElfClass>(
+    symbol: &elf::SymtabEntry<C>,
+    object: &DynamicLayout<elf::Elf<C>>,
+    symbol_id: SymbolId,
+    resolution: Option<&Resolution<elf::Elf<C>>>,
+    symbol_writer: &mut SymbolTableWriter<'_, '_, C>,
+    layout: &ElfLayout<C>,
+) -> Result {
+    if layout.args().should_emit_got_plt_syms() {
+        write_got_plt_syms(layout, symbol_writer, symbol_id)?;
+    }
+
+    if let Some(res) = resolution
+        && matches!(
+            elf::imported_symbol_kind(res.flags, true),
+            elf::ImportedSymbolKind::CopyRelocation
+        )
+    {
+        symbol_writer.copy_symbol(
+            symbol,
+            object.object.symbol_name(symbol)?,
+            output_section_id::BSS,
+            res.value(),
+            ValueFlags::empty(),
+        )?;
+    }
+
     Ok(())
 }
 
@@ -7592,27 +7795,20 @@ fn write_dynamic_file<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         .resolutions_in_range(object.symbol_id_range)
         .zip(object.object.symbols.iter())
     {
-        // These write to .symtab/.strtab (non-alloc) and must remain.
-        if layout.args().should_emit_got_plt_syms() {
-            write_got_plt_syms(layout, &mut table_writer.debug_symbol_writer, symbol_id)?;
-        }
+        write_dynamic_debug_symbol(
+            symbol,
+            object,
+            symbol_id,
+            resolution,
+            &mut table_writer.debug_symbol_writer,
+            layout,
+        )?;
 
         if let Some(res) = resolution {
             let name = object.object.symbol_name(symbol)?;
 
             match elf::imported_symbol_kind(res.flags, true) {
-                elf::ImportedSymbolKind::CopyRelocation => {
-                    // Symbol needs a copy relocation, which means that the dynamic symbol will be
-                    // written by the epilogue not by us. However, we do need to write a regular
-                    // symtab entry.
-                    table_writer.debug_symbol_writer.copy_symbol(
-                        symbol,
-                        name,
-                        output_section_id::BSS,
-                        res.value(),
-                        ValueFlags::empty(),
-                    )?;
-                }
+                elf::ImportedSymbolKind::CopyRelocation => {}
                 elf::ImportedSymbolKind::Undefined => {
                     if !only_keep_debug {
                         // Writes to allocatable .dynsym/.dynstr and version tables.
@@ -7842,9 +8038,9 @@ fn write_symbol_version(
     Ok(())
 }
 
-struct StrTabWriter<'out> {
-    next_offset: u32,
-    out: &'out mut [u8],
+pub(crate) struct StrTabWriter<'out> {
+    pub(crate) next_offset: u32,
+    pub(crate) out: &'out mut [u8],
 }
 
 impl StrTabWriter<'_> {
