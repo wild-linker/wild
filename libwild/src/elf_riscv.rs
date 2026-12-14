@@ -5,6 +5,7 @@ use crate::elf::ElfClass;
 use crate::elf::ElfCrel;
 use crate::elf::ElfRela;
 use crate::elf::PLT_ENTRY_SIZE;
+use crate::elf::RISCV_GLOBAL_POINTER_SYMBOL_NAME;
 use crate::elf::RelocationList;
 use crate::elf::ordered_relocations;
 use crate::ensure;
@@ -29,6 +30,7 @@ use linker_utils::relaxation::SectionRelaxDeltas;
 use linker_utils::riscv::JAL_RANGE;
 use linker_utils::riscv::RelaxationKind;
 use linker_utils::riscv::distance_fits_cjal;
+use linker_utils::riscv::distance_fits_gp;
 use linker_utils::riscv::distance_fits_jal;
 use linker_utils::riscv::relocation_type_from_raw;
 use object::elf::EF_RISCV_RV64ILP32;
@@ -343,6 +345,10 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         true
     }
 
+    fn global_pointer_symbol_name() -> Option<&'static str> {
+        Some(RISCV_GLOBAL_POINTER_SYMBOL_NAME)
+    }
+
     fn collect_relaxation_deltas(
         object: &<Self::Platform as Platform>::File<'_>,
         section_output_address: u64,
@@ -351,6 +357,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         existing_deltas: Option<&SectionRelaxDeltas>,
         mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
         emit_relocs: bool,
+        gp_address: Option<u64>,
     ) -> (Vec<(u64, u32)>, Option<u64>) {
         let rvc = object.eflags.contains(EF_RISCV_RVC);
         match relocations {
@@ -362,6 +369,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 &mut resolve_symbol,
                 emit_relocs,
                 rvc,
+                gp_address,
             ),
             RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, _>(
                 section_output_address,
@@ -371,6 +379,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 &mut resolve_symbol,
                 emit_relocs,
                 rvc,
+                gp_address,
             ),
         }
     }
@@ -462,6 +471,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
     emit_relocs: bool,
     rvc: bool,
+    gp_address: Option<u64>,
 ) -> (Vec<(u64, u32)>, Option<u64>) {
     let mut raw_deltas = Vec::new();
     let mut min_unrelaxed_margin: Option<u64> = None;
@@ -600,7 +610,15 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                             u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
                         let rd = (lui_word >> 7) & 0x1f;
                         let value = (output_address as i64 + addend) as u64;
-                        if !emit_relocs && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
+                        if !emit_relocs
+                            && let Some(gp) = gp_address
+                            && distance_fits_gp(value as i64 - gp as i64)
+                        {
+                            raw_deltas.push((hi20_offset, 4));
+                            new_cumulative_delta += 4;
+                        } else if !emit_relocs
+                            && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE)
+                        {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
                         } else if rvc && !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {

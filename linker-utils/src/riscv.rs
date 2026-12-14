@@ -15,6 +15,9 @@ pub const JAL_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 20)..=((1i64 << 2
 /// C.JAL instruction range: signed 12-bit immediate, 2-byte aligned.
 pub const CJAL_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 11)..=((1i64 << 11) - 1);
 
+/// Global pointer range: signed 12-bit immediate.
+pub const GP_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 11)..=((1i64 << 11) - 1);
+
 #[inline]
 #[must_use]
 pub fn distance_fits_jal(distance: i64) -> bool {
@@ -25,6 +28,12 @@ pub fn distance_fits_jal(distance: i64) -> bool {
 #[must_use]
 pub fn distance_fits_cjal(distance: i64) -> bool {
     (distance % 2 == 0) && CJAL_RANGE.contains(&distance)
+}
+
+#[inline]
+#[must_use]
+pub fn distance_fits_gp(distance: i64) -> bool {
+    GP_RANGE.contains(&distance)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
