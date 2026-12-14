@@ -1575,16 +1575,19 @@ fn apply_debug_reloc(
         }
     }
 
-    // Shared-memory TLS symbols have no absolute address. wasm-ld writes the offset relative to
-    // `__tls_base` for them (`DefinedData::getVA()` returns the output segment offset for TLS
-    // symbols), which is exactly what `TlsOffset` holds.
+    // Thread-local debug addresses are relative to `__tls_base`: the DWARF expression emitted for
+    // the shared-memory TLS model already adds `__tls_base`. For shared-memory output the address
+    // is already a TLS offset; for non-shared output `Placed` is absolute, so subtract the TLS
+    // base. Objects not compiled with the TLS model (`SYM_TLS`) use a plain absolute address.
     if reloc.r_type == object::wasm::R_WASM_MEMORY_ADDR_I32
-        && let Some(addr @ WasmDataAddress::TlsOffset(_)) = index_map
+        && let Some(sym) = symbols.get(reloc.r_index as usize)
+        && sym.flags.contains(object::wasm::SYM_TLS)
+        && let Some(addr) = index_map
             .data_addresses
             .get(reloc.r_index as usize)
             .copied()
     {
-        let value = tls_reloc_value(addr, 0, reloc.r_addend)?;
+        let value = tls_reloc_value(addr, layout.tls_base, reloc.r_addend)?;
         return apply_relocation(buf, &reloc, value);
     }
 

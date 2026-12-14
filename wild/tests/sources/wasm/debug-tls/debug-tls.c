@@ -1,9 +1,15 @@
+//#AbstractConfig:base
 //#CompArgs:-g -O0 -matomics -mbulk-memory
-//#LinkArgs:--shared-memory --max-memory=131072 --no-entry --export=read_tls
 //#RunEnabled:false
-//#ExpectSharedMemory:true
 //#ExpectSection:.debug_info
 //#ExpectDwarf:tls_second address=0x4
+
+//#Config:shared-memory:base
+//#LinkArgs:--shared-memory --max-memory=131072 --no-entry --export=read_tls
+//#ExpectSharedMemory:true
+
+//#Config:single-threaded:base
+//#LinkArgs:--no-entry --export=read_tls
 
 _Thread_local int tls_first = 1;
 _Thread_local int tls_second = 2;
