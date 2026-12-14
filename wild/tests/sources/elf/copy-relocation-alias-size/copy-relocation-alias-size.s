@@ -4,6 +4,9 @@
 //#LinkArgs:-no-pie -z now
 //#ReferenceLinkers:bfd
 //#DiffIgnore:.dynamic.DT_NEEDED
+// GNU ld gives each non-weak alias its own copy relocation, whereas we copy-relocate only the
+// largest alias at each address, so references to the smaller aliases differ.
+//#DiffIgnore:rel.missing-copy-relocation.R_X86_64_32S
 //#ExpectWarningWild:Multiple non-weak symbols at the same address have copy relocations
 // One thread makes the order of copy relocation requests reproducible.
 //#WildExtraLinkArgs:--threads=1

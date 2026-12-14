@@ -1201,22 +1201,18 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             state.format_specific.non_addressable_indexes,
         );
 
-        let copy_relocations = state
+        let copy_relocation_symbols = state
             .format_specific
             .copy_relocations
             .values()
+            .map(|info| info.symbol_id)
             // We'll write the copy relocations in this order, so we need to sort it to ensure
             // deterministic output.
-            .sorted_by_key(|info| info.symbol_id)
+            .sorted()
             .collect_vec();
 
         let copy_relocation_addresses =
-            assign_copy_relocation_addresses(state, &copy_relocations, memory_offsets)?;
-
-        let copy_relocation_symbols = copy_relocations
-            .iter()
-            .map(|info| info.symbol_id)
-            .collect_vec();
+            assign_copy_relocation_addresses(state, &copy_relocation_symbols, memory_offsets)?;
 
         for (local_symbol, &flags) in state.object.symbols_iter().zip(
             resources
@@ -6888,7 +6884,7 @@ struct CopyRelocationInfo {
     is_weak: bool,
 
     /// The size of `symbol_id`, which is the largest of the symbols at this address that we've
-    /// seen so far. This is how much space we reserve for the copy relocation.
+    /// seen so far.
     size: u64,
 
     /// The first non-weak symbol at this address that we were asked to copy-relocate, if any. We
@@ -8976,7 +8972,8 @@ fn finalise_copy_relocations<'data, C: ElfClass>(
 }
 
 /// Looks at all symbols at the same addresses as any of our copy relocations, so that each copy
-/// relocation is for the largest symbol at its address.
+/// relocation is for the largest symbol at its address. Each of those symbols gets a dynamic
+/// symbol, so we also keep their versions.
 fn select_copy_relocation_alternatives<'data, C: ElfClass>(
     state: &mut layout::DynamicLayoutState<'data, Elf<C>>,
     per_symbol_flags: &AtomicPerSymbolFlags,
@@ -9002,6 +8999,8 @@ fn select_copy_relocation_alternatives<'data, C: ElfClass>(
             .fetch_or(ValueFlags::COPY_RELOCATION);
 
         info.consider_symbol(symbol_id, symbol.is_weak(), symbol.size());
+
+        state.object.dynamic_symbol_used(i, state)?;
     }
 
     Ok(())
@@ -9011,8 +9010,10 @@ fn allocate_for_copy_relocations<'data, C: ElfClass>(
     state: &layout::DynamicLayoutState<'data, Elf<C>>,
     common: &mut CommonGroupState<'data, Elf<C>>,
 ) -> Result {
-    for info in state.format_specific.copy_relocations.values() {
-        let storage = copy_relocation_storage(state, info)?;
+    for value in state.format_specific.copy_relocations.values() {
+        let symbol_id = value.symbol_id;
+
+        let storage = copy_relocation_storage(state, symbol_id)?;
         common.allocate(storage.part_id, storage.allocation_size);
 
         // Allocate space required for the copy relocation itself.
@@ -9024,13 +9025,13 @@ fn allocate_for_copy_relocations<'data, C: ElfClass>(
 
 fn assign_copy_relocation_addresses<'data, C: ElfClass>(
     state: &layout::DynamicLayoutState<'data, Elf<C>>,
-    copy_relocations: &[&CopyRelocationInfo],
+    copy_relocation_symbols: &[SymbolId],
     memory_offsets: &mut OutputSectionPartMap<u64>,
 ) -> Result<HashMap<u64, u64>> {
-    copy_relocations
+    copy_relocation_symbols
         .iter()
-        .map(|info| {
-            let storage = copy_relocation_storage(state, info)?;
+        .map(|symbol_id| {
+            let storage = copy_relocation_storage(state, *symbol_id)?;
             let output_address = memory_offsets.get(storage.part_id);
             memory_offsets.increment(storage.part_id, storage.allocation_size);
 
@@ -9047,9 +9048,9 @@ struct CopyRelocationStorage {
 
 fn copy_relocation_storage<C: ElfClass>(
     state: &layout::DynamicLayoutState<'_, Elf<C>>,
-    info: &CopyRelocationInfo,
+    symbol_id: SymbolId,
 ) -> Result<CopyRelocationStorage> {
-    let symbol_index = state.symbol_id_range.id_to_input(info.symbol_id);
+    let symbol_index = state.symbol_id_range.id_to_input(symbol_id);
     let symbol = state.object.symbol(symbol_index)?;
     let section_index = state
         .object
@@ -9061,7 +9062,7 @@ fn copy_relocation_storage<C: ElfClass>(
     Ok(CopyRelocationStorage {
         input_address: symbol.value(),
         part_id: output_section_id::BSS.regular_part_id::<Elf<C>>(alignment),
-        allocation_size: alignment.align_up(info.size),
+        allocation_size: alignment.align_up(symbol.size()),
     })
 }
 
