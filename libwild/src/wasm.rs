@@ -3352,7 +3352,7 @@ fn resolve_one_import<'data>(
             };
             // Only calls that survive GC can observe a type mismatch, and the definition must
             // still be present to compare against.
-            if is_called_directly(input, sym_offset) && local_defined_index != WASM_DEAD_INDEX {
+            if local_defined_index != WASM_DEAD_INDEX {
                 let import_ty = input
                     .function_imports
                     .get(sym.index as usize)
@@ -3363,7 +3363,7 @@ fn resolve_one_import<'data>(
                     .get(local_defined_index as usize)
                     .and_then(|&type_index| def_input.types.get(type_index as usize))
                     .context("Wasm defined function type out of range")?;
-                if import_ty != def_ty {
+                if import_ty != def_ty && is_called_directly(input, sym_offset) {
                     return Err(type_mismatch_error(
                         "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
                     ));
