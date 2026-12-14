@@ -44,14 +44,14 @@ impl<'data> LayoutRules<'data> {
     pub(crate) fn is_orphan<P: Platform>(
         &self,
         section_name: &[u8],
-        file_name: Option<&[u8]>,
+        file: Option<SectionRuleInput>,
         section_header: &impl SectionHeader,
     ) -> bool {
         if section_header.should_exclude() | section_header.is_null() {
             return false;
         }
 
-        if let Some(rule) = self.section_rules.lookup_rule(section_name, file_name) {
+        if let Some(rule) = self.section_rules.lookup_rule(section_name, file) {
             if rule.outcome == SectionRuleOutcome::Discard {
                 return false;
             }
@@ -108,6 +108,90 @@ impl<'data> SectionNameMatcher<'data> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SectionRuleInput<'data> {
+    filename: &'data [u8],
+    archive_filename: Option<&'data [u8]>,
+    basename: Option<&'data [u8]>,
+}
+
+impl<'data> SectionRuleInput<'data> {
+    pub(crate) fn new(input: InputRef<'data>) -> Self {
+        if let Some(entry) = input.entry {
+            let filename = entry.identifier.as_slice();
+
+            Self {
+                filename,
+                archive_filename: Some(input.file.script_filename.as_os_str().as_encoded_bytes()),
+                basename: Some(filename),
+            }
+        } else {
+            Self {
+                filename: input.file.script_filename.as_os_str().as_encoded_bytes(),
+                archive_filename: input
+                    .file
+                    .thin_archive_filename
+                    .map(|path| path.as_os_str().as_encoded_bytes()),
+                basename: input
+                    .file
+                    .filename
+                    .file_name()
+                    .map(|name| name.as_encoded_bytes()),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExcludedFilePattern {
+    File(Pattern),
+    Archive { archive: Pattern, member: Pattern },
+    NonArchive(Pattern),
+}
+
+impl ExcludedFilePattern {
+    fn new(pattern: &[u8]) -> Result<Self> {
+        let Some(colon) = pattern.iter().position(|&byte| byte == b':') else {
+            return Ok(Self::File(compile_pattern(pattern, GlobSyntax::Gnu)?));
+        };
+
+        let archive = &pattern[..colon];
+        let member = &pattern[colon + 1..];
+        let member = compile_pattern(
+            if member.is_empty() { b"*" } else { member },
+            GlobSyntax::Gnu,
+        )?;
+
+        if archive.is_empty() {
+            Ok(Self::NonArchive(member))
+        } else {
+            Ok(Self::Archive {
+                archive: compile_pattern(archive, GlobSyntax::Gnu)?,
+                member,
+            })
+        }
+    }
+
+    fn matches(&self, file: SectionRuleInput) -> bool {
+        match self {
+            Self::File(pattern) => {
+                pattern.matches(file.filename)
+                    || file
+                        .archive_filename
+                        .is_some_and(|name| pattern.matches(name))
+            }
+            Self::Archive { archive, member } => {
+                file.archive_filename
+                    .is_some_and(|name| archive.matches(name))
+                    && member.matches(file.filename)
+            }
+            Self::NonArchive(pattern) => {
+                file.archive_filename.is_none() && pattern.matches(file.filename)
+            }
+        }
+    }
+}
+
 /// A rule for determining what should be done with some input sections.
 #[derive(Debug, Clone)]
 pub(crate) struct SectionRule<'data> {
@@ -119,7 +203,7 @@ pub(crate) struct SectionRule<'data> {
     input_file_pattern: Option<Pattern>,
 
     /// Pre-compiled glob patterns for input filenames excluded via `EXCLUDE_FILE(...)`.
-    excluded_file_patterns: Vec<Pattern>,
+    excluded_file_patterns: Vec<ExcludedFilePattern>,
 
     /// What to do if the rule matches.
     outcome: SectionRuleOutcome,
@@ -616,7 +700,7 @@ impl<'data> SectionRule<'data> {
             .transpose()?;
         let excluded_file_patterns = exclude_files
             .iter()
-            .map(|p| compile_pattern(p, GlobSyntax::Gnu))
+            .map(|p| ExcludedFilePattern::new(p))
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let name_matcher = match analyze_glob_pattern(pattern) {
@@ -641,7 +725,7 @@ impl<'data> SectionRule<'data> {
     }
 
     #[inline(always)]
-    fn matches(&self, section_name: &[u8], file_name: Option<&[u8]>) -> bool {
+    fn matches(&self, section_name: &[u8], file: Option<SectionRuleInput>) -> bool {
         let section_matches = match &self.name_matcher {
             SectionNameMatcher::Exact(name) => section_name == name.as_ref(),
             SectionNameMatcher::Prefix(prefix) => section_name.starts_with(prefix),
@@ -653,8 +737,8 @@ impl<'data> SectionRule<'data> {
         }
 
         if !self.excluded_file_patterns.is_empty()
-            && let Some(name) = file_name
-            && self.excluded_file_patterns.iter().any(|p| p.matches(name))
+            && let Some(file) = file
+            && self.excluded_file_patterns.iter().any(|p| p.matches(file))
         {
             return false;
         }
@@ -665,7 +749,7 @@ impl<'data> SectionRule<'data> {
         };
 
         // If the caller didn't provide a filename, only match rules with no file filter.
-        let Some(name) = file_name else {
+        let Some(name) = file.and_then(|file| file.basename) else {
             return false;
         };
 
@@ -771,25 +855,25 @@ impl<'data> SectionRules<'data> {
     pub(crate) fn lookup_rule(
         &self,
         section_name: &[u8],
-        file_name: Option<&[u8]>,
+        file: Option<SectionRuleInput>,
     ) -> Option<&SectionRule<'data>> {
         let hash = section_name_prefix_hash(section_name)?;
         self.rules
-            .find(hash, |rule| rule.matches(section_name, file_name))
+            .find(hash, |rule| rule.matches(section_name, file))
     }
 
     #[inline(always)]
     pub(crate) fn lookup<P: Platform>(
         &self,
         section_name: &[u8],
-        file_name: Option<&[u8]>,
+        file: Option<SectionRuleInput>,
         section_header: &impl SectionHeader,
     ) -> SectionRuleOutcome {
         if section_header.should_exclude() {
             return SectionRuleOutcome::Discard;
         }
 
-        if let Some(rule) = self.lookup_rule(section_name, file_name) {
+        if let Some(rule) = self.lookup_rule(section_name, file) {
             return match rule.outcome {
                 SectionRuleOutcome::Section(info) if !section_header.is_alloc() => {
                     if section_name.starts_with(b".debug_") {

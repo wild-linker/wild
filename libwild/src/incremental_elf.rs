@@ -59,6 +59,7 @@ use crate::layout::Section;
 use crate::layout::SectionResolution;
 use crate::layout::SymbolCopyInfo;
 use crate::layout_rules::LayoutRulesBuilder;
+use crate::layout_rules::SectionRuleInput;
 use crate::layout_rules::SectionRuleOutcome;
 use crate::layout_rules::SectionRules;
 use crate::output_kind::OutputKind;
@@ -1264,11 +1265,7 @@ impl<'data> PreparedObject<'data> {
         section_rules: &SectionRules,
         allocator: &mut SectionAllocator,
     ) -> Result {
-        let filename = input
-            .file
-            .filename
-            .file_name()
-            .map(|name| name.as_encoded_bytes());
+        let file = Some(SectionRuleInput::new(input));
 
         for (index, section) in object.enumerate_sections() {
             if !section.sh_flags(LittleEndian).contains(elf::SHF_ALLOC)
@@ -1280,7 +1277,7 @@ impl<'data> PreparedObject<'data> {
             let name = object.section_name(index)?;
             let size = section.sh_size(LittleEndian);
 
-            let section_id = match section_rules.lookup::<Elf64>(name, filename, section) {
+            let section_id = match section_rules.lookup::<Elf64>(name, file, section) {
                 SectionRuleOutcome::EhFrame => {
                     self.sections[index.0] = SectionSlot::FrameData(index);
                     self.parts[index.0] = part_id::EH_FRAME;
