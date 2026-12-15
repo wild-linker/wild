@@ -5542,27 +5542,13 @@ struct TagTarget {
     tag_index: usize,
 }
 
-/// Resolve and emit all tags without garbage collection.
-/// Imported and defined tags share a separate module index space.
-///
-/// TODO: Implement a proper GC phase for tags. The number of tags is usually small, so we keep
-/// all of them for now. Known limitation: an undefined tag referenced only by functions that are
-/// removed by GC is still treated as referenced, so the link can fail with Wild while wasm-ld
-/// accepts it.
-fn layout_tags<'data>(
+/// Resolve each object's tags (imported and defined) to their final target based on the symbol
+/// table. Unresolved tags map to themselves.
+fn resolve_tags<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
-    maps: &mut [WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
     file_indices: &HashMap<crate::input_data::FileId, usize>,
-) -> Result<(Vec<wasm_encoder::TagType>, Vec<OutputImport<'data>>)> {
-    timing_phase!("Build per-object Wasm tag maps");
-    let convert_tag_ty = |obj: usize, ty: wasmparser::TagType| -> Result<wasm_encoder::TagType> {
-        Ok(wasm_encoder::TagType {
-            kind: wasm_encoder::TagKind::Exception,
-            func_type_idx: remap_wasm_index(&maps[obj].type_indices, ty.func_type_idx, "tag type")?,
-        })
-    };
-
+) -> Result<Vec<Vec<TagTarget>>> {
     let mut targets = inputs
         .iter()
         .enumerate()
@@ -5576,7 +5562,6 @@ fn layout_tags<'data>(
         })
         .collect_vec();
 
-    // First resolve all the tags based on symbol table.
     for (obj, input) in inputs.iter().enumerate() {
         for &symbol_offset in &input.tag_symbol_indices {
             // Covers both imports and defined tags overridden by another definition.
@@ -5603,13 +5588,36 @@ fn layout_tags<'data>(
         }
     }
 
+    Ok(targets)
+}
+
+/// Resolve and emit all tags. Imported and defined tags share a separate module index space.
+///
+/// TODO: Implement a proper GC phase for tags. The number of tags is usually small, so we keep
+/// all of them for now. Known limitation: an undefined tag referenced only by functions that are
+/// removed by GC is still treated as referenced, so the link can fail with Wild while wasm-ld
+/// accepts it.
+fn layout_tags<'data>(
+    inputs: &[WasmObjectLayoutInput<'data>],
+    maps: &mut [WasmObjectIndexMap],
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_indices: &HashMap<crate::input_data::FileId, usize>,
+) -> Result<(Vec<wasm_encoder::TagType>, Vec<OutputImport<'data>>)> {
+    timing_phase!("Build per-object Wasm tag maps");
+    let convert_tag_ty = |obj: usize, ty: wasmparser::TagType| -> Result<wasm_encoder::TagType> {
+        Ok(wasm_encoder::TagType {
+            kind: wasm_encoder::TagKind::Exception,
+            func_type_idx: remap_wasm_index(&maps[obj].type_indices, ty.func_type_idx, "tag type")?,
+        })
+    };
+
+    let targets = resolve_tags(inputs, symbol_db, file_indices)?;
     let mut output_indices = targets
         .iter()
         .map(|t| vec![WASM_DEAD_INDEX; t.len()])
         .collect_vec();
 
-    // Then iterate all the imported tags and if not resolved locally, create the output import
-    // table.
+    // Iterate all the imported tags and if not resolved locally, create the output import table.
     let mut imports = Vec::new();
     let mut shared = HashMap::new();
     let mut unresolved = Vec::new();
