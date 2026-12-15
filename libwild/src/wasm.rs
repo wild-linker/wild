@@ -5544,6 +5544,11 @@ struct TagTarget {
 
 /// Resolve and emit all tags without garbage collection.
 /// Imported and defined tags share a separate module index space.
+///
+/// TODO: Implement a proper GC phase for tags. The number of tags is usually small, so we keep
+/// all of them for now. Known limitation: an undefined tag referenced only by functions that are
+/// removed by GC is still treated as referenced, so the link can fail with Wild while wasm-ld
+/// accepts it.
 fn layout_tags<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
     maps: &mut [WasmObjectIndexMap],
