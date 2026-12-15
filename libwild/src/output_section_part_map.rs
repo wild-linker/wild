@@ -128,9 +128,7 @@ impl<T: Default> OutputSectionPartMap<T> {
 
 impl OutputSectionPartMap<u64> {
     pub(crate) fn increment(&mut self, part_id: PartId, size: u64) {
-        // Sizes can come from input and need to be saturated.
-        let value = self.get_mut(part_id);
-        *value = value.saturating_add(size);
+        *self.get_mut(part_id) += size;
     }
 
     pub(crate) fn decrement(&mut self, part_id: PartId, size: u64) {
