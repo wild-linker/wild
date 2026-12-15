@@ -18,6 +18,12 @@
 //#Config:no-gc:base
 //#LinkArgs:-no-pie --eh-frame-hdr --no-gc-sections
 
+//#Config:one-group:no-pie
+//#WildExtraLinkArgs:--no-threads
+
+//#Config:two-files-per-group:one-group
+//#Env:WILD_FILES_PER_GROUP=2
+
 //#Config:size:no-pie
 // Four CIEs: no personality (24 bytes), `DW.ref.pers` (28 bytes) and one for each of the two
 // `local_pers` (28 bytes each). Six FDEs (20 bytes without a personality, 24 with one), plus the
