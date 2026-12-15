@@ -154,6 +154,7 @@ define_wasm_sections! {
     (WasmCustom, WASM_CUSTOM, b"WASM_CUSTOM"),
     (WasmDebug, WASM_DEBUG, b"WASM_DEBUG"),
     (WasmName, WASM_NAME, b"name"),
+    (WasmProducers, WASM_PRODUCERS, b"producers"),
     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
 }
 
@@ -254,6 +255,14 @@ pub(crate) struct SectionHeader {
 impl SectionHeader {
     pub(crate) fn payload_range_usize(&self) -> Range<usize> {
         self.payload_range.start as usize..self.payload_range.end as usize
+    }
+
+    /// For a custom section, its name and the payload that follows the name.
+    fn custom_name_and_data<'data>(&self, data: &'data [u8]) -> Option<(&'data [u8], &'data [u8])> {
+        let name_range = self.name_range.as_ref()?;
+        let name = data.get(name_range.start as usize..name_range.end as usize)?;
+        let payload = data.get(name_range.end as usize..self.payload_range.end as usize)?;
+        Some((name, payload))
     }
 }
 
@@ -461,6 +470,73 @@ pub(crate) struct DebugSectionInput<'data> {
     pub(crate) data: &'data [u8],
 }
 
+pub(crate) const PRODUCERS_SECTION_NAME: &str = "producers";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProducerField {
+    Language,
+    ProcessedBy,
+    Sdk,
+}
+
+impl ProducerField {
+    /// In the order wasm-ld writes them.
+    pub(crate) const ALL: [Self; 3] = [Self::Language, Self::ProcessedBy, Self::Sdk];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Language => "language",
+            Self::ProcessedBy => "processed-by",
+            Self::Sdk => "sdk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WasmProducer<'data> {
+    pub(crate) field: ProducerField,
+    pub(crate) name: &'data str,
+    pub(crate) version: &'data str,
+}
+
+/// Like LLVM, rejects a repeated field and a producer repeated within a field.
+fn parse_producers_section<'data>(
+    reader: BinaryReader<'data>,
+    out: &mut Vec<WasmProducer<'data>>,
+) -> Result {
+    let mut seen_fields = [false; ProducerField::ALL.len()];
+    for field in wasmparser::ProducersSectionReader::new(reader)? {
+        let field = field?;
+        let kind = ProducerField::ALL
+            .into_iter()
+            .find(|kind| kind.name() == field.name)
+            .with_context(|| format!("unknown field `{}`", field.name))?;
+        ensure!(
+            !std::mem::replace(&mut seen_fields[kind as usize], true),
+            "repeated field `{}`",
+            field.name
+        );
+        let field_start = out.len();
+        for value in field.values {
+            let value = value?;
+            ensure!(
+                out[field_start..]
+                    .iter()
+                    .all(|seen| seen.name != value.name),
+                "repeated producer `{}` in field `{}`",
+                value.name,
+                field.name
+            );
+            out.push(WasmProducer {
+                field: kind,
+                name: value.name,
+                version: value.version,
+            });
+        }
+    }
+    Ok(())
+}
+
 macro_rules! wasm_section_reader {
     ($($fn_name:ident, $id:expr, $reader:ident;)*) => {
         $(
@@ -489,15 +565,25 @@ impl<'data> File<'data> {
                 ) {
                     return None;
                 }
-                let name_range = header.name_range.as_ref()?;
-                let name = self
-                    .data
-                    .get(name_range.start as usize..name_range.end as usize)?;
-                let data = self
-                    .data
-                    .get(name_range.end as usize..header.payload_range.end as usize)?;
+                let (name, data) = header.custom_name_and_data(self.data)?;
                 Some(CustomSectionInput { name, data })
             })
+    }
+
+    fn producers(&self) -> Result<Vec<WasmProducer<'data>>> {
+        let mut producers = Vec::new();
+        for header in &self.sections {
+            let Some((name, payload)) = header.custom_name_and_data(self.data) else {
+                continue;
+            };
+            if name != PRODUCERS_SECTION_NAME.as_bytes() {
+                continue;
+            }
+            let offset = u64::from(header.payload_range.end) - payload.len() as u64;
+            parse_producers_section(BinaryReader::new(payload, offset), &mut producers)
+                .context("invalid Wasm producers section")?;
+        }
+        Ok(producers)
     }
 
     fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
@@ -505,16 +591,10 @@ impl<'data> File<'data> {
             .iter()
             .enumerate()
             .filter_map(|(index, header)| {
-                let name_range = header.name_range.as_ref()?;
-                let name = self
-                    .data
-                    .get(name_range.start as usize..name_range.end as usize)?;
+                let (name, data) = header.custom_name_and_data(self.data)?;
                 if !is_debug_section_name(name) {
                     return None;
                 }
-                let data = self
-                    .data
-                    .get(name_range.end as usize..header.payload_range.end as usize)?;
                 Some(DebugSectionInput {
                     name,
                     section_index: index as u32,
@@ -1090,6 +1170,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) encoded_metadata: EncodedMetadata,
     pub(crate) name_inputs: WasmNameInputs<'data>,
     pub(crate) target_feature_inputs: Vec<WasmInputTargetFeature<'data>>,
+    pub(crate) producers: Vec<WasmProducer<'data>>,
     pub(crate) custom_sections: Vec<CustomSectionInput<'data>>,
     pub(crate) debug_sections: Vec<DebugSectionInput<'data>>,
     pub(crate) extra_features: &'data [String],
@@ -2326,6 +2407,7 @@ struct WasmObjectLayoutInput<'data> {
     tag_symbol_indices: Vec<usize>,
     init_funcs: &'data [object::wasm::InitFunc],
     target_features: &'data [object::wasm::TargetFeature<'data>],
+    producers: Vec<WasmProducer<'data>>,
     symbol_id_range: crate::symbol_db::SymbolIdRange,
     file_id: crate::input_data::FileId,
     defined_function_live_ordinal: Vec<u32>,
@@ -2592,6 +2674,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 .collect(),
             init_funcs: file.init_funcs.as_slice(),
             target_features: file.target_features.as_slice(),
+            producers: file.producers()?,
             symbol_id_range,
             file_id,
             defined_function_live_ordinal: pack_live_ordinals(&layout.gc_defined_functions),
@@ -5952,6 +6035,7 @@ where
             .map(|((object, section_slots, state), decoded)| {
                 verbose_timing_phase!("Collect Wasm object layout input");
                 WasmObjectLayoutInput::from_file(object, section_slots, state, decoded)
+                    .with_context(|| format!("failed to read {}", symbol_db.file(state.file_id)))
             })
             .collect::<Result<Vec<_>>>()?
     };
@@ -6375,6 +6459,12 @@ where
         .collect();
     layout.extra_features = &symbol_db.args.extra_features;
     layout.features = symbol_db.args.features.as_deref();
+    if symbol_db.args.emit_stripped_section(PRODUCERS_SECTION_NAME) {
+        layout.producers = layout_inputs
+            .iter()
+            .flat_map(|input| input.producers.iter().copied())
+            .collect();
+    }
     layout.custom_sections = layout_inputs
         .iter()
         .flat_map(|input| input.custom_sections.iter().copied())
@@ -7925,6 +8015,7 @@ mod tests {
             tag_symbol_indices: Vec::new(),
             init_funcs: &[],
             target_features: features,
+            producers: Vec::new(),
             symbol_id_range: crate::symbol_db::SymbolIdRange::empty(),
             file_id: crate::input_data::FileId::new(0, file),
             defined_function_live_ordinal: Vec::new(),

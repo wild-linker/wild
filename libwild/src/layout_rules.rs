@@ -118,6 +118,9 @@ pub(crate) struct SectionRule<'data> {
     /// files.
     input_file_pattern: Option<Pattern>,
 
+    /// Pre-compiled glob patterns for input filenames excluded via `EXCLUDE_FILE(...)`.
+    excluded_file_patterns: Vec<Pattern>,
+
     /// What to do if the rule matches.
     outcome: SectionRuleOutcome,
 
@@ -134,6 +137,9 @@ pub(crate) enum SectionRuleOutcome {
     /// As `Custom`, but the section is kept even if nothing references it, like `KEEP` in a
     /// linker script.
     CustomKeep,
+    /// As `Custom`, but GC treats the section like debug info. It's kept even if nothing references
+    /// it, without keeping the sections that it references.
+    CustomNonAlloc,
     EhFrame,
     NoteGnuProperty,
     NoteGnuStack,
@@ -277,11 +283,14 @@ impl<'data> LayoutRulesBuilder<'data> {
                                     match contents_cmd {
                                         ContentsCommand::Matcher(matcher) => {
                                             for pattern in &matcher.input_section_name_patterns {
-                                                self.add_section_rule(SectionRule::new(
-                                                    pattern.name,
-                                                    matcher.input_file_pattern,
-                                                    crate::layout_rules::SectionRuleOutcome::Discard,
-                                                )?);
+                                                self.add_section_rule(
+                                                    SectionRule::with_excluded_files(
+                                                        pattern.name,
+                                                        matcher.input_file_pattern,
+                                                        &pattern.exclude_files,
+                                                        crate::layout_rules::SectionRuleOutcome::Discard,
+                                                    )?,
+                                                );
                                             }
                                         }
                                         _ => crate::bail!("Illegal use of /DISCARD/ section"),
@@ -389,11 +398,14 @@ impl<'data> LayoutRulesBuilder<'data> {
                                                 primary_section_id, output_info
                                             );
 
-                                            self.add_section_rule(SectionRule::new(
-                                                pattern.name,
-                                                matcher.input_file_pattern,
-                                                outcome,
-                                            )?);
+                                            self.add_section_rule(
+                                                SectionRule::with_excluded_files(
+                                                    pattern.name,
+                                                    matcher.input_file_pattern,
+                                                    &pattern.exclude_files,
+                                                    outcome,
+                                                )?,
+                                            );
                                         }
 
                                         last_section_id = Some(section_id);
@@ -586,9 +598,22 @@ impl<'data> SectionRule<'data> {
         input_file_pattern: Option<&'data [u8]>,
         outcome: SectionRuleOutcome,
     ) -> Result<Self> {
+        Self::with_excluded_files(pattern, input_file_pattern, &[], outcome)
+    }
+
+    pub(crate) fn with_excluded_files(
+        pattern: &'data [u8],
+        input_file_pattern: Option<&'data [u8]>,
+        exclude_files: &[&'data [u8]],
+        outcome: SectionRuleOutcome,
+    ) -> Result<Self> {
         let compiled_file_pattern = input_file_pattern
             .map(|pattern| compile_pattern(pattern, GlobSyntax::Gnu))
             .transpose()?;
+        let excluded_file_patterns = exclude_files
+            .iter()
+            .map(|p| compile_pattern(p, GlobSyntax::Gnu))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let name_matcher = match analyze_glob_pattern(pattern) {
             GlobPatternType::Exact => SectionNameMatcher::Exact(Cow::Borrowed(pattern)),
@@ -605,6 +630,7 @@ impl<'data> SectionRule<'data> {
         Ok(Self {
             name_matcher,
             input_file_pattern: compiled_file_pattern,
+            excluded_file_patterns,
             outcome,
             from_linker_script: true,
         })
@@ -619,6 +645,13 @@ impl<'data> SectionRule<'data> {
         };
 
         if !section_matches {
+            return false;
+        }
+
+        if !self.excluded_file_patterns.is_empty()
+            && let Some(name) = file_name
+            && self.excluded_file_patterns.iter().any(|p| p.matches(name))
+        {
             return false;
         }
 
@@ -662,6 +695,7 @@ impl<'data> SectionRule<'data> {
         SectionRule {
             name_matcher: SectionNameMatcher::Prefix(name),
             input_file_pattern: None,
+            excluded_file_patterns: Vec::new(),
             outcome: SectionRuleOutcome::SortedSection(SectionOutputInfo::keep(section_id)),
             from_linker_script: false,
         }
@@ -674,6 +708,7 @@ impl<'data> SectionRule<'data> {
         SectionRule {
             name_matcher: SectionNameMatcher::Exact(Cow::Borrowed(name)),
             input_file_pattern: None,
+            excluded_file_patterns: Vec::new(),
             outcome,
             from_linker_script: false,
         }
@@ -686,6 +721,7 @@ impl<'data> SectionRule<'data> {
         SectionRule {
             name_matcher: SectionNameMatcher::Prefix(name),
             input_file_pattern: None,
+            excluded_file_patterns: Vec::new(),
             outcome,
             from_linker_script: false,
         }
@@ -755,6 +791,14 @@ impl<'data> SectionRules<'data> {
 
         if section_name.is_empty() {
             return unnamed_section_output::<P>(section_header);
+        }
+
+        // Other types, e.g. SHT_GNU_ATTRIBUTES, can't simply be concatenated.
+        if !section_header.is_alloc()
+            && section_header.is_prog_bits()
+            && section_header.link_order_target().is_none()
+        {
+            return SectionRuleOutcome::CustomNonAlloc;
         }
 
         SectionRuleOutcome::Custom

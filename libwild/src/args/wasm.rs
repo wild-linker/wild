@@ -110,7 +110,7 @@ impl WasmArgs {
             .map(|(module, name)| (module.as_str(), name.as_str()))
     }
 
-    /// `name` and `target_features` are omitted by `--strip-all` unless named here.
+    /// `name`, `producers` and `target_features` are omitted by `--strip-all` unless named here.
     /// `.debug_*` and other custom sections are not preserved by this list.
     pub(crate) fn emit_stripped_section(&self, name: &str) -> bool {
         !self.strip_all || self.keep_sections.iter().any(|kept| kept == name)

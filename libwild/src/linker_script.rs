@@ -247,6 +247,7 @@ pub(crate) enum Expression<'a> {
 pub(crate) struct SectionPattern<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) sorted: bool,
+    pub(crate) exclude_files: Vec<&'a [u8]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1450,7 +1451,28 @@ fn parse_sort(input: &mut &BStr) -> winnow::Result<bool> {
     Ok(sort_kw)
 }
 
+fn parse_exclude_file<'input>(input: &mut &'input BStr) -> winnow::Result<Vec<&'input [u8]>> {
+    "EXCLUDE_FILE".parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    '('.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    let (files, _) = repeat_till(
+        1..,
+        winnow::combinator::terminated(
+            take_while(1.., |b: u8| b != b')' && !b.is_ascii_whitespace()),
+            skip_comments_and_whitespace,
+        ),
+        ')',
+    )
+    .parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    Ok(files)
+}
+
 fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPattern<'input>> {
+    let mut exclude_files = opt(parse_exclude_file)
+        .parse_next(input)?
+        .unwrap_or_default();
     let sort_kw = opt(parse_sort).parse_next(input)?;
     let sorted = sort_kw.unwrap_or(false);
 
@@ -1462,6 +1484,12 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
             .map_err(|_: ContextError| {
                 ContextError::from_external_error(input, LinkerScriptError::UnsupportedNestedSort)
             })?;
+        skip_comments_and_whitespace(input)?;
+        if exclude_files.is_empty()
+            && let Some(files) = opt(parse_exclude_file).parse_next(input)?
+        {
+            exclude_files = files;
+        }
     }
 
     skip_comments_and_whitespace(input)?;
@@ -1473,7 +1501,11 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
         skip_comments_and_whitespace(input)?;
     }
 
-    Ok(SectionPattern { name, sorted })
+    Ok(SectionPattern {
+        name,
+        sorted,
+        exclude_files,
+    })
 }
 
 fn parse_contents_assert<'input>(
@@ -1720,10 +1752,12 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                         ],
                     }),
@@ -1733,6 +1767,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            exclude_files: Vec::new(),
                         }],
                     }),
                 ],
@@ -1759,6 +1794,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b"___ksymtab+",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: Some(Expression::Number(8)),
@@ -1818,6 +1854,7 @@ mod tests {
                                         input_section_name_patterns: vec![SectionPattern {
                                             name: b".rodata.foo",
                                             sorted: false,
+                                            exclude_files: Vec::new(),
                                         }],
                                     }),
                                     ContentsCommand::SetLocation(Location {
@@ -1968,10 +2005,12 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                         ],
                     }),
@@ -1981,6 +2020,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            exclude_files: Vec::new(),
                         }],
                     }),
                 ],
@@ -2007,6 +2047,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".ctors",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: None,
@@ -2032,6 +2073,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".init",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: None,
@@ -2065,6 +2107,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    exclude_files: Vec::new(),
                                 }],
                             })],
                             alignment: None,
@@ -2110,6 +2153,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    exclude_files: Vec::new(),
                                 }],
                             })],
                             alignment: None,

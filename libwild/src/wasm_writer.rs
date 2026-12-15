@@ -13,6 +13,7 @@ use crate::wasm::CustomSectionInput;
 use crate::wasm::DebugSectionInput;
 use crate::wasm::OutputDataChunk;
 use crate::wasm::OutputDataSegment;
+use crate::wasm::ProducerField;
 use crate::wasm::WASM_DEAD_INDEX;
 use crate::wasm::Wasm;
 use crate::wasm::WasmFunctionBody;
@@ -20,6 +21,7 @@ use crate::wasm::WasmGotMemSource;
 use crate::wasm::WasmInputTargetFeature;
 use crate::wasm::WasmLayout;
 use crate::wasm::WasmObjectIndexMap;
+use crate::wasm::WasmProducer;
 use crate::wasm::WasmSymbol;
 use crate::wasm::count_output_imports;
 use crate::wasm::deferred_tls_template_pointer;
@@ -460,6 +462,10 @@ fn write_metadata_sections(
     copy_encoded_section(
         encoded.name.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_NAME),
+    )?;
+    copy_encoded_section(
+        encoded.producers.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_PRODUCERS),
     )?;
     copy_encoded_section(
         encoded.target_features.as_ref(),
@@ -1152,6 +1158,7 @@ pub(crate) struct EncodedMetadata {
     data_count: Option<Vec<u8>>,
     start: Option<Vec<u8>>,
     name: Option<Vec<u8>>,
+    producers: Option<Vec<u8>>,
     target_features: Option<Vec<u8>>,
     custom: Option<Vec<u8>>,
     debug: Option<Vec<u8>>,
@@ -1202,6 +1209,11 @@ impl EncodedMetadata {
         );
         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_START, self.start.as_ref());
         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_NAME, self.name.as_ref());
+        add_encoded_section_size(
+            sizes,
+            crate::wasm::part_id::WASM_PRODUCERS,
+            self.producers.as_ref(),
+        );
         add_encoded_section_size(
             sizes,
             crate::wasm::part_id::WASM_TARGET_FEATURES,
@@ -1309,6 +1321,13 @@ pub(crate) fn encode_metadata_sections(
         timing_phase!("Encode Wasm name section");
         if emit_name && let Some(name_section) = build_name_section(layout) {
             encoded.name = Some(name_section);
+        }
+    }
+
+    {
+        timing_phase!("Encode Wasm producers section");
+        if let Some(producers) = build_producers_section(&layout.producers) {
+            encoded.producers = Some(encode_wasm_section(&producers));
         }
     }
 
@@ -1810,6 +1829,27 @@ fn fill_name_entries(dest: &mut [u8], entries: NameEntries<'_>) {
             slots.into_par_iter().for_each(emit_entry);
         }
     }
+}
+
+pub(crate) fn build_producers_section(
+    producers: &[WasmProducer<'_>],
+) -> Option<wasm_encoder::ProducersSection> {
+    let mut section = wasm_encoder::ProducersSection::new();
+    let mut has_fields = false;
+    for field in ProducerField::ALL {
+        let mut values = wasm_encoder::ProducersField::new();
+        let mut seen = HashSet::new();
+        for producer in producers.iter().filter(|producer| producer.field == field) {
+            if seen.insert(producer.name) {
+                values.value(producer.name, producer.version);
+            }
+        }
+        if !seen.is_empty() {
+            section.field(field.name(), &values);
+            has_fields = true;
+        }
+    }
+    has_fields.then_some(section)
 }
 
 /// Merge `target_features` from linked objects and encode the output custom section.
