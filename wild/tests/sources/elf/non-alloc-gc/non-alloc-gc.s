@@ -19,6 +19,11 @@
 //#ExpectSym:in_group
 //#ExpectSection:.nonalloc_in_group size=4
 
+// LLD copies `.gnu.warning.*` to the output.
+//#Config:gnu-warning:no-gc
+//#ReferenceLinkers:bfd
+//#NoSection:.gnu.warning.unused
+
 .section .text._start,"ax",@progbits
 .globl _start
 _start:
@@ -49,6 +54,9 @@ dead:
 
 .section .metadata,"",@progbits
 .quad 0x1234
+
+.section .gnu.warning.unused,"",@progbits
+.ascii "unused is deprecated"
 
 .section .text.in_group,"axG",@progbits,grp,comdat
 .globl in_group
