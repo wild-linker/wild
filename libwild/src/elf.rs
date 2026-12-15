@@ -4801,6 +4801,11 @@ fn deduplicate_cies<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     let mut written: HashMap<CieKey<'data>, CieLocation> = HashMap::new();
 
     for (group_index, group) in groups.iter_mut().enumerate() {
+        let mut group_cies = GroupSharedCies {
+            cies: Vec::new(),
+            file_offsets: Vec::with_capacity(group.files.len() + 1),
+        };
+
         // Objects are the only files in a group that write to .eh_frame, and they write their
         // parts one after the other.
         let mut offset_in_group = 0;
@@ -4809,6 +4814,8 @@ fn deduplicate_cies<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         let mut unused_dynamic_relocations = DynamicRelocationSizes::default();
 
         for file in &mut group.files {
+            group_cies.file_offsets.push(group_cies.cies.len());
+
             let layout::FileLayoutState::Object(object) = file else {
                 continue;
             };
@@ -4823,18 +4830,21 @@ fn deduplicate_cies<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                 eh_frame_size: &mut state.eh_frame_size,
                 unused_dynamic_relocations: &mut unused_dynamic_relocations,
             };
-            let object_cies = match &state.exception_frames {
-                ExceptionFrames::Rela(entries) => context.deduplicate::<A, _>(entries),
-                ExceptionFrames::Crel(entries) => context.deduplicate::<A, _>(entries),
-            };
-            if !object_cies.is_empty() {
-                shared_cies.by_file.insert(object.file_id, object_cies);
+            match &state.exception_frames {
+                ExceptionFrames::Rela(entries) => {
+                    context.deduplicate::<A, _>(entries, &mut group_cies.cies);
+                }
+                ExceptionFrames::Crel(entries) => {
+                    context.deduplicate::<A, _>(entries, &mut group_cies.cies);
+                }
             }
 
             offset_in_group += state.eh_frame_size;
         }
 
         unused_dynamic_relocations.deallocate(&mut group.common);
+        group_cies.file_offsets.push(group_cies.cies.len());
+        shared_cies.by_group.push(group_cies);
     }
 
     shared_cies
@@ -4861,9 +4871,8 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
     fn deduplicate<A: Arch<Platform = Elf<C>>, R: Relocation<Platform = Elf<C>>>(
         &mut self,
         entries: &EhFrameEntries<'data, R>,
-    ) -> SmallVec<[SharedCie; 2]> {
-        let mut shared_cies = SmallVec::new();
-
+        shared_cies: &mut Vec<SharedCie>,
+    ) {
         // We write the CIEs and FDEs that we keep in input order, one .eh_frame section after the
         // other, so a CIE that we write goes at the size of what we keep before it. Whether we
         // write a CIE and where it goes only depend on what comes before it, so we work both out
@@ -4909,8 +4918,6 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
                 is_written_here,
             });
         }
-
-        shared_cies
     }
 
     fn key<A: Arch<Platform = Elf<C>>, R: Relocation<Platform = Elf<C>>>(
@@ -7143,16 +7150,24 @@ pub(crate) struct SharedCie {
 /// The result of `deduplicate_cies`.
 #[derive(Debug, Default)]
 pub(crate) struct SharedCies {
+    by_group: Vec<GroupSharedCies>,
+}
+
+#[derive(Debug)]
+struct GroupSharedCies {
     /// For each object, the CIEs that we loaded, in input order: ordered by section index, then by
     /// offset.
-    by_file: HashMap<FileId, SmallVec<[SharedCie; 2]>>,
+    cies: Vec<SharedCie>,
+    file_offsets: Vec<usize>,
 }
 
 impl SharedCies {
     pub(crate) fn for_file(&self, file_id: FileId) -> &[SharedCie] {
-        self.by_file
-            .get(&file_id)
-            .map_or(&[], |cies| cies.as_slice())
+        let Some(group) = self.by_group.get(file_id.group()) else {
+            return &[];
+        };
+
+        &group.cies[group.file_offsets[file_id.file()]..group.file_offsets[file_id.file() + 1]]
     }
 }
 
