@@ -320,6 +320,10 @@ impl WasmSymbol {
         self.flags.contains(object::wasm::SYM_EXPLICIT_NAME)
     }
 
+    fn requires_definition(&self) -> bool {
+        self.is_undefined() && !self.is_weak() && !self.is_explicit_name()
+    }
+
     fn has_name(&self) -> bool {
         self.name_len != 0
     }
@@ -3050,6 +3054,27 @@ fn emit_unresolved_symbol_diagnostics(
     }
 }
 
+/// Records an "undefined symbol" diagnostic for the symbol at `sym_offset`, deduplicated by file
+/// and symbol name.
+fn push_undefined_symbol_error(
+    input: &WasmObjectLayoutInput<'_>,
+    sym_offset: usize,
+    symbol_db: &SymbolDb<'_, Wasm>,
+    seen: &mut HashSet<(String, String)>,
+    errors: &mut Vec<String>,
+) -> Result {
+    let file_display = symbol_db.file(input.file_id).to_string();
+    let Some(name) = wasm_symbol_name_str(input.data, &input.symbols[sym_offset]) else {
+        bail!("{file_display}: undefined symbol with no name (linking symbol index {sym_offset})");
+    };
+    if !seen.insert((file_display.clone(), name.to_owned())) {
+        return Ok(());
+    }
+    let name = demangle_symbol_name(name, symbol_db.args.common().demangle);
+    errors.push(format!("{file_display}: undefined symbol: {name}"));
+    Ok(())
+}
+
 fn report_disallowed_unresolved_imports<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
     resolutions: &[ObjectImportResolutions],
@@ -3060,12 +3085,11 @@ fn report_disallowed_unresolved_imports<'data>(
     }
 
     let mut errors: Vec<String> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen = HashSet::new();
 
     for (input, res) in inputs.iter().zip(resolutions.iter()) {
-        let file_display = symbol_db.file(input.file_id).to_string();
         for (sym_offset, sym) in input.symbols.iter().enumerate() {
-            if !sym.is_undefined() || sym.is_weak() || sym.is_explicit_name() {
+            if !sym.requires_definition() {
                 continue;
             }
 
@@ -3093,19 +3117,9 @@ fn report_disallowed_unresolved_imports<'data>(
                 }
                 _ => false,
             };
-            if !is_unresolved {
-                continue;
+            if is_unresolved {
+                push_undefined_symbol_error(input, sym_offset, symbol_db, &mut seen, &mut errors)?;
             }
-            let Some(name) = wasm_symbol_name_str(input.data, sym) else {
-                bail!(
-                    "{file_display}: undefined symbol with no name (linking symbol index {sym_offset})"
-                );
-            };
-            if !seen.insert((file_display.clone(), name.to_owned())) {
-                continue;
-            }
-            let name = demangle_symbol_name(name, symbol_db.args.common().demangle);
-            errors.push(format!("{file_display}: undefined symbol: {name}"));
         }
     }
 
@@ -4079,11 +4093,7 @@ fn note_undefined_data_from_reloc(
     let Some(sym) = input.symbols.get(reloc.r_index as usize) else {
         return Ok(());
     };
-    if sym.kind != object::wasm::SYM_TYPE_DATA
-        || !sym.is_undefined()
-        || sym.is_weak()
-        || sym.is_explicit_name()
-    {
+    if sym.kind != object::wasm::SYM_TYPE_DATA || !sym.requires_definition() {
         return Ok(());
     }
     let symbol_id = input.symbol_id_range.offset_to_id(reloc.r_index as usize);
@@ -5598,6 +5608,7 @@ fn layout_tags<'data>(
     let mut imports = Vec::new();
     let mut shared = HashMap::new();
     let mut unresolved = Vec::new();
+    let mut seen_unresolved = HashSet::new();
     for (obj, input) in inputs.iter().enumerate() {
         for (idx, &WasmTagImport { module, name, ty }) in input.tag_imports.iter().enumerate() {
             // Imports resolved to a definition are emitted in the tag section instead.
@@ -5610,19 +5621,19 @@ fn layout_tags<'data>(
                 continue;
             }
             if symbol_db.args.unresolved_symbols != UnresolvedSymbols::Ignore
-                && input.tag_symbol_indices.iter().any(|&symbol_offset| {
-                    let sym = &input.symbols[symbol_offset];
-                    sym.index as usize == idx
-                        && sym.is_undefined()
-                        && !sym.is_weak()
-                        && !sym.is_explicit_name()
-                })
+                && let Some(&symbol_offset) =
+                    input.tag_symbol_indices.iter().find(|&&symbol_offset| {
+                        let sym = &input.symbols[symbol_offset];
+                        sym.index as usize == idx && sym.requires_definition()
+                    })
             {
-                let name = demangle_symbol_name(name, symbol_db.args.common().demangle);
-                unresolved.push(format!(
-                    "{}: undefined symbol: {name}",
-                    symbol_db.file(input.file_id)
-                ));
+                push_undefined_symbol_error(
+                    input,
+                    symbol_offset,
+                    symbol_db,
+                    &mut seen_unresolved,
+                    &mut unresolved,
+                )?;
             }
             let ty = convert_tag_ty(obj, ty)?;
             let index = if let Some(&(index, prev_ty)) = shared.get(&(module, name)) {
