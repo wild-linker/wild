@@ -137,6 +137,9 @@ pub(crate) enum SectionRuleOutcome {
     /// As `Custom`, but the section is kept even if nothing references it, like `KEEP` in a
     /// linker script.
     CustomKeep,
+    /// As `Custom`, but GC treats the section like debug info. It's kept even if nothing references
+    /// it, without keeping the sections that it references.
+    CustomNonAlloc,
     EhFrame,
     NoteGnuProperty,
     NoteGnuStack,
@@ -788,6 +791,14 @@ impl<'data> SectionRules<'data> {
 
         if section_name.is_empty() {
             return unnamed_section_output::<P>(section_header);
+        }
+
+        // Other types, e.g. SHT_GNU_ATTRIBUTES, can't simply be concatenated.
+        if !section_header.is_alloc()
+            && section_header.is_prog_bits()
+            && section_header.link_order_target().is_none()
+        {
+            return SectionRuleOutcome::CustomNonAlloc;
         }
 
         SectionRuleOutcome::Custom

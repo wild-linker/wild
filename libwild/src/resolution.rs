@@ -1889,8 +1889,14 @@ fn resolve_section<'data, P: Platform>(
             )?;
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
         }
-        outcome @ (SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep) => {
+        outcome @ (SectionRuleOutcome::Custom
+        | SectionRuleOutcome::CustomKeep
+        | SectionRuleOutcome::CustomNonAlloc) => {
             must_load |= matches!(outcome, SectionRuleOutcome::CustomKeep);
+            // Relocations in sections that are already kept should still keep their targets alive.
+            is_debug_info = matches!(outcome, SectionRuleOutcome::CustomNonAlloc)
+                && !must_load
+                && args.should_gc_sections();
             part_id = PartId::CUSTOM_PLACEHOLDER;
             unloaded_section = UnloadedSection::new();
             unloaded_section.start_stop_eligible = !section_name.starts_with(b".");
