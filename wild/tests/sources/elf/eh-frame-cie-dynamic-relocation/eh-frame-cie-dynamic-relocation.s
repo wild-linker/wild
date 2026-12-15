@@ -14,6 +14,9 @@
 //#ExpectSection:.eh_frame size=84
 //#ExpectSection:.rela.dyn size=24
 
+//#Config:one-group:pie
+//#WildExtraLinkArgs:--no-threads
+
 //#Config:static:base
 //#LinkArgs:-static --eh-frame-hdr
 //#ExpectSection:.eh_frame size=84
