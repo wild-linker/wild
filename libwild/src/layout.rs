@@ -1537,6 +1537,11 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
             let common_symbol = resources
                 .symbol_db
                 .merged_common_symbol(symbol_id, common_symbol);
+            // The size comes from the input file, can't be trusted.
+            common
+                .allocated(common_symbol.part_id)
+                .checked_add(common_symbol.size)
+                .context("The combined size of COMMON symbols is too large")?;
             common.allocate(common_symbol.part_id, common_symbol.size);
         }
 
@@ -2712,7 +2717,13 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
 
     let mut total_sizes: OutputSectionPartMap<u64> = output_sections.new_part_map();
     for group_state in group_states.iter() {
-        total_sizes.merge(&group_state.common.mem_sizes);
+        // Each group's sizes fit in a `u64`, but their sum might not.
+        for (part_id, &size) in group_state.common.mem_sizes.iter() {
+            let total = total_sizes.get_mut(part_id);
+            *total = total
+                .checked_add(size)
+                .context("The combined size of the output sections is too large")?;
+        }
     }
 
     // Compute and allocate the .gdb_index section size if --gdb-index is enabled.

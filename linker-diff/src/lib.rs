@@ -393,8 +393,6 @@ impl Config {
                 // LLVM (wasm-ld) 23.1 can garbage collect __stack_pointer if unused - leading to
                 // missing 'Global' section in many test-cases.
                 "wasm.section.Global",
-                // TODO(wasm): Wild doesn't emit `producers` yet.
-                "wasm.custom.producers",
                 // Wild names the globals that back exported data symbols, which wasm-ld leaves
                 // unnamed. The globals behind the extra exports above are named too.
                 "wasm.name.global.extra.*",

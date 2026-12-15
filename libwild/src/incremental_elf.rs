@@ -17,9 +17,13 @@ use crate::args::elf::Strip;
 use crate::bail;
 use crate::comdat::ObjectSectionGroups;
 use crate::elf::Class64;
+use crate::elf::EhFrameHdr;
+use crate::elf::EhFrameHdrEntry;
 use crate::elf::Elf64;
 use crate::elf::ElfClass;
+use crate::elf::ElfCrel;
 use crate::elf::File;
+use crate::elf::RelocationList;
 use crate::elf::RelocationRequirement;
 use crate::elf::SymbolTableSizes;
 use crate::elf::output_section_id;
@@ -101,6 +105,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use zerocopy::FromBytes as _;
 
 pub(crate) struct Session<'data, F: FileSystem> {
     linker: &'data Linker<F>,
@@ -115,6 +120,7 @@ pub(crate) struct Session<'data, F: FileSystem> {
     free: FreeList,
     symbol_table: Option<IncrementalSymbolTable>,
     runtime_relocations: RuntimeRelocations,
+    frames: Frames,
 }
 
 impl<'data, F: FileSystem> Session<'data, F> {
@@ -140,6 +146,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
                 Ok(())
             }),
             |layout| {
+                layout.format_specific.incremental_frames = Some(Default::default());
                 if !args.should_strip_all() {
                     layout.format_specific.incremental_symbols = Some(Default::default());
                 }
@@ -159,7 +166,17 @@ impl<'data, F: FileSystem> Session<'data, F> {
             },
         )?;
 
+        reserved.retain(|(part, _)| !matches!(*part, part_id::EH_FRAME | part_id::EH_FRAME_HDR));
         let free = FreeList::from_reserved(linked.layout(), reserved)?;
+
+        let initial_frames = linked
+            .layout_mut()
+            .format_specific
+            .incremental_frames
+            .take()
+            .unwrap();
+
+        let frames = Frames::new(linked.layout(), initial_frames)?;
 
         let output_path: Arc<Path> = linker.file_system.absolute_path(args.output())?.into();
 
@@ -204,6 +221,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
         };
 
         Ok(Session {
+            frames,
             runtime_relocations,
             symbol_table,
             output_options,
@@ -311,6 +329,13 @@ impl<'data, F: FileSystem> Session<'data, F> {
         }
 
         self.write_objects(&writes, output.bytes_mut(), &mut runtime_relocations)?;
+        self.frames.write(
+            self.linked.layout(),
+            &writes,
+            output.bytes_mut(),
+            &self.symbol_sizes,
+            &mut runtime_relocations,
+        )?;
         runtime_relocations.write(output.bytes_mut())?;
         self.runtime_relocations = runtime_relocations;
 
@@ -353,6 +378,8 @@ impl<'data, F: FileSystem> Session<'data, F> {
         let FileLayout::Object(object) = self.linked.layout().file_layout(file_id) else {
             unreachable!("Direct input must have an object layout");
         };
+
+        self.frames.release(object, &mut self.runtime_relocations);
 
         Ok(self.free.release_for_replacement(
             object_allocations(object, self.linked.layout())?,
@@ -554,7 +581,13 @@ impl<'data, F: FileSystem> Session<'data, F> {
             self.linked.layout(),
             updates.iter().map(|update| update.symbol_id),
             removed,
-            dependent_section_destination,
+            |object, index, layout| {
+                if matches!(object.sections[index.0], SectionSlot::FrameData(_)) {
+                    self.frames.destination(object.file_id, index)
+                } else {
+                    dependent_section_destination(object, index, layout)
+                }
+            },
         )
     }
 
@@ -665,7 +698,7 @@ impl<'data, F: FileSystem> Session<'data, F> {
         for replacement in replacements {
             let input = &mut self.objects[replacement.input_index];
             let path = replacement.object.parsed.input.file.filename.to_path_buf();
-            let write = replacement.register(&mut self.linked)?;
+            let mut write = replacement.register(&mut self.linked)?;
             input.path = path;
             input.current_file_id = write.file_id;
             replaced_objects.push((input.original_file_id, write.file_id));
@@ -673,6 +706,8 @@ impl<'data, F: FileSystem> Session<'data, F> {
             let FileLayout::Object(object) = self.linked.layout().file_layout(write.file_id) else {
                 unreachable!();
             };
+
+            self.frames.allocate(object, &mut write)?;
 
             let references = ObjectReferences::new(object, self.linked.layout())?;
             self.references.add_object(write.file_id, references);
@@ -698,6 +733,10 @@ impl<'data, F: FileSystem> Session<'data, F> {
             };
 
             for (index, range) in &write.destinations {
+                if matches!(object.sections[index.0], SectionSlot::FrameData(_)) {
+                    continue;
+                }
+
                 let bytes = output
                     .get_mut(range.clone())
                     .context("Incremental output allocation is outside the output")?;
@@ -1151,18 +1190,26 @@ fn validate_sections(object: &File<Class64>, groups: &ObjectSectionGroups) -> Re
 
 fn validate_allocated_section(name: &[u8], section: &crate::elf::SectionHeader<Class64>) -> Result {
     let flags = section.sh_flags(LittleEndian);
+    let supported_type = if name == b".eh_frame" {
+        matches!(
+            section.sh_type(LittleEndian),
+            elf::SHT_PROGBITS | elf::SHT_X86_64_UNWIND
+        )
+    } else {
+        matches!(
+            section.sh_type(LittleEndian),
+            elf::SHT_PROGBITS | elf::SHT_NOBITS
+        )
+    };
 
     ensure!(
         flags.contains(elf::SHF_ALLOC)
-            && matches!(
-                section.sh_type(LittleEndian),
-                elf::SHT_PROGBITS | elf::SHT_NOBITS
-            )
+            && supported_type
             && flags.0 & !(elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_EXECINSTR | elf::SHF_GROUP).0
                 == 0
             && !matches!(
                 name,
-                b".eh_frame" | b".sframe" | b".init" | b".fini" | b".ctors" | b".dtors"
+                b".sframe" | b".init" | b".fini" | b".ctors" | b".dtors"
             ),
         "Unsupported allocated section `{}`",
         String::from_utf8_lossy(name)
@@ -1227,6 +1274,11 @@ impl<'data> PreparedObject<'data> {
             let size = section.sh_size(LittleEndian);
 
             let section_id = match section_rules.lookup::<Elf64>(name, filename, section) {
+                SectionRuleOutcome::EhFrame => {
+                    self.sections[index.0] = SectionSlot::FrameData(index);
+                    self.parts[index.0] = part_id::EH_FRAME;
+                    continue;
+                }
                 SectionRuleOutcome::Section(info) if !info.sorted => Some(info.section_id),
                 SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep => layout
                     .output_sections
@@ -1411,12 +1463,19 @@ impl<'data> PreparedObject<'data> {
         removed: &HashSet<SymbolId>,
     ) -> Result {
         for (index, section) in object.enumerate_sections() {
-            let SectionSlot::Loaded(loaded) = self.sections[index.0] else {
-                continue;
+            let size = match self.sections[index.0] {
+                SectionSlot::Loaded(loaded) => loaded.size,
+                SectionSlot::FrameData(_) => section.sh_size(LittleEndian),
+                _ => continue,
             };
 
-            object
-                .relocations(index, &self.relocations)?
+            RetainedRelocations::new(
+                object,
+                index,
+                &self.sections[index.0],
+                &self.section_resolutions,
+                &self.relocations,
+            )?
                 .for_each(|relocation| {
                     let raw = relocation.raw_type();
 
@@ -1488,10 +1547,7 @@ impl<'data> PreparedObject<'data> {
                         self.table_entry_requests.push((definition, needed));
                     }
 
-                    ensure!(
-                        relocation.offset() <= loaded.size,
-                        "Relocation outside section"
-                    );
+                    ensure!(relocation.offset() <= size, "Relocation outside section");
 
                     Ok(classified.next_modifier)
                 })?;
@@ -1883,7 +1939,14 @@ impl<'data> ReferenceIndex<'data> {
 impl<'data> ObjectReferences<'data> {
     fn new(object: &ObjectLayout<'data, Elf64>, layout: &Layout<Elf64>) -> Result<Self> {
         Self::collect(object, layout, |index, symbols| {
-            object.relocations(index)?.for_each(|relocation| {
+            RetainedRelocations::new(
+                object.object,
+                index,
+                &object.sections[index.0],
+                &object.section_resolutions,
+                &object.relocations,
+            )?
+            .for_each(|relocation| {
                 if relocation.raw_type() != elf::R_X86_64_NONE
                     && let Some(symbol) = relocation.symbol()
                 {
@@ -1892,6 +1955,57 @@ impl<'data> ObjectReferences<'data> {
 
                 Ok(RelocationModifier::Normal)
             })
+        })
+    }
+}
+
+struct RetainedRelocations<'data> {
+    relocations: RelocationList<'data, Class64>,
+    frame_ranges: Option<Vec<Range<u64>>>,
+}
+
+impl<'data> RetainedRelocations<'data> {
+    fn new(
+        object: &File<'data, Class64>,
+        index: SectionIndex,
+        slot: &SectionSlot,
+        resolutions: &[SectionResolution],
+        relocations: &object::read::elf::RelocationSections,
+    ) -> Result<Self> {
+        let frame_ranges = if matches!(slot, SectionSlot::FrameData(_)) {
+            Some(crate::elf_writer::retained_frame_ranges(
+                object,
+                resolutions,
+                index,
+                relocations,
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            relocations: object.relocations(index, relocations)?,
+            frame_ranges,
+        })
+    }
+
+    fn for_each(
+        self,
+        mut process: impl FnMut(ElfCrel<Class64>) -> Result<RelocationModifier>,
+    ) -> Result {
+        self.relocations.for_each(|relocation| {
+            if let Some(ranges) = &self.frame_ranges {
+                let position = ranges.partition_point(|range| range.end <= relocation.offset());
+
+                if !ranges
+                    .get(position)
+                    .is_some_and(|range| range.contains(&relocation.offset()))
+                {
+                    return Ok(RelocationModifier::Normal);
+                }
+            }
+
+            process(relocation)
         })
     }
 }
@@ -1941,7 +2055,20 @@ fn reserve(
             return Ok(None);
         }
 
-        let capacity = options.extra_capacity(size)?;
+        let mut capacity = options.extra_capacity(size)?;
+
+        if part == part_id::EH_FRAME && capacity != 0 {
+            capacity = capacity
+                .max(16)
+                .checked_next_multiple_of(4)
+                .context("Incremental frame reserve overflow")?;
+        }
+
+        if part == part_id::EH_FRAME_HDR {
+            capacity = capacity
+                .checked_next_multiple_of(size_of::<crate::elf::EhFrameHdrEntry>() as u64)
+                .context("Incremental frame header reserve overflow")?;
+        }
 
         let capacity = if matches!(part, part_id::RELA_DYN_RELATIVE | part_id::RELA_DYN_GENERAL) {
             capacity
@@ -1966,6 +2093,8 @@ fn section_supports_reserve(section: OutputSectionId) -> bool {
             | output_section_id::PLT_GOT
             | output_section_id::RELA_DYN_RELATIVE
             | output_section_id::RELA_DYN_GENERAL
+            | output_section_id::EH_FRAME
+            | output_section_id::EH_FRAME_HDR
     )
 }
 
@@ -2033,6 +2162,7 @@ fn object_allocations(
     for (index, section) in object.object.enumerate_sections() {
         if !section.sh_flags(LittleEndian).contains(elf::SHF_ALLOC)
             || object.section_groups.is_discarded(index)
+            || matches!(object.sections[index.0], SectionSlot::FrameData(_))
         {
             continue;
         }
@@ -2131,6 +2261,10 @@ impl RuntimeRelocations {
             };
 
             for (index, range) in &write.destinations {
+                if matches!(object.sections[index.0], SectionSlot::FrameData(_)) {
+                    continue;
+                }
+
                 let address = object.section_resolutions[index.0].address().unwrap();
                 self.release(address..address + range.len() as u64);
             }
@@ -2719,4 +2853,392 @@ fn symbol_table_sizes<'data>(
     }
 
     Ok(sizes)
+}
+
+const MINIMUM_CIE_SIZE: usize = 16;
+
+#[derive(Debug, Default)]
+pub(crate) struct InitialFrames {
+    pub(crate) frames: Mutex<Vec<InitialFrame>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InitialFrame {
+    pub(crate) file: FileId,
+    pub(crate) section: SectionIndex,
+    pub(crate) address: u64,
+    pub(crate) size: usize,
+    pub(crate) entries: Vec<EhFrameHdrEntry>,
+}
+
+struct FrameAllocation {
+    range: Range<usize>,
+    entries: Vec<EhFrameHdrEntry>,
+}
+
+struct Frames {
+    allocations: HashMap<(FileId, SectionIndex), FrameAllocation>,
+    free: RangeAllocator,
+    allocation_changed: bool,
+    removed_entries: Vec<EhFrameHdrEntry>,
+    file_offset: usize,
+    address: u64,
+}
+
+fn eh_frame_used_size<C: ElfClass>(layout: &Layout<crate::elf::Elf<C>>) -> usize {
+    layout
+        .group_layouts
+        .iter()
+        .map(|group| group.file_sizes.get(part_id::EH_FRAME))
+        .sum()
+}
+
+pub(crate) fn initialize_eh_frame_padding<C: ElfClass>(
+    layout: &Layout<crate::elf::Elf<C>>,
+    output: &mut [u8],
+) -> Result {
+    let used = eh_frame_used_size(layout);
+
+    if output.len() > used {
+        ensure!(used >= 4, "Missing incremental .eh_frame terminator");
+        let end = output.len() - 4;
+        write_frame_placeholder(&mut output[used - 4..end])?;
+        output[end..].fill(0);
+    }
+
+    Ok(())
+}
+
+impl Frames {
+    fn new(layout: &Layout<Elf64>, initial: InitialFrames) -> Result<Self> {
+        let section = layout.section_layouts.get(output_section_id::EH_FRAME);
+        let mut allocations = HashMap::new();
+
+        for frame in initial.frames.into_inner().unwrap() {
+            let start = usize::try_from(frame.address - section.mem_offset)?;
+            ensure!(
+                frame.size == 0 || frame.size >= MINIMUM_CIE_SIZE,
+                "Incremental .eh_frame allocation is too small"
+            );
+            allocations.insert(
+                (frame.file, frame.section),
+                FrameAllocation {
+                    range: start..start + frame.size,
+                    entries: frame.entries,
+                },
+            );
+        }
+
+        let mut free = RangeAllocator::default();
+        let used = eh_frame_used_size(layout);
+
+        if section.file_size > used {
+            free.release(used - 4..section.file_size - 4);
+        }
+
+        Ok(Self {
+            allocations,
+            free,
+            allocation_changed: false,
+            removed_entries: Vec::new(),
+            file_offset: section.file_offset,
+            address: section.mem_offset,
+        })
+    }
+
+    fn release(&mut self, object: &ObjectLayout<Elf64>, runtime: &mut RuntimeRelocations) {
+        for (index, slot) in object.sections.iter().enumerate() {
+            if !matches!(slot, SectionSlot::FrameData(_)) {
+                continue;
+            }
+
+            if let Some(allocation) = self
+                .allocations
+                .remove(&(object.file_id, SectionIndex(index)))
+            {
+                self.allocation_changed = true;
+                self.removed_entries.extend(allocation.entries);
+                runtime.release(
+                    self.address + allocation.range.start as u64
+                        ..self.address + allocation.range.end as u64,
+                );
+                self.free.release(allocation.range);
+            }
+        }
+    }
+
+    fn allocate(&mut self, object: &ObjectLayout<Elf64>, write: &mut ObjectWrite) -> Result {
+        for (index, slot) in object.sections.iter().enumerate() {
+            if !matches!(slot, SectionSlot::FrameData(_)) {
+                continue;
+            }
+
+            let index = SectionIndex(index);
+            let size = crate::elf_writer::retained_frame_ranges(
+                object.object,
+                &object.section_resolutions,
+                index,
+                &object.relocations,
+            )?
+            .iter()
+            .map(|range| (range.end - range.start) as usize)
+            .sum::<usize>();
+
+            if size == 0 {
+                continue;
+            }
+
+            let size = size
+                .max(MINIMUM_CIE_SIZE)
+                .checked_next_multiple_of(4)
+                .context(".eh_frame allocation overflow")?;
+            let range = self
+                .free
+                .allocate_with_minimum_remainder(size, 0, MINIMUM_CIE_SIZE)
+                .with_context(|| {
+                    format!(
+                        "Incremental .eh_frame capacity exhausted for {}",
+                        object.input
+                    )
+                })?;
+            self.allocation_changed = true;
+            write.destinations.push((
+                index,
+                self.file_offset + range.start..self.file_offset + range.end,
+            ));
+            self.allocations.insert(
+                (object.file_id, index),
+                FrameAllocation {
+                    range,
+                    entries: Vec::new(),
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    fn destination(&self, file: FileId, section: SectionIndex) -> Result<Range<usize>> {
+        let allocation = self
+            .allocations
+            .get(&(file, section))
+            .context("Missing incremental .eh_frame allocation")?;
+        Ok(self.file_offset + allocation.range.start..self.file_offset + allocation.range.end)
+    }
+
+    fn write(
+        &mut self,
+        layout: &Layout<Elf64>,
+        writes: &[ObjectWrite],
+        output: &mut [u8],
+        symbol_sizes: &HashMap<SymbolId, u64>,
+        runtime: &mut RuntimeRelocations,
+    ) -> Result {
+        timing_phase!("Write incremental .eh_frame");
+
+        if self.allocation_changed {
+            for range in self.free.ranges() {
+                write_frame_placeholder(
+                    &mut output[self.file_offset + range.start..self.file_offset + range.end],
+                )?;
+            }
+        }
+
+        let mut added_entries = Vec::new();
+        let mut relocations = Vec::new();
+
+        for write in writes {
+            let FileLayout::Object(object) = layout.file_layout(write.file_id) else {
+                unreachable!();
+            };
+
+            for (index, range) in &write.destinations {
+                if !matches!(object.sections[index.0], SectionSlot::FrameData(_)) {
+                    continue;
+                }
+
+                let allocation = self
+                    .allocations
+                    .get_mut(&(write.file_id, *index))
+                    .context("Missing incremental .eh_frame allocation")?;
+                let address = self.address + allocation.range.start as u64;
+                runtime.release(address..address + range.len() as u64);
+                let entries = crate::elf_writer::write_fixed_eh_frame(
+                    object,
+                    layout,
+                    *index,
+                    address,
+                    &mut output[range.clone()],
+                    symbol_sizes,
+                    &mut relocations,
+                )?;
+
+                if entries != allocation.entries {
+                    self.removed_entries.append(&mut allocation.entries);
+                    added_entries.extend_from_slice(&entries);
+                    allocation.entries = entries;
+                }
+            }
+        }
+
+        for relocation in relocations {
+            runtime.insert(relocation)?;
+        }
+
+        if !added_entries.is_empty() || !self.removed_entries.is_empty() {
+            self.write_header(layout, output, &mut added_entries)?;
+            self.removed_entries.clear();
+        }
+
+        self.allocation_changed = false;
+
+        Ok(())
+    }
+
+    fn write_header(
+        &self,
+        layout: &Layout<Elf64>,
+        output: &mut [u8],
+        added: &mut [EhFrameHdrEntry],
+    ) -> Result {
+        timing_phase!("Write incremental .eh_frame_hdr");
+        let section = layout.section_layouts.get(output_section_id::EH_FRAME_HDR);
+
+        if section.file_size == 0 {
+            return Ok(());
+        }
+
+        let bytes = &mut output[section.file_offset..section.file_offset + section.file_size];
+        let (header, table) = bytes.split_at_mut(size_of::<EhFrameHdr>());
+        let header = EhFrameHdr::mut_from_bytes(header).unwrap();
+        let old_count = header.entry_count as usize;
+
+        let new_count = old_count
+            .checked_sub(self.removed_entries.len())
+            .context("Too many incremental FDE removals")?
+            .checked_add(added.len())
+            .context("Too many incremental FDEs")?;
+
+        let count = u32::try_from(new_count).context("Too many incremental FDEs")?;
+        let capacity = table.len() / size_of::<EhFrameHdrEntry>();
+
+        ensure!(
+            new_count <= capacity,
+            "Incremental .eh_frame_hdr capacity exhausted"
+        );
+
+        let entries = <[EhFrameHdrEntry]>::mut_from_bytes(
+            &mut table[..capacity * size_of::<EhFrameHdrEntry>()],
+        )
+        .unwrap();
+
+        let kept = remove_frame_header_entries(&mut entries[..old_count], &self.removed_entries)?;
+        merge_frame_header_entries(&mut entries[..new_count], kept, added);
+
+        header.entry_count = count;
+
+        if new_count < old_count {
+            table[new_count * size_of::<EhFrameHdrEntry>()
+                ..old_count * size_of::<EhFrameHdrEntry>()]
+                .fill(0);
+        }
+
+        Ok(())
+    }
+}
+
+fn remove_frame_header_entries(
+    entries: &mut [EhFrameHdrEntry],
+    removed_entries: &[EhFrameHdrEntry],
+) -> Result<usize> {
+    let mut removed = Vec::with_capacity(removed_entries.len());
+
+    for entry in removed_entries {
+        let start = entries.partition_point(|e| e.frame_ptr < entry.frame_ptr);
+        let offset = entries[start..]
+            .iter()
+            .take_while(|e| e.frame_ptr == entry.frame_ptr)
+            .position(|e| e.frame_info_ptr == entry.frame_info_ptr)
+            .context("Missing incremental FDE header entry")?;
+        removed.push(start + offset);
+    }
+
+    removed.sort_unstable();
+    let mut read = 0;
+    let mut kept = 0;
+
+    for index in removed {
+        entries.copy_within(read..index, kept);
+        kept += index - read;
+        read = index + 1;
+    }
+
+    entries.copy_within(read.., kept);
+    kept += entries.len() - read;
+
+    Ok(kept)
+}
+
+fn merge_frame_header_entries(
+    entries: &mut [EhFrameHdrEntry],
+    mut kept: usize,
+    added: &mut [EhFrameHdrEntry],
+) {
+    added.sort_unstable_by_key(|entry| entry.frame_ptr);
+    let mut end = entries.len();
+
+    for entry in added.iter().rev() {
+        if kept > 0 && entries[kept - 1].frame_ptr > entry.frame_ptr {
+            let start = entries[..kept].partition_point(|e| e.frame_ptr <= entry.frame_ptr);
+            let length = kept - start;
+            entries.copy_within(start..kept, end - length);
+            end -= length;
+            kept = start;
+        }
+
+        end -= 1;
+        entries[end] = *entry;
+    }
+}
+
+fn write_frame_placeholder(output: &mut [u8]) -> Result {
+    if output.is_empty() {
+        return Ok(());
+    }
+
+    ensure!(
+        output.len() >= MINIMUM_CIE_SIZE,
+        "Incremental .eh_frame gap is too small for a CIE"
+    );
+    let length =
+        u32::try_from(output.len() - 4).context("Incremental .eh_frame gap is too large")?;
+    output.fill(0);
+    output[..4].copy_from_slice(&length.to_le_bytes());
+    output[8..13].copy_from_slice(&[1, 0, 1, 0x78, 16]);
+    Ok(())
+}
+
+pub(crate) fn pad_frame_data(
+    output: &mut [u8],
+    used: usize,
+    last_record: Option<Range<usize>>,
+) -> Result {
+    let remaining = output.len() - used;
+
+    if remaining == 0 {
+        return Ok(());
+    }
+
+    if remaining >= MINIMUM_CIE_SIZE {
+        return write_frame_placeholder(&mut output[used..]);
+    }
+
+    let record = last_record
+        .filter(|record| record.end == used)
+        .context("Cannot pad incremental .eh_frame allocation")?;
+    let length = u32::try_from(output.len() - record.start - size_of::<u32>())?;
+    output[record.start..record.start + size_of::<u32>()].copy_from_slice(&length.to_le_bytes());
+    output[used..].fill(0);
+
+    Ok(())
 }

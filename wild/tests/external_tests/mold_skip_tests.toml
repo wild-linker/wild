@@ -72,7 +72,6 @@ tests = [
   "arch-x86_64-init-array-readonly.sh",
   "arch-x86_64-mergeable-strings-nonalloc.sh",
   "arch-x86_64-relax.sh",
-  "arch-x86_64-reloc.sh",
   "arch-x86_64-section-name.sh",
   "arch-x86_64-tbss-only.sh",
   "arch-x86_64-unique.sh",
