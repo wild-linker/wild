@@ -6491,6 +6491,9 @@ fn get_symbol_attributes<C: ElfClass>(
                                         &layout.symbol_db.section_part_ids,
                                     )
                                     .output_section_id::<elf::Elf<C>>();
+                                let output_section_id = layout
+                                    .output_sections
+                                    .primary_output_section(output_section_id);
                                 layout
                                     .output_sections
                                     .output_index_of_section(output_section_id)
