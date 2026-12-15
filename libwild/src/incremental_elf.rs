@@ -13,6 +13,7 @@ use crate::arch::Architecture;
 use crate::args::RelocationModel;
 use crate::args::elf::BuildIdOption;
 use crate::args::elf::ElfArgs;
+use crate::args::elf::IcfMode;
 use crate::args::elf::Strip;
 use crate::bail;
 use crate::comdat::ObjectSectionGroups;
@@ -809,6 +810,11 @@ fn validate_incremental_args(args: &ElfArgs) -> Result {
     ensure!(
         !args.gc_sections,
         "Incremental linking requires --no-gc-sections"
+    );
+
+    ensure!(
+        args.icf == IcfMode::None,
+        "Incremental linking does not support --icf=all"
     );
 
     ensure!(

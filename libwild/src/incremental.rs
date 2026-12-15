@@ -40,6 +40,7 @@
 //! - Changes to non-allocated comments.
 //! - STT_FILE symbols. These require keeping an object's locals together which would make updating
 //!   symtab more costly.
+//! - Identical code folding (`--icf=all`).
 
 use crate::Args;
 use crate::FileSystem;
