@@ -4876,14 +4876,6 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
                 continue;
             }
 
-            let frames_before = cie.frames_before as usize;
-            offset += entries.frames[next_frame..frames_before]
-                .iter()
-                .filter(|frame| frame.loaded)
-                .map(|frame| u64::from(frame.frame_size))
-                .sum::<u64>();
-            next_frame = frames_before;
-
             let key = self.key::<A, R>(cie);
             let (location, is_written_here) = if let Some(&location) = self.written.get(&key) {
                 // We write an identical CIE earlier, in this object or an earlier one. We allocated
@@ -4893,6 +4885,14 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
                 self.unused_dynamic_relocations.add(cie.dynamic_relocations);
                 (location, false)
             } else {
+                let frames_before = cie.frames_before as usize;
+                offset += entries.frames[next_frame..frames_before]
+                    .iter()
+                    .filter(|frame| frame.loaded)
+                    .map(|frame| u64::from(frame.frame_size))
+                    .sum::<u64>();
+                next_frame = frames_before;
+
                 let location = CieLocation {
                     group_index: self.group_index,
                     offset_in_group: self.offset_in_group + offset,
