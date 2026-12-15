@@ -2717,7 +2717,13 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
 
     let mut total_sizes: OutputSectionPartMap<u64> = output_sections.new_part_map();
     for group_state in group_states.iter() {
-        total_sizes.merge(&group_state.common.mem_sizes);
+        // Each group's sizes fit in a `u64`, but their sum might not.
+        for (part_id, &size) in group_state.common.mem_sizes.iter() {
+            let total = total_sizes.get_mut(part_id);
+            *total = total
+                .checked_add(size)
+                .context("The combined size of the output sections is too large")?;
+        }
     }
 
     // Compute and allocate the .gdb_index section size if --gdb-index is enabled.
