@@ -123,7 +123,7 @@ regex-automata = { version = "0.4.19", default-features = false, features = [
   "hybrid",
 ] }
 regex-syntax = { version = "0.8.12", default-features = false }
-serde = { version = "1.0.225", default-features = false, features = ["derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive"] }
 serde-keyvalue = { version = "0.1.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
 sharded-offset-map = { version = "0.3.1", default-features = false }
