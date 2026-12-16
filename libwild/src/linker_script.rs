@@ -1154,6 +1154,8 @@ fn parse_entry<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     let symbol_name = parse_token(input)?;
     skip_comments_and_whitespace(input)?;
     ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
     Ok(symbol_name)
 }
 
@@ -2568,5 +2570,11 @@ mod tests {
             ",
         );
         assert!(script.is_err());
+    }
+
+    #[test]
+    fn test_entry_parsing() {
+        let script = parse_script("ENTRY(foo);").unwrap();
+        assert_eq!(script.commands[0], Command::Entry(b"foo"));
     }
 }
