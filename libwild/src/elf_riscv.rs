@@ -479,6 +479,11 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     let mut prev_hi20: Option<(u64, object::SymbolIndex, i64)> = None;
     let mut new_cumulative_delta: u64 = 0;
 
+    // Relocations needn't be sorted, but we need to find deletions in offset order. The sort is
+    // stable, so each R_RISCV_RELAX stays after the relocation that it modifies.
+    let mut relocations: Vec<R> = relocations.collect();
+    relocations.sort_by_key(|rel| rel.offset());
+
     for rel in relocations {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
@@ -501,7 +506,9 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                         d.deltas()[idx - 1].cumulative_deleted
                     }
                 });
-                let output_offset = input_offset - existing_cum - new_cumulative_delta;
+                // Saturate, since overlapping deletions are only rejected later.
+                let output_offset =
+                    (input_offset - existing_cum).saturating_sub(new_cumulative_delta);
                 let p = section_output_address + output_offset;
 
                 // The alignment the assembler requested.

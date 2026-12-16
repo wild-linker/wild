@@ -6429,7 +6429,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
     prev_rescan: Option<&RescanSections>,
     output_sections: &OutputSections<'data, A::Platform>,
     address_buf: &mut Vec<u64>,
-) -> (u64, RescanCandidates) {
+) -> Result<(u64, RescanCandidates)> {
     verbose_timing_phase!("Relaxation scan pass");
 
     let (section_addresses, symbol_infos) = if let Some(rescan) = prev_rescan {
@@ -6451,6 +6451,9 @@ fn relaxation_scan_pass<'data, A: Arch>(
             address_buf,
         )
     };
+
+    // Set if any section has relaxation relocations that we can't apply.
+    let invalid = std::sync::OnceLock::new();
 
     // Scan each group.
     #[expect(clippy::type_complexity)]
@@ -6548,6 +6551,31 @@ fn relaxation_scan_pass<'data, A: Arch>(
                         let new_total_deleted: u64 =
                             raw_deltas.iter().map(|(_, b)| u64::from(*b)).sum();
 
+                        if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
+                            existing.merge_additional(raw_deltas);
+                        } else {
+                            obj.section_relax_deltas
+                                .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
+                        }
+
+                        // Check before shrinking the section, whose size could otherwise underflow.
+                        if let Some(bad) = obj
+                            .section_relax_deltas
+                            .get(sec_idx)
+                            .and_then(|d| d.find_invalid(section_bytes.len() as u64))
+                        {
+                            let _ = invalid.set(error!(
+                                "Invalid relaxation relocations in section `{}` of {}: deleting \
+                                 {} bytes at offset {:#x} would overlap another deletion or pass \
+                                 the end of the section",
+                                obj.object.section_display_name(section_index),
+                                obj.input,
+                                bad.bytes_deleted,
+                                bad.input_offset,
+                            ));
+                            continue;
+                        }
+
                         if let SectionSlot::Loaded(sec) = &mut obj.sections[sec_idx] {
                             let part_id = symbol_db.section_part_ids
                                 [obj.section_id_range.start().as_usize() + sec_idx];
@@ -6563,13 +6591,6 @@ fn relaxation_scan_pass<'data, A: Arch>(
                                     .decrement(part_id, capacity_reduction);
                                 *reductions.get_mut(part_id) += capacity_reduction;
                             }
-                        }
-
-                        if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
-                            existing.merge_additional(raw_deltas);
-                        } else {
-                            obj.section_relax_deltas
-                                .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
                         }
                     }
 
@@ -6595,7 +6616,10 @@ fn relaxation_scan_pass<'data, A: Arch>(
     // Give the allocation back so the next relaxation pass can reuse it.
     *address_buf = symbol_infos.addresses;
 
-    (total_deleted, next_rescan_candidates)
+    match invalid.into_inner() {
+        Some(error) => Err(error),
+        None => Ok((total_deleted, next_rescan_candidates)),
+    }
 }
 
 fn perform_iterative_relaxation<'data, A: Arch>(
@@ -6635,7 +6659,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
             rescan_sections.as_ref(),
             output_sections,
             &mut address_buf,
-        );
+        )?;
 
         if deleted == 0 {
             break;
