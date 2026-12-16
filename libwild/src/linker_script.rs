@@ -446,7 +446,11 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
         }
         b"AS_NEEDED" => Command::AsNeeded(parse_paren_group(input)?),
         b"SECTIONS" => Command::Sections(parse_sections(input)?),
-        b"ENTRY" => Command::Entry(parse_entry(input)?),
+        b"ENTRY" => {
+            let entry = parse_entry(input)?;
+            opt(';').parse_next(input)?;
+            Command::Entry(entry)
+        }
         b"VERSION" => Command::Version(parse_version(input)?),
         b"PROVIDE" => Command::Provide(parse_provide(input, false)?),
         b"PROVIDE_HIDDEN" => Command::Provide(parse_provide(input, true)?),
@@ -2568,5 +2572,11 @@ mod tests {
             ",
         );
         assert!(script.is_err());
+    }
+
+    #[test]
+    fn test_entry_parsing() {
+        let script = parse_script("ENTRY(foo);").unwrap();
+        assert_eq!(script.commands[0], Command::Entry(b"foo"));
     }
 }
