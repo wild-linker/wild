@@ -50,7 +50,7 @@ end lists the features required to link the Linux kernel.
 | `ASSERT(expr, "msg")` inside `SECTIONS` | ✅ | |
 | `OVERLAY { ... }` | ❌ | |
 | Output section type specifiers (`(NOLOAD)`, `(COPY)`, etc.) | 🧪 | Setting the section type using the `TYPE` attribute is not yet supported |
-| `FILL(value)` | 🧪 | Single section-level `FILL(value)` supported; per-gap changes within a section are not yet tracked |
+| `FILL(value)` | ✅ | |
 | `=fillexp` | ✅ | |
 | `AT(addr)` load-address specifier on output sections | ✅ | |
 | Numeric address between section name and `:` (e.g. `name 0 : { ... }`) | 🧪 | Only numeric literals are currently supported |
@@ -120,7 +120,7 @@ see at a glance what remains before Wild can link the kernel.
 |---------|--------|-------|
 | `OVERLAY { ... }` sections | ❌ | |
 | Output section type specifiers (`(NOLOAD)`, `(COPY)`) | ✅ | The `TYPE` attribute is not used in the kernel |
-| `FILL(value)` | 🧪 | Single section-level `FILL(value)` supported; per-gap changes within a section are not yet tracked |
+| `FILL(value)` | ✅ | |
 | `=fillexp` | ✅ | |
 | `AT(addr)` load-address specifier on output sections | ✅ | |
 | `>region` and `AT>region` memory region placement | 📅 | |

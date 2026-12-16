@@ -312,13 +312,14 @@ impl<'data> LayoutRulesBuilder<'data> {
                             };
 
                             let fill_value = sec
-                                .commands
-                                .iter()
-                                .find_map(|cmd| match cmd {
-                                    ContentsCommand::Fill(fill) => Some(fill),
-                                    _ => None,
+                                .fill
+                                .as_ref()
+                                .or_else(|| {
+                                    sec.commands.iter().rev().find_map(|cmd| match cmd {
+                                        ContentsCommand::Fill(fill) => Some(fill),
+                                        _ => None,
+                                    })
                                 })
-                                .or(sec.fill.as_ref())
                                 .map(|fill| -> Result<[u8; 4]> {
                                     let value = evaluate_const(&fill.value)?;
                                     if value > u64::from(u32::MAX) {

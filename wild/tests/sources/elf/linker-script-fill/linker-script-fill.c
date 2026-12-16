@@ -51,5 +51,7 @@ int main() { return 0; }
 //#Config:fill-command:default
 //#LinkerScript:linker-script-fill-cmd.ld
 //#ExpectSectionBytes:.fill1=0x110000009000000022 0..9
+//#ExpectSectionBytes:.fill2=0x110000009000000022 0..9
 //#ExpectSectionBytes:.fill3=0x119090909090909022 0..9
+//#ExpectSectionBytes:.fill4=0x110000009000000022 0..9
 //#CompArgs:-fPIE
