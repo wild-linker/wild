@@ -1,0 +1,13 @@
+SECTIONS {
+    .fill1 : {
+        FILL(0x90);
+        *(.fill1.first)
+        *(.fill1.second)
+    }
+
+    .fill3 : {
+        FILL(0x90909090)
+        *(.fill3.first)
+        *(.fill3.second)
+    }
+}

@@ -312,8 +312,13 @@ impl<'data> LayoutRulesBuilder<'data> {
                             };
 
                             let fill_value = sec
-                                .fill
-                                .as_ref()
+                                .commands
+                                .iter()
+                                .find_map(|cmd| match cmd {
+                                    ContentsCommand::Fill(fill) => Some(fill),
+                                    _ => None,
+                                })
+                                .or(sec.fill.as_ref())
                                 .map(|fill| -> Result<[u8; 4]> {
                                     let value = evaluate_const(&fill.value)?;
                                     if value > u64::from(u32::MAX) {
@@ -445,7 +450,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                     // The CONSTRUCTORS command is used in legacy file formats only.
                                     // On ELF it is a nop.
                                     // (https://sourceware.org/binutils/docs/ld/Output-Section-Keywords.html#index-CONSTRUCTORS)
-                                    ContentsCommand::Constructors => (),
+                                    ContentsCommand::Constructors | ContentsCommand::Fill(_) => (),
                                     ContentsCommand::Assert(assert_cmd) => {
                                         let placement = SymbolPlacement::Redirect(Redirect {
                                             kind: RedirectKind::Script,

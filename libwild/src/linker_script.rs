@@ -147,6 +147,7 @@ pub(crate) enum ContentsCommand<'a> {
     SetLocation(Location<'a>),
     Constructors,
     Assert(AssertCommand<'a>),
+    Fill(Fill<'a>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1353,11 +1354,27 @@ fn parse_contents_command<'input>(
     alt((
         parse_contents_provide,
         parse_contents_assert,
+        parse_contents_fill,
         parse_matcher,
         parse_assignment,
         parse_constructors,
     ))
     .parse_next(input)
+}
+
+fn parse_contents_fill<'input>(
+    input: &mut &'input BStr,
+) -> winnow::Result<ContentsCommand<'input>> {
+    "FILL".parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    '('.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    let fill = parse_fill(input)?;
+    skip_comments_and_whitespace(input)?;
+    ')'.parse_next(input)?;
+    opt(';').parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    Ok(ContentsCommand::Fill(fill))
 }
 
 fn parse_contents_provide<'input>(

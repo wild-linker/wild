@@ -47,3 +47,9 @@ __attribute__((section(".fill6.first"), aligned(8))) char fill7_first = 0x11;
 __attribute__((section(".fill6.second"), aligned(8))) char fill7_second = 0x22;
 
 int main() { return 0; }
+
+//#Config:fill-command:default
+//#LinkerScript:linker-script-fill-cmd.ld
+//#ExpectSectionBytes:.fill1=0x110000009000000022 0..9
+//#ExpectSectionBytes:.fill3=0x119090909090909022 0..9
+//#CompArgs:-fPIE
