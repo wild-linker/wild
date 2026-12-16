@@ -158,6 +158,8 @@
 //!
 //! ExpectDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count} segments.
 //!
+//! ExpectTagCount:{count} (Wasm) Asserts the tag section defines exactly {count} tags.
+//!
 //! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
 //! {index} is {name}. May be repeated.
 //!
@@ -746,6 +748,7 @@ struct WasmModuleInfo {
     tables: Vec<wasmparser::TableType>,
     table_imports: Vec<(String, String, wasmparser::TableType)>,
     data_segment_count: usize,
+    tag_count: usize,
 }
 
 fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
@@ -776,6 +779,7 @@ impl WasmModuleInfo {
         let mut tables = Vec::new();
         let mut table_imports = Vec::new();
         let mut data_segment_count = 0usize;
+        let mut tag_count = 0usize;
 
         for payload in Parser::new(0).parse_all(&bytes) {
             match payload? {
@@ -860,6 +864,10 @@ impl WasmModuleInfo {
                         defined_global_i32.push(i32_const_from_expr(&global.init_expr));
                     }
                 }
+                Payload::TagSection(section) => {
+                    section_names.insert("Tag".to_owned());
+                    tag_count += section.count() as usize;
+                }
                 Payload::ExportSection(section) => {
                     section_names.insert("Export".to_owned());
                     for export in section {
@@ -910,6 +918,7 @@ impl WasmModuleInfo {
             tables,
             table_imports,
             data_segment_count,
+            tag_count,
         })
     }
 
@@ -1340,6 +1349,19 @@ impl WasmModuleInfo {
                 self.path.display()
             ),
         }
+    }
+
+    fn ensure_tag_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        ensure!(
+            self.tag_count == expected,
+            "Expected {expected} tag(s) in {linker_name} output ({}), found {}",
+            self.path.display(),
+            self.tag_count
+        );
+        Ok(())
     }
 
     fn ensure_data_segment_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
@@ -2735,6 +2757,8 @@ struct Assertions {
     expected_module_name: Option<ExpectedModuleName>,
     /// Wasm: total number of segments in the data section.
     expected_data_segment_count: Option<usize>,
+    /// Wasm: total number of tags defined in the tag section.
+    expected_tag_count: Option<usize>,
     /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
     expected_data_segment_names: Vec<(u32, String)>,
     /// Wasm: DWARF values expected for named DIEs.
@@ -3681,6 +3705,13 @@ fn process_directive(
                 arg.trim()
                     .parse()
                     .with_context(|| format!("Invalid ExpectDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectTagCount" => {
+            config.assertions.expected_tag_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectTagCount: `{arg}`"))?,
             );
         }
         "ExpectDataSegmentName" => {
@@ -7124,6 +7155,7 @@ impl Assertions {
             expected_table_maximum: self.expected_table_maximum,
             expected_module_name: self.expected_module_name.clone(),
             expected_data_segment_count: self.expected_data_segment_count,
+            expected_tag_count: self.expected_tag_count,
             expected_data_segment_names: self.expected_data_segment_names.clone(),
             expected_section_bytes: self.expected_section_bytes.clone(),
             expected_dwarf_values: self.expected_dwarf_values.clone(),
@@ -7165,6 +7197,7 @@ impl Assertions {
         info.ensure_table(self.expected_table_maximum, linker_name)?;
         info.ensure_module_name(self.expected_module_name.as_ref(), linker_name)?;
         info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
+        info.ensure_tag_count(self.expected_tag_count, linker_name)?;
         info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
         info.ensure_dwarf_values(&self.expected_dwarf_values, linker_name)?;
         let obj = object::File::parse(info.bytes.as_slice()).context("Failed to parse Wasm")?;
