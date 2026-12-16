@@ -446,11 +446,7 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
         }
         b"AS_NEEDED" => Command::AsNeeded(parse_paren_group(input)?),
         b"SECTIONS" => Command::Sections(parse_sections(input)?),
-        b"ENTRY" => {
-            let entry = parse_entry(input)?;
-            opt(';').parse_next(input)?;
-            Command::Entry(entry)
-        }
+        b"ENTRY" => Command::Entry(parse_entry(input)?),
         b"VERSION" => Command::Version(parse_version(input)?),
         b"PROVIDE" => Command::Provide(parse_provide(input, false)?),
         b"PROVIDE_HIDDEN" => Command::Provide(parse_provide(input, true)?),
@@ -1158,6 +1154,8 @@ fn parse_entry<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     let symbol_name = parse_token(input)?;
     skip_comments_and_whitespace(input)?;
     ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
     Ok(symbol_name)
 }
 
