@@ -65,8 +65,9 @@
 //! ExpectSym:symbol-name [Symbol properties...] Checks that the specified symbol is defined in the
 //! output file. Can also assert some properties of that symbol. See Symbol properties below.
 //! For Wasm modules, this checks that the name is present in the export section. The `address`
-//! property, if set, is the `i32.const` initializer of a global export. Other properties are not
-//! supported for Wasm.
+//! property, if set, is the `i32.const` initializer of a global export. The `line` property, if
+//! set, reads the exported function's address from the code section and verifies it against the
+//! DWARF line program. Other properties are not supported for Wasm.
 //!
 //! ExpectDynSym:symbol-name As for ExpectSym, but for dynamic symbols. For Mach-O, checks the
 //! exports trie. `reexport=N` checks that the export forwards the same name to dylib ordinal N.
@@ -161,6 +162,13 @@
 //!
 //! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
 //! {index} is {name}. May be repeated.
+//!
+//! ExpectDwarf:{name} [properties] (Wasm) Asserts a value in the output's DWARF debug info for the
+//! DIE named {name}. Optional properties, at least one of which is required:
+//!   address=N: For a variable, asserts the address in its `DW_AT_location` expression
+//!   (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts `DW_AT_low_pc`. Dead code is
+//!   reported as `0xffffffff`.
+//!   frame-base-global=N: For a subprogram, asserts the global index in `DW_AT_frame_base`.
 
 //! ExpectSection:{section_name} [properties] Checks that the specified section exists in the
 //! output binary. Optional properties:
@@ -472,7 +480,8 @@
 //! type=notype|object|func|section|file|common|tls|ifunc: Type: string. Asserts the ELF symbol
 //! type. This property is only supported for ELF symbols.
 //!
-//! line={num} Parses debug info to check that the symbol is on the line specified.
+//! line={num} Parses debug info to check that the symbol is on the line specified. For Wasm, this
+//! is supported for exported functions.
 //!
 //! ## Program Header properties
 //!
@@ -989,11 +998,13 @@ impl WasmModuleInfo {
         for exp in expected {
             let wasm_supported = SymtabAssertions {
                 absolute_address: exp.assertions.absolute_address,
+                line: exp.assertions.line,
                 ..Default::default()
             };
             ensure!(
                 exp.assertions == wasm_supported,
-                "Symbol property assertions other than `address` are not supported for Wasm (on `{}`)",
+                "Symbol property assertions other than `address` and `line` are not supported for \
+                 Wasm (on `{}`)",
                 exp.name
             );
         }
@@ -1026,6 +1037,40 @@ impl WasmModuleInfo {
                 );
             }
         }
+
+        if expected.iter().any(|exp| exp.assertions.line.is_some()) {
+            let obj = object::File::parse(self.bytes.as_slice()).context("Failed to parse Wasm")?;
+            for exp in expected {
+                let Some(expected_line) = exp.assertions.line else {
+                    continue;
+                };
+                let sym = obj
+                    .symbols()
+                    .find(|sym| sym.name().ok() == Some(exp.name.as_str()))
+                    .with_context(|| {
+                        format!(
+                            "Failed to find symbol `{}` in Wasm debug info ({})",
+                            exp.name,
+                            self.path.display()
+                        )
+                    })?;
+                let address = sym.address();
+                let actual_line = lookup_line_for_wasm_symbol(&obj, address, sym.size())
+                    .with_context(|| {
+                        format!("Error reading line info for `{}` (0x{address:x})", exp.name)
+                    })?
+                    .with_context(|| {
+                        format!("Missing line info for `{}` (0x{address:x})", exp.name)
+                    })?;
+                ensure!(
+                    actual_line == expected_line,
+                    "Expected symbol `{}` to be on line {expected_line}, but it was on line \
+                     {actual_line}",
+                    exp.name
+                );
+            }
+        }
+
         for name in absent {
             ensure!(
                 !self.export_names.contains(name),
@@ -1387,6 +1432,156 @@ impl WasmModuleInfo {
         }
         Ok(())
     }
+
+    fn ensure_dwarf_values(&self, expected: &[ExpectedDwarfValue], linker_name: &str) -> Result {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let obj = object::File::parse(self.bytes.as_slice()).context("Failed to parse Wasm")?;
+        for exp in expected {
+            let values = lookup_wasm_dwarf_values(&obj, &exp.name).with_context(|| {
+                format!(
+                    "Error reading DWARF values for `{}` in {linker_name} output ({})",
+                    exp.name,
+                    self.path.display()
+                )
+            })?;
+            let values = values.with_context(|| {
+                format!(
+                    "Failed to find a DWARF DIE named `{}` in {linker_name} output ({})",
+                    exp.name,
+                    self.path.display()
+                )
+            })?;
+            if let Some(expected_address) = exp.assertions.address {
+                let actual = values.address.with_context(|| {
+                    format!(
+                        "DWARF DIE `{}` has no address in {linker_name} output ({})",
+                        exp.name,
+                        self.path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_address,
+                    "Expected DWARF address 0x{expected_address:x} for `{}` in {linker_name} \
+                     output ({}), found 0x{actual:x}",
+                    exp.name,
+                    self.path.display()
+                );
+            }
+            if let Some(expected_global) = exp.assertions.frame_base_global {
+                let actual = values.frame_base_global.with_context(|| {
+                    format!(
+                        "DWARF subprogram `{}` has no frame-base global in {linker_name} output \
+                         ({})",
+                        exp.name,
+                        self.path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_global,
+                    "Expected DWARF frame-base global {expected_global} for `{}` in {linker_name} \
+                     output ({}), found {actual}",
+                    exp.name,
+                    self.path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct WasmDwarfValues {
+    address: Option<u64>,
+    frame_base_global: Option<u64>,
+}
+
+fn lookup_wasm_dwarf_values(obj: &object::File, name: &str) -> Result<Option<WasmDwarfValues>> {
+    let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
+        match obj.section_by_name(id.name()) {
+            Some(section) => section
+                .uncompressed_data()
+                .map_err(|e| libwild::error::Error::from(format!("Failed to read section: {e}"))),
+            None => Ok(std::borrow::Cow::Borrowed(&[])),
+        }
+    };
+
+    let dwarf_sections = gimli::DwarfSections::load(&load_section)?;
+
+    let borrow_section: &dyn for<'a> Fn(
+        &'a std::borrow::Cow<[u8]>,
+    ) -> gimli::EndianSlice<'a, gimli::LittleEndian> =
+        &|section| gimli::EndianSlice::new(section, gimli::LittleEndian);
+
+    let dwarf = dwarf_sections.borrow(borrow_section);
+
+    let mut iter = dwarf.units();
+    while let Some(header) = iter.next()? {
+        let unit = dwarf.unit(header)?;
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs()? {
+            if entry.tag() != gimli::DW_TAG_subprogram && entry.tag() != gimli::DW_TAG_variable {
+                continue;
+            }
+            let Some(name_attr) = entry.attr_value(gimli::DW_AT_name) else {
+                continue;
+            };
+            if dwarf.attr_string(&unit, name_attr)?.to_string_lossy() != name {
+                continue;
+            }
+
+            let mut values = WasmDwarfValues::default();
+            if entry.tag() == gimli::DW_TAG_subprogram {
+                if let Some(low_pc) = entry.attr_value(gimli::DW_AT_low_pc) {
+                    values.address = dwarf.attr_address(&unit, low_pc)?;
+                }
+            } else if let Some(gimli::AttributeValue::Exprloc(expr)) =
+                entry.attr_value(gimli::DW_AT_location)
+            {
+                values.address = dwarf_expr_address(&dwarf, &unit, expr)?;
+            }
+            if let Some(gimli::AttributeValue::Exprloc(expr)) =
+                entry.attr_value(gimli::DW_AT_frame_base)
+            {
+                values.frame_base_global = dwarf_expr_frame_base_global(&unit, expr)?;
+            }
+            return Ok(Some(values));
+        }
+    }
+
+    Ok(None)
+}
+
+fn dwarf_expr_address<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+    expr: gimli::Expression<R>,
+) -> Result<Option<u64>> {
+    let mut ops = expr.operations(unit.encoding());
+    while let Some(op) = ops.next()? {
+        match op {
+            gimli::Operation::Address { address } => return Ok(Some(address)),
+            gimli::Operation::AddressIndex { index } => {
+                return Ok(Some(dwarf.address(unit, index)?));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn dwarf_expr_frame_base_global<R: gimli::Reader>(
+    unit: &gimli::Unit<R>,
+    expr: gimli::Expression<R>,
+) -> Result<Option<u64>> {
+    let mut ops = expr.operations(unit.encoding());
+    while let Some(op) = ops.next()? {
+        if let gimli::Operation::WasmGlobal { index } = op {
+            return Ok(Some(u64::from(index)));
+        }
+    }
+    Ok(None)
 }
 
 fn validate_wasm(wasm_file: &Path, linker_name: &str) -> Result {
@@ -2566,6 +2761,8 @@ struct Assertions {
     expected_tag_count: Option<usize>,
     /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
     expected_data_segment_names: Vec<(u32, String)>,
+    /// Wasm: DWARF values expected for named DIEs.
+    expected_dwarf_values: Vec<ExpectedDwarfValue>,
 
     relr_count: Option<u64>,
     expected_gdb_index_cu_count: Option<usize>,
@@ -2845,6 +3042,38 @@ impl ExpectedSymtabEntry {
         ensure!(
             assertions.is_abs != Some(true) || assertions.section_name.is_none(),
             "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
+        );
+        Ok(Self {
+            name: name.to_owned(),
+            assertions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedDwarfValue {
+    name: String,
+    assertions: DwarfAssertions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DwarfAssertions {
+    address: Option<u64>,
+
+    #[serde(rename = "frame-base-global")]
+    frame_base_global: Option<u64>,
+}
+
+impl ExpectedDwarfValue {
+    fn parse(s: &str) -> Result<Self> {
+        let Some((name, config_str)) = s.split_once(' ') else {
+            bail!("ExpectDwarf requires properties for `{s}`");
+        };
+        let assertions: DwarfAssertions = serde_keyvalue::from_key_values(config_str)?;
+        ensure!(
+            assertions.address.is_some() || assertions.frame_base_global.is_some(),
+            "ExpectDwarf for `{name}` requires `address` or `frame-base-global`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -3617,6 +3846,12 @@ fn process_directive(
                     expected_bytes,
                     match_range,
                 });
+        }
+        "ExpectDwarf" => {
+            config
+                .assertions
+                .expected_dwarf_values
+                .push(ExpectedDwarfValue::parse(arg)?);
         }
         "ExpectDynamic" => {
             let mut parts = arg.split_whitespace();
@@ -6922,6 +7157,8 @@ impl Assertions {
             expected_data_segment_count: self.expected_data_segment_count,
             expected_tag_count: self.expected_tag_count,
             expected_data_segment_names: self.expected_data_segment_names.clone(),
+            expected_section_bytes: self.expected_section_bytes.clone(),
+            expected_dwarf_values: self.expected_dwarf_values.clone(),
             ..Default::default()
         };
         ensure!(
@@ -6962,6 +7199,9 @@ impl Assertions {
         info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
         info.ensure_tag_count(self.expected_tag_count, linker_name)?;
         info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
+        info.ensure_dwarf_values(&self.expected_dwarf_values, linker_name)?;
+        let obj = object::File::parse(info.bytes.as_slice()).context("Failed to parse Wasm")?;
+        self.verify_section_bytes(&obj)?;
         self.verify_strings(&info.bytes)?;
         Ok(())
     }
@@ -9384,6 +9624,27 @@ fn dynamic_tag_name(
 }
 
 fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, None)
+}
+
+/// Looks up the DWARF line for a Wasm function.
+///
+/// For functions without a locals declaration, clang's line program starts at the first
+/// instruction, which is one byte after the function body's start. So accept the first row at or
+/// after the function address rather than requiring an exact match.
+fn lookup_line_for_wasm_symbol(
+    obj: &object::File,
+    sym_address: u64,
+    sym_size: u64,
+) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, Some(sym_size))
+}
+
+fn lookup_line_for_symbol_impl(
+    obj: &object::File,
+    sym_address: u64,
+    wasm_symbol_size: Option<u64>,
+) -> Result<Option<u64>> {
     let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
         match obj.section_by_name(id.name()) {
             Some(section) => section
@@ -9412,9 +9673,14 @@ fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option
         let mut rows = program.rows();
         while let Some((_header, row)) = rows.next_row()? {
             if row.address() > sym_address {
+                let row_is_in_symbol = wasm_symbol_size
+                    .is_some_and(|size| row.address() < sym_address.saturating_add(size));
+                if row_is_in_symbol && !row.end_sequence() {
+                    return Ok(row.line().map(|l| l.get()));
+                }
                 break;
             }
-            if row.address() == sym_address {
+            if row.address() == sym_address && !row.end_sequence() {
                 return Ok(row.line().map(|l| l.get()));
             }
         }
