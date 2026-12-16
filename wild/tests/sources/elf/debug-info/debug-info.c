@@ -1,15 +1,17 @@
 //#Config:default
-//#CompArgs:-g
-//#Object:runtime.c
-//#ExpectSym:test_func line=11
-//#ExpectSym:_start line=13
-//#CompArgs:-fPIE
+//#CompArgs:-g -fPIE
 //#LinkArgs:-no-pie
+//#Object:runtime.c
+//#Object:test-func.c
+//#ExpectSym:test_func line=11
+//#ExpectSym:_start line=110
+//#ExpectDwarf:test_func address-symbol=test_func
 
 #include "../common/runtime.h"
 
-int test_func(void) { return 10; }
+int test_func(void);
 
+#line 110
 void _start(void) {
   runtime_init();
 
