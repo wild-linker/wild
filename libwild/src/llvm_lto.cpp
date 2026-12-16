@@ -216,7 +216,9 @@ WildLlvmSession *wild_llvm_session_create(const WildLlvmConfig *config) {
   conf.Options.FunctionSections = true;
   conf.Options.DataSections = true;
 
-  if (config->relocation_model != 2)
+  if (config->relocation_model == 2)
+    conf.RelocModel.reset();
+  else
     conf.RelocModel =
         config->relocation_model == 1 ? Reloc::PIC_ : Reloc::Static;
 
