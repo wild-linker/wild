@@ -28,11 +28,13 @@ pub enum DiagnosticKind {
 }
 
 impl Diagnostic {
+    #[must_use]
     pub fn kind(&self) -> &DiagnosticKind {
         &self.kind
     }
 
     /// Messages in reverse rendering order, with the headline last.
+    #[must_use]
     pub fn messages(&self) -> &[String] {
         &self.messages
     }
@@ -85,6 +87,7 @@ macro_rules! ensure {
 
 impl Error {
     /// Individual failures in reporting order.
+    #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.0
     }
