@@ -548,6 +548,7 @@ fn resolve_sections<'data, P: Platform>(
                             let (sections, part_ids) = resolve_sections_for_object(
                                 &mut *obj,
                                 symbol_db.args,
+                                symbol_db.incremental,
                                 allocator,
                                 &loaded_metrics,
                                 layout_rules,
@@ -1690,6 +1691,7 @@ impl<'data, P: Platform> ResolvedDynamic<'data, P> {
 fn resolve_sections_for_object<'data, P: Platform>(
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1733,6 +1735,7 @@ fn resolve_sections_for_object<'data, P: Platform>(
             input_section,
             obj,
             args,
+            incremental,
             allocator,
             loaded_metrics,
             layout_rules,
@@ -1756,6 +1759,7 @@ fn resolve_section<'data, P: Platform>(
     input_section: &'data P::SectionHeader,
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1772,7 +1776,8 @@ fn resolve_section<'data, P: Platform>(
 
     let raw_alignment = obj.common.object.section_alignment(input_section)?;
     let alignment = Alignment::new(raw_alignment.max(1))?;
-    let should_merge_sections = part_id::should_merge_sections(input_section, raw_alignment, args);
+    let should_merge_sections =
+        !incremental && part_id::should_merge_sections(input_section, raw_alignment, args);
 
     let mut unloaded_section;
     let mut is_debug_info = false;
