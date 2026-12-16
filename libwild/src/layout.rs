@@ -1930,6 +1930,7 @@ pub(crate) struct Section {
 pub(crate) struct SortedSection {
     pub(crate) address: u64,
     pub(crate) section: Section,
+    pub(crate) is_debug_info: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4924,7 +4925,10 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
 
         for (i, section) in self.sections.iter().enumerate() {
             match section {
-                SectionSlot::MustLoad(..) | SectionSlot::UnloadedDebugInfo { must_load: true } => {
+                SectionSlot::MustLoad(..)
+                | SectionSlot::UnloadedDebugInfo {
+                    must_load: true, ..
+                } => {
                     queue.send_gc_unit_request::<A>(
                         self.file_id,
                         SectionGcUnit::new(object::SectionIndex(i)),
@@ -4932,7 +4936,10 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                         scope,
                     );
                 }
-                SectionSlot::Unloaded(_) | SectionSlot::UnloadedDebugInfo { must_load: false } => {
+                SectionSlot::Unloaded(_)
+                | SectionSlot::UnloadedDebugInfo {
+                    must_load: false, ..
+                } => {
                     if no_gc
                         && !(resources.symbol_db.args.emit_relocs()
                             && self
@@ -5115,10 +5122,10 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             SectionSlot::Unloaded(unloaded) | SectionSlot::MustLoad(unloaded) => {
                 self.load_section::<A>(common, queue, *unloaded, section_index, resources, scope)?;
             }
-            SectionSlot::UnloadedDebugInfo { .. } => {
+            &SectionSlot::UnloadedDebugInfo { needs_sorting, .. } => {
                 // On RISC-V, the debug info sections contain relocations to local symbols (e.g.
                 // labels).
-                self.load_debug_section::<A>(common, section_index, resources)?;
+                self.load_debug_section::<A>(common, section_index, needs_sorting, resources)?;
             }
             SectionSlot::Discard => {
                 if self.section_groups.is_discarded(section_index) {
@@ -5191,6 +5198,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 // Filled in later.
                 address: 0,
                 section,
+                is_debug_info: false,
             })
         } else {
             common.allocate(
@@ -5272,6 +5280,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         section_index: SectionIndex,
+        needs_sorting: bool,
         resources: &'scope GraphResources<'data, '_, P>,
     ) -> Result {
         let part_id = self.section_part_id(section_index, &resources.symbol_db.section_part_ids);
@@ -5287,12 +5296,24 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         // live sections.
 
         tracing::debug!(loaded_debug_section = %self.object.section_display_name(section_index),);
-        common.allocate(
-            part_id,
-            section.capacity(part_id, resources.output_sections),
-        );
+        self.sections[section_index.0] = if needs_sorting {
+            self.script_sorted_sections.push(ScriptSortedSectionDetail {
+                index: section_index.into(),
+            });
+            SectionSlot::Sorted(SortedSection {
+                // Filled in later.
+                address: 0,
+                section,
+                is_debug_info: true,
+            })
+        } else {
+            common.allocate(
+                part_id,
+                section.capacity(part_id, resources.output_sections),
+            );
+            SectionSlot::LoadedDebugInfo(section)
+        };
         common.store_section_attributes(part_id, header, resources.output_sections);
-        self.sections[section_index.0] = SectionSlot::LoadedDebugInfo(section);
         self.load_relocation_section(common, section_index, resources)?;
 
         Ok(())

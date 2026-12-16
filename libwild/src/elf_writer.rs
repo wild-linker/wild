@@ -6030,6 +6030,17 @@ fn write_epilogue<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
         if let SectionSlot::Sorted(sec) = &object.sections[sorted_section.section_index.as_usize()]
         {
+            if sec.is_debug_info {
+                write_debug_section::<C, A>(
+                    object,
+                    layout,
+                    sec.section,
+                    sorted_section.section_index.into(),
+                    buffers,
+                )?;
+                continue;
+            }
+
             table_writer.reset_relr_run();
 
             write_object_section::<C, A>(
