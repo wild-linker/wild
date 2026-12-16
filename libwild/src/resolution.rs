@@ -793,6 +793,7 @@ pub(crate) enum SectionSlot {
     // Debug info in a group containing allocatable sections follows the group's liveness.
     UnloadedDebugInfo {
         must_load: bool,
+        needs_sorting: bool,
     },
 
     // Loaded section with debug info content.
@@ -1813,10 +1814,22 @@ fn resolve_section<'data, P: Platform>(
     }
 
     match rule_outcome {
-        SectionRuleOutcome::Section(output_info) => {
+        outcome @ (SectionRuleOutcome::Section(output_info)
+        | SectionRuleOutcome::SectionNonAlloc(output_info)
+        | SectionRuleOutcome::SectionDebug(output_info)) => {
+            if matches!(outcome, SectionRuleOutcome::SectionDebug(_)) && args.should_strip_debug() {
+                return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
+            }
+
             part_id = output_info.section_id.part_id::<P>(alignment);
 
             must_load |= output_info.must_keep;
+
+            is_debug_info = match outcome {
+                SectionRuleOutcome::SectionDebug(_) => true,
+                SectionRuleOutcome::SectionNonAlloc(_) => !must_load && args.should_gc_sections(),
+                _ => false,
+            };
 
             unloaded_section = UnloadedSection::new();
             unloaded_section.needs_sorting = Some(output_info.section_id)
@@ -1959,7 +1972,10 @@ fn resolve_section<'data, P: Platform>(
                         .is_alloc()
                 })
             });
-        SectionSlot::UnloadedDebugInfo { must_load }
+        SectionSlot::UnloadedDebugInfo {
+            must_load,
+            needs_sorting: unloaded_section.needs_sorting,
+        }
     } else if must_load {
         SectionSlot::MustLoad(unloaded_section)
     } else {
