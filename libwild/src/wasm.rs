@@ -22,6 +22,7 @@ use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
+use crate::wasm_writer::DebugSectionGroup;
 use crate::wasm_writer::EncodedMetadata;
 use crate::wasm_writer::OutputExport;
 use crate::wasm_writer::OutputGlobal;
@@ -1160,12 +1161,13 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) per_object_data: Vec<&'data [u8]>,
     pub(crate) code_section_size: u64,
     pub(crate) data_section_size: u64,
+    pub(crate) debug_sections_size: u64,
     pub(crate) encoded_metadata: EncodedMetadata,
     pub(crate) name_inputs: WasmNameInputs<'data>,
     pub(crate) target_feature_inputs: Vec<WasmInputTargetFeature<'data>>,
     pub(crate) producers: Vec<WasmProducer<'data>>,
     pub(crate) custom_sections: Vec<CustomSectionInput<'data>>,
-    pub(crate) debug_sections: Vec<DebugSectionInput<'data>>,
+    pub(crate) debug_section_groups: Vec<DebugSectionGroup<'data>>,
     pub(crate) extra_features: &'data [String],
     pub(crate) features: Option<&'data [String]>,
     pub(crate) check_features: bool,
@@ -1357,6 +1359,9 @@ impl<'data> WasmLayout<'data> {
         }
         if self.data_section_size > 0 {
             sizes.increment(part_id::WASM_DATA, self.data_section_size);
+        }
+        if self.debug_sections_size > 0 {
+            sizes.increment(part_id::WASM_DEBUG, self.debug_sections_size);
         }
     }
 }
@@ -6311,27 +6316,29 @@ where
         .flat_map(|input| input.custom_sections.iter().copied())
         .collect();
     if !symbol_db.args.should_strip_debug() {
-        layout.debug_sections = layout_inputs
-            .iter()
-            .enumerate()
-            .flat_map(|(object_index, input)| {
-                input
-                    .debug_sections
-                    .iter()
-                    .copied()
-                    .map(move |mut section| {
-                        section.object_index = object_index;
-                        section
-                    })
-            })
-            .collect();
+        timing_phase!("Group Wasm debug sections");
+        layout.debug_section_groups =
+            crate::wasm_writer::group_debug_sections(layout_inputs.iter().enumerate().flat_map(
+                |(object_index, input)| {
+                    input
+                        .debug_sections
+                        .iter()
+                        .copied()
+                        .map(move |mut section| {
+                            section.object_index = object_index;
+                            section
+                        })
+                },
+            ))?;
     }
     {
-        timing_phase!("Compute Wasm code/data section sizes");
+        timing_phase!("Compute Wasm code/data/debug section sizes");
         layout.code_section_size =
             crate::wasm_writer::compute_code_section_size(&layout.function_bodies);
         layout.data_section_size =
             crate::wasm_writer::compute_data_section_size(&layout.output_data_segments);
+        layout.debug_sections_size =
+            crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
     }
     let encoded_metadata =
         crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
