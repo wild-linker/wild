@@ -4596,9 +4596,10 @@ pub(crate) fn check_for_undefined<A: Arch>(
         .context("Failed to get source info")?;
 
     if symbol_db.args.should_error_on_unresolved_symbols() {
-        resources.report_error(error!(
-            "Undefined symbol {symbol_name}, referenced by {}\n    {}",
-            source_info, object.input,
+        resources.report_error(crate::error::Error::undefined_symbol(
+            symbol_name.to_string(),
+            source_info.to_string(),
+            object.input.to_string(),
         ));
     } else {
         resources.symbol_db.warning(format!(

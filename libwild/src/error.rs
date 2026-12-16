@@ -4,10 +4,38 @@ use std::fmt::Display;
 pub type Result<T = (), E = Error> = core::result::Result<T, E>;
 
 #[expect(clippy::box_collection)]
-pub struct Error(Box<Vec<ErrorPayload>>);
+pub struct Error(Box<Vec<Diagnostic>>);
 
-struct ErrorPayload {
+/// A single failure, including any context added while propagating it.
+#[derive(serde::Serialize)]
+pub struct Diagnostic {
+    kind: DiagnosticKind,
     messages: Vec<String>,
+}
+
+/// Machine-readable details for callers that need to classify linker failures.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub enum DiagnosticKind {
+    /// No additional details are available.
+    Other,
+    /// The symbol and reference as displayed by the linker.
+    UndefinedSymbol {
+        symbol: String,
+        referenced_by: String,
+        input: String,
+    },
+}
+
+impl Diagnostic {
+    pub fn kind(&self) -> &DiagnosticKind {
+        &self.kind
+    }
+
+    /// Messages in reverse rendering order, with the headline last.
+    pub fn messages(&self) -> &[String] {
+        &self.messages
+    }
 }
 
 #[macro_export]
@@ -56,10 +84,30 @@ macro_rules! ensure {
 }
 
 impl Error {
+    /// Individual failures in reporting order.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.0
+    }
+
+    #[cold]
+    pub(crate) fn undefined_symbol(symbol: String, referenced_by: String, input: String) -> Self {
+        let message =
+            format!("Undefined symbol {symbol}, referenced by {referenced_by}\n    {input}");
+        Error(Box::new(vec![Diagnostic {
+            kind: DiagnosticKind::UndefinedSymbol {
+                symbol,
+                referenced_by,
+                input,
+            },
+            messages: vec![message],
+        }]))
+    }
+
     #[cold]
     #[inline(never)]
     pub fn with_message(msg: impl Into<String>) -> Self {
-        Error(Box::new(vec![ErrorPayload {
+        Error(Box::new(vec![Diagnostic {
+            kind: DiagnosticKind::Other,
             messages: vec![msg.into()],
         }]))
     }
@@ -138,7 +186,11 @@ impl Error {
         for cause in err.chain().skip(1) {
             messages.push(cause.to_string());
         }
-        Error(Box::new(vec![ErrorPayload { messages }]))
+
+        Error(Box::new(vec![Diagnostic {
+            kind: DiagnosticKind::Other,
+            messages,
+        }]))
     }
 }
 
@@ -164,7 +216,8 @@ impl<T, E: Into<Error>> Context<T> for Result<T, E> {
                 if let Some(last) = error.0.last_mut() {
                     last.messages.push(message.into());
                 } else {
-                    error.0.push(ErrorPayload {
+                    error.0.push(Diagnostic {
+                        kind: DiagnosticKind::Other,
                         messages: vec![message.into()],
                     });
                 }
@@ -198,7 +251,8 @@ fn result_context_error<E: Into<Error>>(error: E, callback: impl FnOnce() -> Str
     if let Some(last) = error.0.last_mut() {
         last.messages.push(callback());
     } else {
-        error.0.push(ErrorPayload {
+        error.0.push(Diagnostic {
+            kind: DiagnosticKind::Other,
             messages: vec![callback()],
         });
     }
@@ -211,7 +265,7 @@ fn option_context_error(callback: impl FnOnce() -> String) -> Error {
     Error::with_message(callback())
 }
 
-impl std::fmt::Debug for ErrorPayload {
+impl std::fmt::Debug for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.messages.len() == 1 {
             return writeln!(f, "{}", self.messages[0]);
@@ -255,7 +309,7 @@ pub fn report_error_and_exit(error: &Error) -> ! {
 
 #[derive(Default)]
 pub(crate) struct MultiErrorBuilder {
-    errors: Vec<ErrorPayload>,
+    errors: Vec<Diagnostic>,
 }
 
 impl MultiErrorBuilder {
@@ -279,6 +333,35 @@ impl MultiErrorBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_preserve_details_and_context() {
+        let mut builder = MultiErrorBuilder::new();
+        builder.add_error(Error::with_message("first"));
+        let result: Result = Err(Error::undefined_symbol(
+            "foo".into(),
+            "a.c:2".into(),
+            "a.o".into(),
+        ));
+        builder.add_error(result.context("linking").unwrap_err());
+        let error = builder.emit_errors_if_any().unwrap_err();
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].kind(), &DiagnosticKind::Other);
+        assert_eq!(
+            diagnostics[1].kind(),
+            &DiagnosticKind::UndefinedSymbol {
+                symbol: "foo".into(),
+                referenced_by: "a.c:2".into(),
+                input: "a.o".into(),
+            }
+        );
+        assert_eq!(diagnostics[1].messages()[1], "linking");
+        assert_eq!(
+            error.to_string(),
+            "first\nlinking\n  Caused by:\n    Undefined symbol foo, referenced by a.c:2\n    a.o\n"
+        );
+    }
 
     fn chained_error(main: &'static str, context1: &'static str, context2: &'static str) -> Error {
         let mut result: Result = Err(Error::with_message(main));
