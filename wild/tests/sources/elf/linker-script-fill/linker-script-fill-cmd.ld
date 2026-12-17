@@ -1,6 +1,6 @@
 SECTIONS {
     .fill1 : {
-        FILL(0x90);
+        FILL(0x90) /* comment */ ;
         *(.fill1.first)
         *(.fill1.second)
     }

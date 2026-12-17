@@ -1372,6 +1372,7 @@ fn parse_contents_fill<'input>(
     let fill = parse_fill(input)?;
     skip_comments_and_whitespace(input)?;
     ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
     opt(';').parse_next(input)?;
     skip_comments_and_whitespace(input)?;
     Ok(ContentsCommand::Fill(fill))
