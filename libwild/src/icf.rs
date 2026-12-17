@@ -54,6 +54,7 @@ use std::hash::Hash as _;
 use std::hash::Hasher as _;
 use std::io::BufWriter;
 use std::io::Write as _;
+use std::mem::take;
 
 const NOT_ELIGIBLE: u32 = u32::MAX;
 
@@ -347,9 +348,13 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
     fn group_by_key<A: Arch<Platform = Elf<C>>>(&self, run: &[(u64, u32)]) -> Result<Vec<Class>> {
         let mut classes: Vec<(Vec<KeyPart>, Class)> = Vec::new();
 
+        // Most sections match an existing class, so reuse these rather than reallocating them.
+        let mut key = Vec::new();
+        let mut edges = Vec::new();
+
         for &(_, icf_idx) in run {
-            let mut key = Vec::new();
-            let mut edges = Vec::new();
+            key.clear();
+            edges.clear();
             self.visit_key::<A>(&self.sections[icf_idx as usize], &mut |part, edge| {
                 key.push(part);
                 edges.extend(edge);
@@ -359,8 +364,11 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
                 class.members.push(icf_idx);
                 class.edges.append(&mut edges);
             } else {
-                let members = vec![icf_idx];
-                classes.push((key, Class { members, edges }));
+                let class = Class {
+                    members: vec![icf_idx],
+                    edges: take(&mut edges),
+                };
+                classes.push((take(&mut key), class));
             }
         }
 
