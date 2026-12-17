@@ -20,6 +20,7 @@ use crate::input_data::InputRef;
 use crate::input_data::PRELUDE_FILE_ID;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
+use crate::layout_rules::SectionRuleInput;
 use crate::layout_rules::SectionRuleOutcome;
 use crate::linker_script::Expression;
 use crate::macho_stub_library::DefinedStubLibrary;
@@ -1784,18 +1785,7 @@ fn resolve_section<'data, P: Platform>(
     let mut must_load = input_section.should_retain() || input_section.is_note();
     let part_id: PartId;
 
-    let file_name = if let Some(entry) = &obj.common.input.entry {
-        // For archive members, match against the member name (e.g., "app.o"),
-        // not the archive filename (e.g., "libfoo.a").
-        Some(entry.identifier.as_slice())
-    } else {
-        obj.common
-            .input
-            .file
-            .filename
-            .file_name()
-            .map(|n| n.as_encoded_bytes())
-    };
+    let file = Some(SectionRuleInput::new(obj.common.input));
 
     let rule_outcome = if args.should_output_partial_object() {
         P::lookup_for_partial_link(section_name, input_section, args)
@@ -1806,11 +1796,11 @@ fn resolve_section<'data, P: Platform>(
     } else {
         layout_rules
             .section_rules
-            .lookup::<P>(section_name, file_name, input_section)
+            .lookup::<P>(section_name, file, input_section)
     };
 
     if args.orphan_handling() != OrphanHandling::Place
-        && layout_rules.is_orphan::<P>(section_name, file_name, input_section)
+        && layout_rules.is_orphan::<P>(section_name, file, input_section)
         && check_orphan_placement::<P>(args, &obj.common.input, section_name)
             .map_err(|e| error_builder.lock().unwrap().add_error(e))
             .is_ok_and(|is_discarded| is_discarded)
