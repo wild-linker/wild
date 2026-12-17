@@ -38,9 +38,13 @@
 //! - Non-mmapped output.
 //! - RELR packing. Runtime relocations use reusable slots in the existing RELA table.
 //! - Changes to non-allocated comments.
-//! - STT_FILE symbols. These require keeping an object's locals together which would make updating
-//!   symtab more costly.
 //! - Identical code folding (`--icf=all`).
+//!
+//! Some things are done differently when incremental linking is active:
+//!
+//! - String merging is disabled.
+//! - STT_FILE symbols are dropped. These require keeping an object's locals together which would
+//!   make updating symtab more costly.
 
 use crate::Args;
 use crate::FileSystem;

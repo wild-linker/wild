@@ -318,14 +318,8 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
             // Prefer static archives. Wasm has no shared-object loading.
             let mut modifiers = *modifier_stack.last().unwrap();
             modifiers.allow_shared = false;
-            let spec = if let Some(stripped) = value.strip_prefix(':') {
-                InputSpec::Search(Box::from(stripped))
-            } else {
-                InputSpec::Lib(Box::from(value))
-            };
             args.common.inputs.push(Input {
-                spec,
-                search_first: None,
+                spec: InputSpec::from_library_arg(value),
                 modifiers,
             });
             Ok(())

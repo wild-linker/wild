@@ -1,0 +1,1 @@
+INPUT(-l:foo.o)

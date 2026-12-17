@@ -1211,7 +1211,14 @@ fn validate_allocated_section(name: &[u8], section: &crate::elf::SectionHeader<C
     ensure!(
         flags.contains(elf::SHF_ALLOC)
             && supported_type
-            && flags.0 & !(elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_EXECINSTR | elf::SHF_GROUP).0
+            && flags.0
+                & !(elf::SHF_ALLOC
+                    | elf::SHF_WRITE
+                    | elf::SHF_EXECINSTR
+                    | elf::SHF_GROUP
+                    | elf::SHF_MERGE
+                    | elf::SHF_STRINGS)
+                    .0
                 == 0
             && !matches!(
                 name,
@@ -2119,7 +2126,10 @@ struct SectionAttributes {
 impl SectionAttributes {
     fn from_header(section: &crate::elf::SectionHeader<Class64>) -> Self {
         Self {
-            flags: elf::SectionFlags(section.sh_flags(LittleEndian).0 & !elf::SHF_GROUP.0),
+            flags: elf::SectionFlags(
+                section.sh_flags(LittleEndian).0
+                    & !(elf::SHF_GROUP | elf::SHF_MERGE | elf::SHF_STRINGS).0,
+            ),
             section_type: section.sh_type(LittleEndian),
         }
     }

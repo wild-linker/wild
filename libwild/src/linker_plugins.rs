@@ -1005,7 +1005,6 @@ extern "C" fn add_input_file(path: *const c_char) -> Status {
         PLUGIN_OUTPUTS.with_borrow_mut(|state| {
             state.generated_inputs.push(Input {
                 spec: crate::args::InputSpec::File(path),
-                search_first: None,
                 modifiers: Modifiers {
                     temporary: true,
                     ..Default::default()
@@ -1029,7 +1028,6 @@ extern "C" fn add_input_library(lib_name: *const c_char) -> Status {
     PLUGIN_OUTPUTS.with_borrow_mut(|state| {
         state.generated_inputs.push(Input {
             spec: crate::args::InputSpec::Lib(Box::from(lib_name)),
-            search_first: None,
             modifiers: Modifiers {
                 as_needed: true,
                 ..Default::default()
