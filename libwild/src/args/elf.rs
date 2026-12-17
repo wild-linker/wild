@@ -757,7 +757,6 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
                 let spec = InputSpec::File(Box::from(Path::new(stripped)));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -770,7 +769,6 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
                 let spec = InputSpec::Lib(Box::from(value));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -784,7 +782,6 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             };
             args.common_mut().inputs.push(Input {
                 spec,
-                search_first: None,
                 modifiers: *modifier_stack.last().unwrap(),
             });
             Ok(())

@@ -1532,11 +1532,7 @@ fn foreach_input(
                 } else {
                     InputSpec::File(Box::from(Path::new(to_str(arg)?)))
                 };
-                cb(Input {
-                    spec,
-                    search_first: None,
-                    modifiers,
-                })?;
+                cb(Input { spec, modifiers })?;
             }
             Command::Group(subs) => foreach_input(subs, modifiers, cb)?,
             Command::AsNeeded(subs) => {
