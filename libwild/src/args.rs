@@ -768,6 +768,16 @@ pub(crate) enum InputSpec {
     Framework(Box<str>),
 }
 
+impl InputSpec {
+    pub(crate) fn from_library_arg(value: &str) -> Self {
+        if let Some(filename) = value.strip_prefix(':') {
+            Self::Search(Box::from(filename))
+        } else {
+            Self::Lib(Box::from(value))
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum BSymbolicKind {
     None,

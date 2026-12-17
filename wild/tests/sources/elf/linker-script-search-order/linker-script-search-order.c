@@ -33,6 +33,13 @@
 //#Copy:library.ld:scripts/input.ld
 //#PostLinkArgs:-Llibs scripts/input.ld
 
+//#Config:exact:default
+//#Object:as(libs/foo.o),noadd:selected.c
+//#Object:as(scripts/foo.o),noadd:other.c
+//#Object:as(foo.o),noadd:other.c
+//#Copy:exact.ld:scripts/input.ld
+//#PostLinkArgs:-Llibs scripts/input.ld
+
 //#Config:library-missing:default
 //#Archive:as(scripts/libfoo.a),noadd:selected.c
 //#Copy:library.ld:scripts/input.ld
