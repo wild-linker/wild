@@ -336,6 +336,7 @@ fn test_merge_parts() {
             crate::output_kind::OutputKind::StaticExecutable(crate::args::RelocationModel::Fixed),
             &[],
             &[],
+            &[],
             &output_sections.new_section_map_with(|| true),
         )
         .unwrap();
@@ -451,6 +452,7 @@ fn test_output_order_map_consistent() {
             crate::output_kind::OutputKind::StaticExecutable(crate::args::RelocationModel::Fixed),
             &[],
             &[],
+            &[],
             &output_sections.new_section_map_with(|| true),
         )
         .unwrap();
@@ -517,6 +519,7 @@ fn test_output_order_map() {
     let (output_order, _program_segments) = output_sections
         .output_order(
             crate::output_kind::OutputKind::StaticExecutable(crate::args::RelocationModel::Fixed),
+            &[],
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),

@@ -21,6 +21,10 @@ SECTIONS
     start_of_unaligned_data = .;
     . = ALIGN(8);
     start_of_data = .;
+}
+
+SECTIONS
+{
     .data : {
         *(.data)
     }

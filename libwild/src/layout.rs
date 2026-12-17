@@ -383,8 +383,10 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         .flatten()
         .collect();
 
+    let inserts = output_sections.resolve_inserts(&linker_scripts)?;
     P::adjust_empty_linker_script_section_flags(
         &linker_scripts,
+        &inserts,
         &mut output_sections,
         &must_keep_sections,
     );
@@ -404,6 +406,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &mut group_states,
         &mut output_sections,
         &linker_scripts,
+        &inserts,
         &location_counters,
         per_symbol_flags,
         must_keep_sections,
@@ -2785,7 +2788,8 @@ fn compute_segment_layout<'data, P: Platform>(
                     }
                 }
             }
-            OrderEvent::SetLocation(..)
+            OrderEvent::RecordLocation(_)
+            | OrderEvent::SetLocation(..)
             | OrderEvent::SetLocationRelative(..)
             | OrderEvent::SetSectionAddress(_) => {}
         }
@@ -2848,6 +2852,7 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
     group_states: &mut [GroupState<'data, P>],
     output_sections: &mut OutputSections<'data, P>,
     linker_scripts: &[&SequencedLinkerScript<'data, P>],
+    inserts: &[crate::output_section_id::ResolvedInsertDirective<'_>],
     location_counters: &[crate::layout_rules::LocationCounter<'data>],
     per_symbol_flags: &mut PerSymbolFlags,
     must_keep_sections: OutputSectionMap<bool>,
@@ -2916,6 +2921,7 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
     let (output_order, program_segments) = output_sections.output_order(
         resources.symbol_db.output_kind,
         linker_scripts,
+        inserts,
         location_counters,
         &keep_sections,
     )?;
@@ -4384,7 +4390,8 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                             active_segments.clear();
                         }
                     }
-                    OrderEvent::SetLocation(..)
+                    OrderEvent::RecordLocation(_)
+                    | OrderEvent::SetLocation(..)
                     | OrderEvent::SetLocationRelative(..)
                     | OrderEvent::SetSectionAddress(_) => {}
                 }
@@ -7007,10 +7014,13 @@ fn compute_layout_sections<'data, P: Platform>(
 
     for event in output_order {
         match event {
+            OrderEvent::RecordLocation(idx) => {
+                resolved_lc[idx].value = pending_location.unwrap_or(mem_offset);
+            }
             OrderEvent::SetLocation(expr, mut loc, idx) => {
                 if matches!(loc, SymbolLoc::SectionEnd(_)) {
                     resolved_lc[idx] = ResolvedLocationCounter {
-                        value: mem_offset,
+                        value: pending_location.unwrap_or(mem_offset),
                         section_offset: None,
                     };
                     loc = SymbolLoc::LocationCounter(idx, None);
@@ -7446,7 +7456,8 @@ fn compute_segment_alignments<'data, P: Platform>(
                         .and_modify(|a| *a = (*a).max(max_alignment));
                 }
             }
-            OrderEvent::SetLocation(..)
+            OrderEvent::RecordLocation(_)
+            | OrderEvent::SetLocation(..)
             | OrderEvent::SetLocationRelative(..)
             | OrderEvent::SetSectionAddress(_) => {}
         }
@@ -7600,13 +7611,13 @@ impl<'data, P: Platform> LinkerScriptLayoutState<'data, P> {
             match group {
                 Group::LinkerScripts(linker_scripts) => {
                     for script in linker_scripts {
-                        for lc in &script.parsed.location_counters {
-                            load_expression_referenced_symbols::<A>(
-                                resources,
-                                queue,
-                                scope,
-                                lc.get_expression(),
-                            );
+                        for expr in script
+                            .parsed
+                            .location_counters
+                            .iter()
+                            .filter_map(|lc| lc.expression())
+                        {
+                            load_expression_referenced_symbols::<A>(resources, queue, scope, expr);
                         }
                     }
                 }
@@ -7714,6 +7725,7 @@ fn test_no_disallowed_overlaps() {
     let (output_order, program_segments) = output_sections
         .output_order(
             output_kind,
+            &[],
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),

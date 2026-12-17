@@ -85,9 +85,32 @@ pub(crate) enum Command<'a> {
     OutputFormat(OutputFormat<'a>),
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum InsertPosition {
+    Before,
+    After,
+}
+
+impl InsertPosition {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
+#[derive(derive_more::Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct InsertDirective<'a> {
+    pub(crate) position: InsertPosition,
+    #[debug("{}", String::from_utf8_lossy(section))]
+    pub(crate) section: &'a [u8],
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Sections<'a> {
     pub(crate) commands: Vec<SectionCommand<'a>>,
+    pub(crate) insert: Option<InsertDirective<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1195,7 +1218,31 @@ fn parse_sections<'input>(input: &mut &'input BStr) -> winnow::Result<Sections<'
     skip_comments_and_whitespace(input)?;
     let (commands, _) = repeat_till(0.., parse_section_command, '}').parse_next(input)?;
     skip_comments_and_whitespace(input)?;
-    Ok(Sections { commands })
+    let insert = parse_optional_insert_directive(input)?;
+    Ok(Sections { commands, insert })
+}
+
+fn parse_optional_insert_directive<'input>(
+    input: &mut &'input BStr,
+) -> winnow::Result<Option<InsertDirective<'input>>> {
+    if opt(parse_token.verify(|t: &&[u8]| *t == b"INSERT"))
+        .parse_next(input)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    skip_comments_and_whitespace(input)?;
+    let position = match parse_token(input)? {
+        b"AFTER" => InsertPosition::After,
+        b"BEFORE" => InsertPosition::Before,
+        _ => return Err(ContextError::new()),
+    };
+    skip_comments_and_whitespace(input)?;
+    let section = parse_token(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
+    Ok(Some(InsertDirective { position, section }))
 }
 
 fn parse_section_command<'input>(
@@ -1872,6 +1919,7 @@ mod tests {
                                 attributes: None,
                             })),
                         ],
+                        insert: None,
                     }),
                 ],
             },
@@ -2113,6 +2161,7 @@ mod tests {
                             fill: None,
                             attributes: None,
                         }))],
+                        insert: None,
                     }),
                     Command::Assert(AssertCommand {
                         expression: Box::new(Expression::Compare(
@@ -2169,6 +2218,7 @@ mod tests {
                             remainder: b"",
                         }),
                     ],
+                    insert: None,
                 })],
             },
         );
