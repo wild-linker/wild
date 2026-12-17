@@ -323,11 +323,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
             } else {
                 InputSpec::Lib(Box::from(value))
             };
-            args.common.inputs.push(Input {
-                spec,
-                search_first: None,
-                modifiers,
-            });
+            args.common.inputs.push(Input { spec, modifiers });
             Ok(())
         });
 

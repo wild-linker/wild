@@ -304,6 +304,8 @@ struct OpenFileRequest {
 
 struct LoadedLinkerScript<'data> {
     script: InputLinkerScript<'data>,
+    /// Physical directory of the script, already resolved through `--chroot`.
+    directory: PathBuf,
     extra_inputs: Vec<Input>,
 }
 
@@ -326,7 +328,7 @@ impl<'data> AuxiliaryFiles<'data> {
             if file_system.file_type(&resolved).is_ok() {
                 resolved.into_owned()
             } else if let Some(found) =
-                search_for_file(file_system, args.common(), lib_search_path, None, path)
+                search_for_file(file_system, args.common(), lib_search_path, path)
             {
                 found
             } else {
@@ -463,7 +465,6 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                     .resolve_sysroot_path(path, self.logical_sysroot.as_deref())
                     .map(|path| Input {
                         spec: InputSpec::File(path),
-                        search_first: input.search_first.clone(),
                         modifiers: input.modifiers,
                     }),
                 _ => None,
@@ -473,6 +474,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 args.common(),
                 &self.resolved_lib_search_path,
                 &self.resolved_framework_search_path,
+                None,
                 self.file_system.as_ref(),
             )?;
             inputs_by_path
@@ -724,16 +726,14 @@ fn process_linker_script<'data, I: InputFileData>(
     let bytes = input_file.data();
     let script = LinkerScript::parse(bytes, &input_file.filename)?;
 
-    let script_path = file_system.canonicalize(&input_file.filename)?;
-    let directory = script_path.parent().expect("expected an absolute path");
+    let mut script_path = file_system.canonicalize(&input_file.filename)?;
     let script_is_in_sysroot =
         physical_sysroot.is_some_and(|sysroot| script_path.starts_with(sysroot));
 
+    script_path.pop();
     let mut extra_inputs = Vec::new();
 
     script.foreach_input(input_file.modifiers, |mut input| {
-        input.search_first = Some(directory.to_owned());
-
         if let InputSpec::File(file) = &mut input.spec
             && let Some(new_file) = crate::linker_script::maybe_apply_sysroot(
                 script_is_in_sysroot,
@@ -755,6 +755,7 @@ fn process_linker_script<'data, I: InputFileData>(
             input_file: input_file.as_ref(),
             script_bytes: bytes,
         },
+        directory: script_path,
         extra_inputs,
     })
 }
@@ -978,14 +979,8 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
 
                 let file_indexes = script
                     .extra_inputs
-                    .into_iter()
-                    .map(|input| {
-                        self.load_input(
-                            &input,
-                            scope,
-                            Some(script.script.input_file.filename.to_owned()),
-                        )
-                    })
+                    .iter()
+                    .map(|input| self.load_input(input, scope, &script))
                     .collect::<Result<Vec<FileLoadIndex>>>()?;
 
                 Ok(LoadedFileState::LinkerScript(
@@ -1023,12 +1018,13 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
         &'scope self,
         input: &Input,
         scope: &Scope<'scope>,
-        referenced_by: Option<PathBuf>,
+        script: &LoadedLinkerScript,
     ) -> Result<FileLoadIndex> {
         let paths = input.path(
             self.args.common(),
             self.lib_search_path,
             self.framework_search_path,
+            Some(&script.directory),
             self.file_system.as_ref(),
         )?;
 
@@ -1054,7 +1050,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                     file_index: new_index,
                     paths,
                     modifiers: input.modifiers,
-                    referenced_by,
+                    referenced_by: Some(script.script.input_file.filename.to_owned()),
                 };
 
                 scope.spawn(|scope| {
@@ -1180,18 +1176,14 @@ impl Input {
         args: &CommonArgs,
         lib_search_path: &[Box<Path>],
         framework_search_path: &[Box<Path>],
+        script_dir: Option<&Path>,
         file_system: &impl FileSystem,
     ) -> Result<InputPath> {
         match &self.spec {
             InputSpec::File(p) => {
-                if self.search_first.is_some()
-                    && let Some(path) = search_for_file(
-                        file_system,
-                        args,
-                        lib_search_path,
-                        self.search_first.as_ref(),
-                        p.as_ref(),
-                    )
+                if let Some(dir) = script_dir
+                    && let Some(path) =
+                        search_for_script_file(file_system, args, lib_search_path, dir, p.as_ref())
                 {
                     return Ok(InputPath {
                         absolute: file_system.absolute_path(&path)?,
@@ -1213,26 +1205,16 @@ impl Input {
                     filenames.push(PathBuf::from(format!("lib{lib_name}.so")));
                 }
                 filenames.push(PathBuf::from(format!("lib{lib_name}.a")));
-                if let Some((path, filename_index)) = search_for_files(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    &filenames,
-                ) {
+                if let Some((path, filename_index)) =
+                    search_for_files(file_system, args, lib_search_path, &filenames)
+                {
                     return Ok(InputPath {
                         absolute: file_system.absolute_path(&path)?,
                         original: filenames[filename_index].clone(),
                     });
                 }
                 let filename = format!("lib{lib_name}.tbd");
-                if let Some(path) = search_for_file(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    &filename,
-                ) {
+                if let Some(path) = search_for_file(file_system, args, lib_search_path, &filename) {
                     return Ok(InputPath {
                         absolute: file_system.absolute_path(&path)?,
                         original: PathBuf::from(filename),
@@ -1241,13 +1223,9 @@ impl Input {
                 bail!("Couldn't find library `{lib_name}` on library search path");
             }
             InputSpec::Search(filename) => {
-                if let Some(path) = search_for_file(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    filename.as_ref(),
-                ) {
+                if let Some(path) =
+                    search_for_file(file_system, args, lib_search_path, filename.as_ref())
+                {
                     return Ok(InputPath {
                         absolute: file_system.absolute_path(&path)?,
                         original: PathBuf::from(filename.as_ref()),
@@ -1263,7 +1241,7 @@ impl Input {
                 ];
 
                 if let Some((path, filename_index)) =
-                    search_for_files(file_system, args, framework_search_path, None, &filenames)
+                    search_for_files(file_system, args, framework_search_path, &filenames)
                 {
                     return Ok(InputPath {
                         absolute: file_system.absolute_path(&path)?,
@@ -1276,63 +1254,56 @@ impl Input {
     }
 }
 
+fn search_for_script_file(
+    file_system: &impl FileSystem,
+    args: &CommonArgs,
+    lib_search_path: &[Box<Path>],
+    dir: &Path,
+    filename: &Path,
+) -> Option<PathBuf> {
+    let path = args.resolve_input_from_physical_dir(filename, dir);
+
+    if file_system.file_type(&path).is_ok() {
+        return Some(path);
+    }
+
+    let path = args.resolve_input_path(filename);
+
+    if file_system.file_type(&path).is_ok() {
+        return Some(path.into_owned());
+    }
+
+    search_for_file(file_system, args, lib_search_path, filename)
+}
+
 fn search_for_file(
     file_system: &impl FileSystem,
     args: &CommonArgs,
     lib_search_path: &[Box<Path>],
-    search_first: Option<&PathBuf>,
     filename: impl AsRef<Path>,
 ) -> Option<PathBuf> {
-    let filename = filename.as_ref();
-
-    if let Some(search_first) = search_first {
-        let path = args.resolve_input_from_physical_dir(filename, search_first);
-
-        if file_system.file_type(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    for dir in lib_search_path {
-        let path = args.resolve_input_path(&dir.join(filename)).into_owned();
-
-        if file_system.file_type(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    None
+    search_for_files(file_system, args, lib_search_path, &[filename]).map(|(path, _)| path)
 }
 
 fn search_for_files(
     file_system: &impl FileSystem,
     args: &CommonArgs,
     lib_search_path: &[Box<Path>],
-    search_first: Option<&PathBuf>,
-    filenames: &[PathBuf],
+    filenames: &[impl AsRef<Path>],
 ) -> Option<(PathBuf, usize)> {
-    let script_candidates = search_first.into_iter().flat_map(|directory| {
-        filenames
-            .iter()
-            .map(|filename| args.resolve_input_from_physical_dir(filename, directory))
-            .enumerate()
-    });
-    let library_candidates = lib_search_path.iter().flat_map(|directory| {
-        filenames
-            .iter()
-            .map(|filename| {
-                args.resolve_input_path(&directory.join(filename))
-                    .into_owned()
-            })
-            .enumerate()
-    });
+    for directory in lib_search_path {
+        for (index, filename) in filenames.iter().enumerate() {
+            let path = args
+                .resolve_input_path(&directory.join(filename))
+                .into_owned();
 
-    script_candidates
-        .chain(library_candidates)
-        .find_map(|(index, path)| {
-            file_system
-                .file_type(&path)
-                .is_ok()
-                .then_some((path, index))
-        })
+            if file_system.file_type(&path).is_ok() {
+                return Some((path, index));
+            }
+        }
+    }
+
+    None
 }
 
 const FILE_INDEX_BITS: u32 = 8;
@@ -1520,10 +1491,10 @@ mod tests {
     fn input_paths_use_file_system_namespace() {
         let args = CommonArgs::default();
         let lib_search_path = [Path::new("libs").into()];
-        for (spec, search_first, filename) in [
+        for (spec, script_dir, filename) in [
             (
                 InputSpec::File(Path::new("main.o").into()),
-                Some(PathBuf::from("libs")),
+                Some(Path::new("libs")),
                 "main.o",
             ),
             (InputSpec::Lib("foo".into()), None, "libfoo.so"),
@@ -1538,45 +1509,42 @@ mod tests {
 
             let input = Input {
                 spec,
-                search_first,
                 modifiers: Default::default(),
             };
 
             let resolved = input
-                .path(&args, &lib_search_path, &[], &file_system)
+                .path(&args, &lib_search_path, &[], script_dir, &file_system)
                 .unwrap();
             assert_eq!(resolved.absolute, path, "{input:?}");
             assert_eq!(resolved.original, Path::new(filename));
 
             let direct = Input {
                 spec: InputSpec::File(path.clone().into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
             assert_eq!(
                 direct
-                    .path(&args, &lib_search_path, &[], &file_system)
+                    .path(&args, &lib_search_path, &[], None, &file_system)
                     .unwrap()
                     .absolute,
                 resolved.absolute
             );
 
             let os_path = direct
-                .path(&args, &lib_search_path, &[], &crate::fs::OsFileSystem)
+                .path(&args, &lib_search_path, &[], None, &crate::fs::OsFileSystem)
                 .unwrap();
 
             assert_eq!(os_path.absolute, std::path::absolute(&path).unwrap());
 
             let absolute = Input {
                 spec: InputSpec::File(os_path.absolute.clone().into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
             assert_eq!(
                 absolute
-                    .path(&args, &lib_search_path, &[], &crate::fs::OsFileSystem)
+                    .path(&args, &lib_search_path, &[], None, &crate::fs::OsFileSystem)
                     .unwrap()
                     .absolute,
                 os_path.absolute
@@ -1594,7 +1562,6 @@ mod tests {
             };
             let input = Input {
                 spec: InputSpec::Framework("Foo".into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
@@ -1603,6 +1570,7 @@ mod tests {
                     &CommonArgs::default(),
                     &[],
                     &framework_search_path,
+                    None,
                     &file_system,
                 )
                 .unwrap();

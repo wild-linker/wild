@@ -462,7 +462,6 @@ fn setup_argument_parser() -> ArgumentParser<MachOArgs> {
         .execute(|args, modifier_stack, value| {
             args.common_mut().inputs.push(Input {
                 spec: InputSpec::Framework(Box::from(value)),
-                search_first: None,
                 modifiers: *modifier_stack.last().unwrap(),
             });
             Ok(())
@@ -501,7 +500,6 @@ fn setup_argument_parser() -> ArgumentParser<MachOArgs> {
                 let spec = InputSpec::File(Box::from(Path::new(stripped)));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -514,7 +512,6 @@ fn setup_argument_parser() -> ArgumentParser<MachOArgs> {
                 let spec = InputSpec::Lib(Box::from(value));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -528,7 +525,6 @@ fn setup_argument_parser() -> ArgumentParser<MachOArgs> {
             };
             args.common_mut().inputs.push(Input {
                 spec,
-                search_first: None,
                 modifiers: *modifier_stack.last().unwrap(),
             });
             Ok(())

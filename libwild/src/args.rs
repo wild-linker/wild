@@ -564,7 +564,6 @@ impl CommonArgs {
     fn add_script(&mut self, path: &str) {
         self.inputs.push(Input {
             spec: InputSpec::File(Box::from(Path::new(path))),
-            search_first: None,
             modifiers: Modifiers::default(),
         });
     }
@@ -754,10 +753,6 @@ impl Default for Modifiers {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Input {
     pub(crate) spec: InputSpec,
-    /// A directory to search first. Only present when the input came from a linker script, in
-    /// which case this is the physical directory containing the linker script, already resolved
-    /// through `--chroot`. Library search paths remain logical and require that mapping.
-    pub(crate) search_first: Option<PathBuf>,
     pub(crate) modifiers: Modifiers,
 }
 
@@ -1116,7 +1111,6 @@ impl<T: platform::Args> ArgumentParser<T> {
         common.save_dir.handle_input(arg);
         common.inputs.push(Input {
             spec: InputSpec::File(Box::from(Path::new(arg))),
-            search_first: None,
             modifiers: *modifier_stack.last().unwrap(),
         });
 

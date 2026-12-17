@@ -46,7 +46,6 @@ pub(super) fn setup_argument_parser() -> ArgumentParser<CoffArgs> {
                 let spec = InputSpec::File(Box::from(Path::new(stripped)));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -59,7 +58,6 @@ pub(super) fn setup_argument_parser() -> ArgumentParser<CoffArgs> {
                 let spec = InputSpec::Lib(Box::from(value));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -73,7 +71,6 @@ pub(super) fn setup_argument_parser() -> ArgumentParser<CoffArgs> {
             };
             args.common_mut().inputs.push(Input {
                 spec,
-                search_first: None,
                 modifiers: *modifier_stack.last().unwrap(),
             });
             Ok(())
