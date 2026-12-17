@@ -3323,6 +3323,54 @@ fn apply_relocations<
     table_writer: &mut TableWriter<'_, '_, C>,
     trace: &TraceOutput,
 ) -> Result {
+    // Deletions are found in offset order and applying a relaxed relocation skips the entry after
+    // it, so sections with deletions have to be relocated in that same order. This is a separate
+    // call, rather than a choice of iterator, so that platforms which don't delete bytes don't pay
+    // for it.
+    if A::supports_size_reduction_relaxations()
+        && object.section_relax_deltas.get(section_index.0).is_some()
+    {
+        // Parse errors can be ignored here, since layout has already read these relocations.
+        return apply_relocations_in_iteration_order::<C, A, R, _>(
+            object,
+            out,
+            section_index,
+            elf::ordered_relocations(relocations.flatten()).map(Ok),
+            instruction_mapping,
+            layout,
+            table_writer,
+            trace,
+        );
+    }
+
+    apply_relocations_in_iteration_order::<C, A, R, I>(
+        object,
+        out,
+        section_index,
+        relocations,
+        instruction_mapping,
+        layout,
+        table_writer,
+        trace,
+    )
+}
+
+fn apply_relocations_in_iteration_order<
+    'data,
+    C: ElfClass,
+    A: Arch<Platform = elf::Elf<C>>,
+    R: Relocation<Platform = elf::Elf<C>>,
+    I: Iterator<Item = object::Result<R>> + Clone,
+>(
+    object: &ObjectLayout<'data, elf::Elf<C>>,
+    out: &mut [u8],
+    section_index: object::SectionIndex,
+    mut relocations: I,
+    instruction_mapping: &HashMap<u64, u64>,
+    layout: &ElfLayout<'data, C>,
+    table_writer: &mut TableWriter<'_, '_, C>,
+    trace: &TraceOutput,
+) -> Result {
     let section_address = object.section_resolutions[section_index.0]
         .address()
         .context("Attempted to apply relocations to a section that we didn't load")?;
@@ -3344,15 +3392,6 @@ fn apply_relocations<
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
     let mut relax_cursor = relax_deltas.map(|deltas| deltas.cursor());
-
-    // Deletions are found in offset order and applying a relaxed relocation skips the entry after
-    // it, so sections with deletions have to be relocated in that same order. Parse errors can be
-    // ignored here, since layout has already read these relocations.
-    let mut relocations = if relax_deltas.is_some() {
-        itertools::Either::Left(elf::ordered_relocations(relocations.flatten()).map(Ok))
-    } else {
-        itertools::Either::Right(relocations)
-    };
 
     while let Some(rel) = relocations.next() {
         let rel = rel?;
