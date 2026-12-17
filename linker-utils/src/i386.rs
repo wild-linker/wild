@@ -27,6 +27,11 @@ pub const fn relocation_from_raw(
     r_type: object::elf::RelocationType,
 ) -> Option<RelocationKindInfo> {
     let (kind, size, range) = match r_type {
+        object::elf::R_386_16 => (
+            RelocationKind::Absolute,
+            RelocationSize::ByteSize(2),
+            AllowedRange::from_byte_size(2, Sign::Unsigned),
+        ),
         object::elf::R_386_32 => (
             RelocationKind::Absolute,
             RelocationSize::ByteSize(4),

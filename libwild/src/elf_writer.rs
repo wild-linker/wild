@@ -2852,7 +2852,7 @@ fn write_emit_reloc_entries<
 ) -> Result {
     for (idx, rel) in relocations.enumerate() {
         let sym = rel.symbol();
-        let addend = rel.addend(target_bytes);
+        let addend = rel.addend::<A>(target_bytes)?;
 
         let sym_idx = sym
             .and_then(|s| {
@@ -2897,7 +2897,7 @@ fn write_emit_reloc_entries<
             target_bytes,
             relax_deltas,
             can_relax,
-            rel.addend(target_bytes),
+            addend,
         );
         let rel_offset = if should_reverse {
             target_size.saturating_sub(rel.offset() + C::ADDRESS_SIZE)
@@ -2968,7 +2968,7 @@ fn adjusted_section_symbol_addend<'data, C: ElfClass>(
     }
 }
 
-fn insert_rel_partial_link_addends<'data, C: ElfClass>(
+fn insert_rel_partial_link_addends<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     layout: &ElfLayout<'data, C>,
     relocations: &[elf::Rel<C>],
@@ -2979,17 +2979,34 @@ fn insert_rel_partial_link_addends<'data, C: ElfClass>(
         let Some(sym) = rel.symbol() else {
             continue;
         };
+        let RelocationSize::ByteSize(rel_size) = A::relocation_from_raw(rel.raw_type())?.size
+        else {
+            continue;
+        };
+        let rel_size = usize::from(rel_size);
         let offset = rel.offset() as usize;
-        if offset + 4 > out.len() {
+        if offset
+            .checked_add(rel_size)
+            .is_none_or(|end| end > out.len())
+        {
             continue;
         }
-        let addend = rel.addend(out);
+        let addend = rel.addend::<A>(out)?;
         if let Some(new_addend) = adjusted_section_symbol_addend(object, layout, sym, addend)?
             && new_addend != addend
         {
-            let addend_i32 = i32::try_from(new_addend)
-                .with_context(|| format!("Relocation addend {new_addend} does not fit in i32"))?;
-            out[offset..offset + 4].copy_from_slice(&addend_i32.to_le_bytes());
+            let fits = match rel_size {
+                1 => i8::try_from(new_addend).is_ok(),
+                2 => i16::try_from(new_addend).is_ok(),
+                4 => i32::try_from(new_addend).is_ok(),
+                8 => true,
+                _ => bail!("Unsupported REL relocation size {rel_size}"),
+            };
+            ensure!(
+                fits,
+                "Relocation addend {new_addend} does not fit in {rel_size} bytes"
+            );
+            out[offset..offset + rel_size].copy_from_slice(&new_addend.to_le_bytes()[..rel_size]);
         }
     }
     Ok(())
@@ -3069,7 +3086,7 @@ fn relocate_section<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
     if layout.args().should_output_partial_object() {
         if let elf::RelocationList::Rel(relocations) = object.relocations(section_index)? {
-            insert_rel_partial_link_addends(object, layout, relocations, out)?;
+            insert_rel_partial_link_addends::<C, A>(object, layout, relocations, out)?;
         }
         return Ok(());
     }
@@ -3286,20 +3303,27 @@ fn write_section_reversed<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
             table_writer,
             trace,
         ),
-        elf::RelocationList::Rel(rela) => apply_relocations::<C, A, elf::ElfCrel<C>, _>(
-            object,
-            out,
-            section_index,
-            rela.iter().map(|r| {
+        elf::RelocationList::Rel(rel) => {
+            let mut reversed_relocs = Vec::with_capacity(rel.len());
+            for r in rel {
                 let mut crel = Crel::from_rel(r, LittleEndian);
                 crel.r_offset = section_size.saturating_sub(crel.r_offset + word_size as u64);
-                Ok(elf::ElfCrel::new(crel))
-            }),
-            &HashMap::new(),
-            layout,
-            table_writer,
-            trace,
-        ),
+                let rel_info = A::relocation_from_raw(crel.r_type)?;
+                crel.r_addend =
+                    elf::read_implicit_addend(out, crel.r_offset as usize, rel_info.size)?;
+                reversed_relocs.push(Ok(elf::ElfCrel::new(crel)));
+            }
+            apply_relocations::<C, A, elf::ElfCrel<C>, _>(
+                object,
+                out,
+                section_index,
+                reversed_relocs.into_iter(),
+                &HashMap::new(),
+                layout,
+                table_writer,
+                trace,
+            )
+        }
     };
 
     result.with_context(|| {
@@ -4170,7 +4194,7 @@ fn write_eh_frame_relocations<
     let section_flags = eh_frame_section.sh_flags(LittleEndian);
     let relocations = elf::ordered_relocations(relocations);
 
-    let live_cies = live_cie_offsets(
+    let live_cies = live_cie_offsets::<C, A, _>(
         object.object,
         &object.sections,
         &object.section_resolutions,
@@ -4231,7 +4255,7 @@ fn write_eh_frame_relocations<
                     }
                 }
             }
-        } else if let Some(target) = kept_fde_target(
+        } else if let Some(target) = kept_fde_target::<C, A, R>(
             object.object,
             &object.sections,
             &object.section_resolutions,
@@ -4328,7 +4352,7 @@ fn write_eh_frame_relocations<
                     let target_offset = table_writer.eh_frame_start_address
                         + output_pos as u64
                         + (rel_offset - input_pos as u64);
-                    write_eh_frame_reloc::<C, R>(
+                    write_eh_frame_reloc::<C, A, R>(
                         object,
                         layout,
                         sym_index_map,
@@ -4419,7 +4443,11 @@ struct KeptFdeTarget {
 /// it describes wasn't loaded. `rel` should be the first relocation that hasn't yet been consumed.
 /// Layout decides which FDEs and CIEs to allocate space for based on which sections it loaded, so
 /// this needs to agree with it.
-fn kept_fde_target<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+fn kept_fde_target<
+    C: ElfClass,
+    A: Arch<Platform = elf::Elf<C>>,
+    R: Relocation<Platform = elf::Elf<C>>,
+>(
     object: &elf::File<C>,
     sections: &[SectionSlot],
     resolutions: &[crate::layout::SectionResolution],
@@ -4457,8 +4485,8 @@ fn kept_fde_target<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
     if object.section(section_index)?.sh_size(LittleEndian).into() == 0 {
         return Ok(None);
     }
-    let offset_in_section =
-        (Into::<u64>::into(elf_symbol.st_value(LittleEndian)) as i64 + rel.addend(data)) as u64;
+    let offset_in_section = (Into::<u64>::into(elf_symbol.st_value(LittleEndian)) as i64
+        + rel.addend::<A>(data)?) as u64;
     Ok(Some(KeptFdeTarget {
         section_index,
         section_address,
@@ -4477,7 +4505,11 @@ fn shared_cie_address<C: ElfClass>(layout: &ElfLayout<'_, C>, cie: &elf::SharedC
 
 /// Returns the input offsets of the CIEs in `data` that are referenced by at least one FDE that
 /// we're keeping. We leave the other CIEs out of the output.
-fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+fn live_cie_offsets<
+    C: ElfClass,
+    A: Arch<Platform = elf::Elf<C>>,
+    R: Relocation<Platform = elf::Elf<C>>,
+>(
     object: &elf::File<C>,
     sections: &[SectionSlot],
     resolutions: &[crate::layout::SectionResolution],
@@ -4493,7 +4525,7 @@ fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
         let input_pos = record.range.start;
         let next_input_pos = record.range.end;
         let live = record.cie_id != 0
-            && kept_fde_target(
+            && kept_fde_target::<C, A, R>(
                 object,
                 sections,
                 resolutions,
@@ -4523,7 +4555,7 @@ fn live_cie_offsets<C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
     Ok(live_cies)
 }
 
-pub(crate) fn retained_frame_ranges<C: ElfClass>(
+pub(crate) fn retained_frame_ranges<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
     object: &elf::File<C>,
     sections: &[SectionSlot],
     resolutions: &[crate::layout::SectionResolution],
@@ -4534,7 +4566,7 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
     let mut records = Vec::new();
 
     let live_cies = match object.relocations(section, relocations)? {
-        elf::RelocationList::Rel(relocations) => live_cie_offsets(
+        elf::RelocationList::Rel(relocations) => live_cie_offsets::<C, A, _>(
             object,
             sections,
             resolutions,
@@ -4542,7 +4574,7 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
             elf::ordered_relocations(relocations.iter().copied().map(elf::ElfRel::<C>::new)),
             Some(&mut records),
         )?,
-        elf::RelocationList::Rela(relocations) => live_cie_offsets(
+        elf::RelocationList::Rela(relocations) => live_cie_offsets::<C, A, _>(
             object,
             sections,
             resolutions,
@@ -4554,7 +4586,7 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
             let relocations = relocations
                 .map(|rel| rel.map(elf::ElfCrel::<C>::new))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            live_cie_offsets(
+            live_cie_offsets::<C, A, _>(
                 object,
                 sections,
                 resolutions,
@@ -4573,7 +4605,12 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
     Ok(records)
 }
 
-fn write_eh_frame_reloc<'data, C: ElfClass, R: Relocation<Platform = elf::Elf<C>>>(
+fn write_eh_frame_reloc<
+    'data,
+    C: ElfClass,
+    A: Arch<Platform = elf::Elf<C>>,
+    R: Relocation<Platform = elf::Elf<C>>,
+>(
     object: &ObjectLayout<'data, elf::Elf<C>>,
     layout: &ElfLayout<'data, C>,
     sym_index_map: &[Option<u32>],
@@ -4598,6 +4635,7 @@ fn write_eh_frame_reloc<'data, C: ElfClass, R: Relocation<Platform = elf::Elf<C>
         })
         .unwrap_or(0);
 
+    let base_addend = rel.addend::<A>(data)?;
     let addend = sym
         .and_then(|s| {
             let sym_entry = object.object.symbol(s).ok()?;
@@ -4610,9 +4648,9 @@ fn write_eh_frame_reloc<'data, C: ElfClass, R: Relocation<Platform = elf::Elf<C>
             let output_sec_id = part_id.output_section_id::<elf::Elf<C>>();
             let primary_id = layout.output_sections.primary_output_section(output_sec_id);
             let base_addr = layout.section_layouts.get(primary_id).mem_offset;
-            Some(rel.addend(data) + sec_addr.saturating_sub(base_addr) as i64)
+            Some(base_addend + sec_addr.saturating_sub(base_addr) as i64)
         })
-        .unwrap_or_else(|| rel.addend(data));
+        .unwrap_or(base_addend);
 
     out.set_at(rela_idx, target_offset, sym_idx, rel.raw_type(), addend)
 }
@@ -4862,7 +4900,7 @@ fn get_pair_subtraction_relocation_value<
     } = get_resolution(set_rel, object_layout, layout)?;
 
     let set_resolution_val = set_resolution.value_with_addend(
-        set_rel.addend(out),
+        set_rel.addend::<A>(out)?,
         set_symbol_index,
         object_layout,
         &layout.symbol_db.section_part_ids,
@@ -4925,7 +4963,7 @@ fn apply_relocation<
     .entered();
 
     let r_type = rel.raw_type();
-    let mut addend = rel.addend_at_offset(out, offset_in_section);
+    let mut addend = rel.addend_at_offset::<A>(out, offset_in_section)?;
 
     match A::relocation_from_raw(r_type)?.kind {
         RelocationKind::None => return Ok(RelocationModifier::Normal),
@@ -5015,17 +5053,20 @@ fn apply_relocation<
             relax_deltas,
             resolution.raw_value,
             section_address,
-            rel.addend(out),
+            addend,
             relocation_cache
                 .previous
                 .as_ref()
                 .filter(|r| r.symbol() == rel.symbol())
-                .map(|r| PreviousRelocationInfo {
-                    kind: r.raw_type(),
-                    offset: r.offset(),
-                    symbol: r.symbol(),
-                    addend: r.addend(out),
-                }),
+                .map(|r| -> Result<_> {
+                    Ok(PreviousRelocationInfo {
+                        kind: r.raw_type(),
+                        offset: r.offset(),
+                        symbol: r.symbol(),
+                        addend: r.addend::<A>(out)?,
+                    })
+                })
+                .transpose()?,
         )
         .filter(|relaxation| elf::should_apply_relaxation(layout.args(), relaxation))
     } else {
@@ -5228,7 +5269,7 @@ fn apply_relocation<
                 .context("Missing High relocation connected with R_RISCV_PCREL_LO12")?;
 
             let hi_rel_info = A::relocation_from_raw(hi_rel.raw_type())?;
-            let addend = hi_rel.addend(out);
+            let addend = hi_rel.addend::<A>(out)?;
             let RelocationResolution {
                 resolution,
                 symbol_index,
@@ -5643,7 +5684,7 @@ fn apply_debug_relocation<
     out: &mut [u8],
     relocation_cache: &RelocationCache<R>,
 ) -> Result<()> {
-    let addend = rel.addend(out);
+    let addend = rel.addend::<A>(out)?;
     let r_type = rel.raw_type();
     let rel_info = A::relocation_from_raw(r_type)?;
 
@@ -5854,7 +5895,11 @@ fn write_absolute_relocation<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>
                     A::get_dynamic_relocation_type(DynamicRelocationKind::Relative),
                     address as i64,
                 )?;
-                Ok(0)
+                Ok(if table_writer.rela_dyn_general.is_rel() {
+                    address
+                } else {
+                    0
+                })
             }
         } else if resolution.is_absolute() {
             Ok(address)

@@ -615,8 +615,12 @@ impl<C: ElfClass> Relocation for ElfRela<C> {
         object::read::elf::Rela::r_offset(&self.raw, LittleEndian).into()
     }
 
-    fn addend_at_offset(&self, _section_bytes: &[u8], _offset: u64) -> i64 {
-        object::read::elf::Rela::r_addend(&self.raw, LittleEndian).into()
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
+        Ok(object::read::elf::Rela::r_addend(&self.raw, LittleEndian).into())
     }
 }
 
@@ -651,8 +655,12 @@ impl<C: ElfClass> Relocation for ElfCrel<C> {
         self.raw.r_offset
     }
 
-    fn addend_at_offset(&self, _section_bytes: &[u8], _offset: u64) -> i64 {
-        self.raw.r_addend
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
+        Ok(self.raw.r_addend)
     }
 }
 
@@ -683,11 +691,39 @@ impl<C: ElfClass> Relocation for ElfRel<C> {
         object::read::elf::Rel::r_offset(&self.raw, LittleEndian).into()
     }
 
-    fn addend_at_offset(&self, section_bytes: &[u8], offset: u64) -> i64 {
-        let offset = offset as usize;
-        section_bytes.get(offset..offset + 4).map_or(0, |bytes| {
-            i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))
-        })
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        section_bytes: &[u8],
+        offset: u64,
+    ) -> Result<i64> {
+        let rel_info = A::relocation_from_raw(self.raw_type())?;
+        read_implicit_addend(section_bytes, offset as usize, rel_info.size)
+    }
+}
+
+pub(crate) fn read_implicit_addend(
+    section_bytes: &[u8],
+    offset: usize,
+    size: RelocationSize,
+) -> Result<i64> {
+    let RelocationSize::ByteSize(rel_size) = size else {
+        return Ok(0);
+    };
+    if rel_size == 0 {
+        return Ok(0);
+    }
+    let Some(bytes) = offset
+        .checked_add(usize::from(rel_size))
+        .and_then(|end| section_bytes.get(offset..end))
+    else {
+        return Ok(0);
+    };
+    match rel_size {
+        1 => Ok(i64::from(i8::from_le_bytes(bytes.try_into().unwrap()))),
+        2 => Ok(i64::from(i16::from_le_bytes(bytes.try_into().unwrap()))),
+        4 => Ok(i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))),
+        8 => Ok(i64::from_le_bytes(bytes.try_into().unwrap())),
+        _ => bail!("Unsupported REL relocation size {rel_size}"),
     }
 }
 
@@ -1572,7 +1608,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
         load_section_relocations::<C, A>(state, common, queue, resources, section_index, scope)?;
 
-        let relocations = DynamicRelocationSizes::allocated::<C, A>(common).since(relocations_before);
+        let relocations =
+            DynamicRelocationSizes::allocated::<C, A>(common).since(relocations_before);
         if needs_sorting {
             // Sorted sections and their dynamic relocations are written by the epilogue.
             relocations.deallocate::<C, A>(common);
@@ -1974,16 +2011,15 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 )?)
             }
             RelocationList::Rel(relocations) => {
-                let relocations = match ordered_relocations(
-                    relocations.iter().copied().map(ElfRel::<C>::new),
-                ) {
-                    itertools::Either::Left(_) => relocations,
-                    itertools::Either::Right(ordered) => resources
-                        .symbol_db
-                        .herd
-                        .get()
-                        .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
-                };
+                let relocations =
+                    match ordered_relocations(relocations.iter().copied().map(ElfRel::<C>::new)) {
+                        itertools::Either::Left(_) => relocations,
+                        itertools::Either::Right(ordered) => resources
+                            .symbol_db
+                            .herd
+                            .get()
+                            .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
+                    };
                 ExceptionFrames::Rel(process_eh_frame_relocations::<C, A, ElfRel<C>>(
                     object,
                     common,
@@ -7465,10 +7501,12 @@ impl<'data, R: Relocation> CieAtOffset<'data, R> {
                     CieRelocationKey {
                         offset,
                         r_type: rel.raw_type().0,
-                        addend: rel.addend_at_offset(self.cie.bytes, u64::from(offset)),
-                        symbol_id: rel
-                            .symbol()
-                            .map(|symbol| symbol_db.definition(symbol_id_range.input_to_id(symbol))),
+                        addend: rel
+                            .addend_at_offset::<A>(self.cie.bytes, u64::from(offset))
+                            .unwrap_or(0),
+                        symbol_id: rel.symbol().map(|symbol| {
+                            symbol_db.definition(symbol_id_range.input_to_id(symbol))
+                        }),
                     }
                 })
                 .collect(),
@@ -8706,7 +8744,7 @@ pub(crate) fn classify_symbol_relocation<
             None,
             1,
             0,
-            rel.addend(section_bytes),
+            rel.addend::<A>(section_bytes)?,
             None,
         )
         .filter(|relaxation| should_apply_relaxation(args, relaxation))

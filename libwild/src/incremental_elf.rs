@@ -1983,12 +1983,11 @@ impl<'data> RetainedRelocations<'data> {
         relocations: &object::read::elf::RelocationSections,
     ) -> Result<Self> {
         let frame_ranges = if matches!(sections[index.0], SectionSlot::FrameData(_)) {
-            Some(crate::elf_writer::retained_frame_ranges(
-                object,
-                sections,
-                resolutions,
-                index,
-                relocations,
+            Some(crate::elf_writer::retained_frame_ranges::<
+                Class64,
+                crate::elf_x86_64::ElfX86_64,
+            >(
+                object, sections, resolutions, index, relocations
             )?)
         } else {
             None
@@ -2988,16 +2987,17 @@ impl Frames {
             }
 
             let index = SectionIndex(index);
-            let size = crate::elf_writer::retained_frame_ranges(
-                object.object,
-                &object.sections,
-                &object.section_resolutions,
-                index,
-                &object.relocations,
-            )?
-            .iter()
-            .map(|range| (range.end - range.start) as usize)
-            .sum::<usize>();
+            let size =
+                crate::elf_writer::retained_frame_ranges::<Class64, crate::elf_x86_64::ElfX86_64>(
+                    object.object,
+                    &object.sections,
+                    &object.section_resolutions,
+                    index,
+                    &object.relocations,
+                )?
+                .iter()
+                .map(|range| (range.end - range.start) as usize)
+                .sum::<usize>();
 
             if size == 0 {
                 continue;

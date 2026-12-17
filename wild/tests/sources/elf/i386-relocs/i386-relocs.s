@@ -56,5 +56,12 @@ target:
 ptr:
     .long target
 
+.equ abs16, 0x1234
+
+.section .rodata
+.Lreloc16:
+    .word 2
+
 .reloc .Lreloc, R_386_PC32, target
 .reloc .Lreloc2, R_386_GOT32, target
+.reloc .Lreloc16, R_386_16, abs16
