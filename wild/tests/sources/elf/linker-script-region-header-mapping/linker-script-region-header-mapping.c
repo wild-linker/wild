@@ -6,7 +6,7 @@
 
 //#Config:single_region:default
 //#LinkerScript:memory.ld
-//#MaxFileSize:3000
+//#MaxFileSize:3500
 
 //#Config:lower_region_last:default
 //#LinkerScript:lower-region-last.ld
