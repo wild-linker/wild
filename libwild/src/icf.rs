@@ -55,6 +55,8 @@ use std::hash::Hasher as _;
 use std::io::BufWriter;
 use std::io::Write as _;
 use std::mem::take;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
 const NOT_ELIGIBLE: u32 = u32::MAX;
 
@@ -140,7 +142,7 @@ struct IcfContext<'a, 'data, C: ElfClass> {
     sections: &'a [EligibleSection],
 
     /// Indexes into `sections`, or `NOT_ELIGIBLE`. Indexed by `InputSectionId`.
-    section_id_to_icf_idx: Vec<u32>,
+    section_id_to_icf_idx: Vec<AtomicU32>,
 }
 
 impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
@@ -302,7 +304,7 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
         let (mut target, addend) = self.classify_target(obj, rel.symbol(), rel.addend())?;
         let mut edge = None;
         if let RelocTarget::Section(section_id) = target {
-            let icf_idx = self.section_id_to_icf_idx[section_id.as_usize()];
+            let icf_idx = self.section_id_to_icf_idx[section_id.as_usize()].load(Ordering::Relaxed);
             if icf_idx != NOT_ELIGIBLE {
                 target = RelocTarget::Eligible;
                 edge = Some(icf_idx);
@@ -406,10 +408,7 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
 
     let sections = gather_eligible_sections(groups, symbol_db, output_sections)?;
 
-    let mut section_id_to_icf_idx = vec![NOT_ELIGIBLE; symbol_db.section_part_ids.len()];
-    for (icf_idx, section) in sections.iter().enumerate() {
-        section_id_to_icf_idx[section.input_section_id.as_usize()] = icf_idx as u32;
-    }
+    let section_id_to_icf_idx = index_by_section_id(&sections, symbol_db.section_part_ids.len());
 
     let classes = IcfContext {
         groups,
@@ -552,6 +551,22 @@ fn gather_eligible_sections<'data, C: ElfClass>(
         .collect::<Result<_>>()?;
 
     Ok(by_group.into_iter().flatten().collect())
+}
+
+fn index_by_section_id(sections: &[EligibleSection], num_section_ids: usize) -> Vec<AtomicU32> {
+    verbose_timing_phase!("Index ICF sections");
+
+    let index: Vec<AtomicU32> = (0..num_section_ids)
+        .into_par_iter()
+        .map(|_| AtomicU32::new(NOT_ELIGIBLE))
+        .collect();
+    sections
+        .par_iter()
+        .enumerate()
+        .for_each(|(icf_idx, section)| {
+            index[section.input_section_id.as_usize()].store(icf_idx as u32, Ordering::Relaxed);
+        });
+    index
 }
 
 fn last_frame_by_section<R: Relocation>(
