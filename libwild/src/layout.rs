@@ -6452,9 +6452,6 @@ fn relaxation_scan_pass<'data, A: Arch>(
         )
     };
 
-    // Set if any section has relaxation relocations that we can't apply.
-    let invalid = std::sync::OnceLock::new();
-
     // Scan each group.
     #[expect(clippy::type_complexity)]
     let group_results: Vec<(OutputSectionPartMap<u64>, Vec<SmallVec<[(usize, u64); 16]>>)> =
@@ -6564,7 +6561,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
                             .get(sec_idx)
                             .and_then(|d| d.find_invalid(section_bytes.len() as u64))
                         {
-                            let _ = invalid.set(error!(
+                            bail!(
                                 "Invalid relaxation relocations in section `{}` of {}: deleting \
                                  {} bytes at offset {:#x} would overlap another deletion or pass \
                                  the end of the section",
@@ -6572,8 +6569,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
                                 obj.input,
                                 bad.bytes_deleted,
                                 bad.input_offset,
-                            ));
-                            continue;
+                            );
                         }
 
                         if let SectionSlot::Loaded(sec) = &mut obj.sections[sec_idx] {
@@ -6597,9 +6593,9 @@ fn relaxation_scan_pass<'data, A: Arch>(
                     file_rescans.push(next_rescan);
                 }
 
-                (reductions, file_rescans)
+                Ok((reductions, file_rescans))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
     let mut total_deleted = 0u64;
     let mut next_rescan_candidates: RescanCandidates = Vec::with_capacity(group_results.len());
@@ -6616,10 +6612,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
     // Give the allocation back so the next relaxation pass can reuse it.
     *address_buf = symbol_infos.addresses;
 
-    match invalid.into_inner() {
-        Some(error) => Err(error),
-        None => Ok((total_deleted, next_rescan_candidates)),
-    }
+    Ok((total_deleted, next_rescan_candidates))
 }
 
 fn perform_iterative_relaxation<'data, A: Arch>(

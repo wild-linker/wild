@@ -2,12 +2,19 @@
 // Relocation tables don't have to be sorted by offset. Here the table is in the reverse order to the
 // code, so relaxation has to delete bytes, move later relocations and compute alignment padding
 // without relying on table order.
+//#AbstractConfig:default
 //#Arch: riscv64
 //#Mode: static
 //#CompArgs: -march=rv64gc
 //#LinkArgs: -nostdlib -static --relax
 //#ReferenceLinkers: lld
 //#DiffEnabled: false
+
+//#Config:reversed:default
+
+// Each CALL is separated from its RELAX by the other CALL.
+//#Config:interleaved:default
+//#CompArgs: -march=rv64gc -Wa,--defsym,INTERLEAVED=1
 */
 
 /* Stop the assembler from adding relaxation relocations of its own. */
@@ -54,7 +61,14 @@ add22:
 .size add22, .-add22
 
 .reloc .Lalign, R_RISCV_ALIGN, 12
+.ifdef INTERLEAVED
+.reloc .Lcall2, R_RISCV_CALL, add22
+.reloc .Lcall1, R_RISCV_CALL, add20
+.reloc .Lcall2, R_RISCV_RELAX, 0
+.reloc .Lcall1, R_RISCV_RELAX, 0
+.else
 .reloc .Lcall2, R_RISCV_CALL, add22
 .reloc .Lcall2, R_RISCV_RELAX, 0
 .reloc .Lcall1, R_RISCV_CALL, add20
 .reloc .Lcall1, R_RISCV_RELAX, 0
+.endif

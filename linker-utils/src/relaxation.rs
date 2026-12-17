@@ -162,17 +162,6 @@ impl RelaxCursor<'_> {
     // Translates an input section offset to the corresponding output section offset.
     #[inline]
     pub fn translate(&mut self, input_offset: u64) -> u64 {
-        // Relocations are usually in offset order, but needn't be.
-        if self.index > 0 && self.deltas[self.index - 1].input_offset >= input_offset {
-            self.index = self
-                .deltas
-                .partition_point(|d| d.input_offset < input_offset);
-            self.current_cumulative = self
-                .index
-                .checked_sub(1)
-                .map_or(0, |i| self.deltas[i].cumulative_deleted);
-        }
-
         // Advance past all deltas that are strictly before the queried offset.
         while self.index < self.deltas.len() && self.deltas[self.index].input_offset < input_offset
         {

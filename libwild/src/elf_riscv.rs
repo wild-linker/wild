@@ -6,6 +6,7 @@ use crate::elf::ElfCrel;
 use crate::elf::ElfRela;
 use crate::elf::PLT_ENTRY_SIZE;
 use crate::elf::RelocationList;
+use crate::elf::ordered_relocations;
 use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
@@ -468,7 +469,7 @@ impl crate::platform::Relaxation for Relaxation {
 fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     section_output_address: u64,
     section_bytes: &[u8],
-    relocations: impl Iterator<Item = R>,
+    relocations: impl Iterator<Item = R> + Clone,
     existing_deltas: Option<&SectionRelaxDeltas>,
     mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
     emit_relocs: bool,
@@ -479,12 +480,9 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     let mut prev_hi20: Option<(u64, object::SymbolIndex, i64)> = None;
     let mut new_cumulative_delta: u64 = 0;
 
-    // Relocations needn't be sorted, but we need to find deletions in offset order. The sort is
-    // stable, so each R_RISCV_RELAX stays after the relocation that it modifies.
-    let mut relocations: Vec<R> = relocations.collect();
-    relocations.sort_by_key(|rel| rel.offset());
-
-    for rel in relocations {
+    // We need to find deletions in offset order. Each R_RISCV_RELAX stays after the relocation that
+    // it modifies, since they share an offset.
+    for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
                 let addend = rel.addend() as u64;
@@ -639,14 +637,14 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
 
 /// Symbols that `collect_relaxation_deltas` may resolve.
 fn collect_relaxation_referenced_symbols<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
-    relocations: impl Iterator<Item = R>,
+    relocations: impl Iterator<Item = R> + Clone,
     existing_deltas: Option<&SectionRelaxDeltas>,
 ) -> Vec<object::SymbolIndex> {
     let mut symbols = Vec::new();
     let mut prev_call: Option<(u64, object::SymbolIndex)> = None;
     let mut prev_hi20: Option<(u64, object::SymbolIndex)> = None;
 
-    for rel in relocations {
+    for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
                 prev_call = None;

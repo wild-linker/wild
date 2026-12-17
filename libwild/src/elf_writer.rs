@@ -3317,7 +3317,7 @@ fn apply_relocations<
     object: &ObjectLayout<'data, elf::Elf<C>>,
     out: &mut [u8],
     section_index: object::SectionIndex,
-    mut relocations: I,
+    relocations: I,
     instruction_mapping: &HashMap<u64, u64>,
     layout: &ElfLayout<'data, C>,
     table_writer: &mut TableWriter<'_, '_, C>,
@@ -3344,6 +3344,15 @@ fn apply_relocations<
     let mut relocation_cache = RelocationCache::<R>::default();
     let relax_deltas = object.section_relax_deltas.get(section_index.0);
     let mut relax_cursor = relax_deltas.map(|deltas| deltas.cursor());
+
+    // Deletions are found in offset order and applying a relaxed relocation skips the entry after
+    // it, so sections with deletions have to be relocated in that same order. Parse errors can be
+    // ignored here, since layout has already read these relocations.
+    let mut relocations = if relax_deltas.is_some() {
+        itertools::Either::Left(elf::ordered_relocations(relocations.flatten()).map(Ok))
+    } else {
+        itertools::Either::Right(relocations)
+    };
 
     while let Some(rel) = relocations.next() {
         let rel = rel?;
@@ -3828,7 +3837,7 @@ fn write_eh_frame_relocations<
 ) -> Result<Option<Range<usize>>> {
     let data = object.object.raw_section_data(eh_frame_section)?;
     let section_flags = eh_frame_section.sh_flags(LittleEndian);
-    let relocations = elf::ordered_eh_frame_relocations(relocations);
+    let relocations = elf::ordered_relocations(relocations);
 
     let live_cies = live_cie_offsets(
         object.object,
@@ -4177,9 +4186,7 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
             object,
             resolutions,
             data,
-            elf::ordered_eh_frame_relocations(
-                relocations.iter().copied().map(elf::ElfRela::<C>::new),
-            ),
+            elf::ordered_relocations(relocations.iter().copied().map(elf::ElfRela::<C>::new)),
             Some(&mut records),
         )?,
         elf::RelocationList::Crel(relocations) => {
@@ -4190,7 +4197,7 @@ pub(crate) fn retained_frame_ranges<C: ElfClass>(
                 object,
                 resolutions,
                 data,
-                elf::ordered_eh_frame_relocations(relocations.into_iter()),
+                elf::ordered_relocations(relocations.into_iter()),
                 Some(&mut records),
             )?
         }
