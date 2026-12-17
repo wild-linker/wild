@@ -692,9 +692,10 @@ impl<'data, C: ElfClass> platform::RelocationList<'data> for RelocationList<'dat
     }
 }
 
-/// Most inputs are ordered already, but partial links can reorder frame entries without
-/// reordering their relocations. Preserve the order of relocations at the same offset.
-pub(crate) fn ordered_eh_frame_relocations<R: Relocation, I: Iterator<Item = R> + Clone>(
+/// Returns `relocations` in offset order, preserving the order of those at the same offset. Most
+/// inputs are ordered already, in which case we don't allocate, but that isn't required. e.g.
+/// partial links can reorder frame entries without reordering their relocations.
+pub(crate) fn ordered_relocations<R: Relocation, I: Iterator<Item = R> + Clone>(
     relocations: I,
 ) -> itertools::Either<I, std::vec::IntoIter<R>> {
     if relocations.clone().is_sorted_by_key(|rel| rel.offset()) {
@@ -1822,16 +1823,15 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         let cie_index_offset = object.format_specific.exception_frames.num_cies();
         let exception_frames = match object.relocations(eh_frame_section_index)? {
             RelocationList::Rela(relocations) => {
-                let relocations = match ordered_eh_frame_relocations(
-                    relocations.iter().copied().map(ElfRela::<C>::new),
-                ) {
-                    itertools::Either::Left(_) => relocations,
-                    itertools::Either::Right(ordered) => resources
-                        .symbol_db
-                        .herd
-                        .get()
-                        .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
-                };
+                let relocations =
+                    match ordered_relocations(relocations.iter().copied().map(ElfRela::<C>::new)) {
+                        itertools::Either::Left(_) => relocations,
+                        itertools::Either::Right(ordered) => resources
+                            .symbol_db
+                            .herd
+                            .get()
+                            .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
+                    };
                 ExceptionFrames::Rela(process_eh_frame_relocations::<C, A, ElfRela<C>>(
                     object,
                     common,

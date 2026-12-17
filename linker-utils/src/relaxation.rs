@@ -26,11 +26,6 @@ pub struct SectionRelaxDeltas {
 impl SectionRelaxDeltas {
     #[must_use]
     pub fn new(raw: Vec<(u64, u32)>) -> Self {
-        debug_assert!(
-            raw.windows(2).all(|w| w[0].0 < w[1].0),
-            "entries must be sorted by input_offset in strictly ascending order"
-        );
-
         let mut deltas = Vec::with_capacity(raw.len());
         let mut running = 0u64;
         for (input_offset, bytes_deleted) in raw {
@@ -60,6 +55,20 @@ impl SectionRelaxDeltas {
         self.deltas.last().map_or(0, |d| d.cumulative_deleted)
     }
 
+    /// Returns the first deletion that either overlaps the one before it or extends past the end
+    /// of a section of size `section_size`.
+    #[must_use]
+    pub fn find_invalid(&self, section_size: u64) -> Option<RelaxDelta> {
+        let mut previous_end = 0;
+        self.deltas.iter().copied().find(|delta| {
+            let start = delta.input_offset;
+            let end = start.saturating_add(u64::from(delta.bytes_deleted));
+            let invalid = start < previous_end || end > section_size;
+            previous_end = end;
+            invalid
+        })
+    }
+
     /// Merges additional `(input_offset, bytes_deleted)` pairs into this set of deltas.
     /// The additional pairs must not overlap with existing entries.
     /// After merging, cumulative deleted counts are recomputed.
@@ -74,10 +83,6 @@ impl SectionRelaxDeltas {
             .chain(additional)
             .collect();
         raw.sort_by_key(|(offset, _)| *offset);
-        debug_assert!(
-            raw.windows(2).all(|w| w[0].0 < w[1].0),
-            "merge_additional: duplicate or overlapping offsets"
-        );
         *self = SectionRelaxDeltas::new(raw);
     }
 
