@@ -88,6 +88,11 @@ pub(crate) fn maybe_compress_debug_sections_elf<C: ElfClass, A: Arch<Platform = 
             && name.bytes().starts_with(b".debug_")
             && layout.section_layouts.get(section_id).file_size > 0
             && !layout.output_sections.section_flags(section_id).is_alloc()
+            // Sorted input sections aren't written until the epilogue.
+            && !layout
+                .script_sorted_sections
+                .iter()
+                .any(|sec| sec.part_id.output_section_id::<elf::Elf<C>>() == section_id)
         {
             debug_sections.push(section_id);
         }

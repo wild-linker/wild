@@ -1,5 +1,6 @@
 use crate::OutputFileData;
 use crate::bail;
+use crate::dwarf::DwarfTombstone;
 use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
@@ -16,6 +17,7 @@ use crate::wasm::OutputDataSegment;
 use crate::wasm::ProducerField;
 use crate::wasm::WASM_DEAD_INDEX;
 use crate::wasm::Wasm;
+use crate::wasm::WasmDataAddress;
 use crate::wasm::WasmFunctionBody;
 use crate::wasm::WasmGotMemSource;
 use crate::wasm::WasmInputTargetFeature;
@@ -285,7 +287,11 @@ fn resolve_reloc(
             }
         }
         object::wasm::R_WASM_EVENT_INDEX_LEB => {
-            bail!("event index relocations are not supported yet");
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_EVENT,
+                "R_WASM_EVENT_INDEX_LEB references non-tag symbol"
+            );
+            remap_wasm_index(&index_map.tag_indices, sym.index, "tag")
         }
         object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
             bail!("function offset relocations are not supported yet");
@@ -402,6 +408,13 @@ pub(crate) fn write<'data, A: Arch<Platform = Wasm>>(
             section_buffers.get_mut(output_section_id::WASM_DATA),
         )?;
     }
+    {
+        timing_phase!("Write Wasm debug sections");
+        write_debug_sections(
+            &layout.format_specific,
+            section_buffers.get_mut(output_section_id::WASM_DEBUG),
+        )?;
+    }
 
     Ok(())
 }
@@ -440,6 +453,10 @@ fn write_metadata_sections(
         section_buffers.get_mut(output_section_id::WASM_EXPORT),
     )?;
     copy_encoded_section(
+        encoded.tag.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_TAG),
+    )?;
+    copy_encoded_section(
         encoded.element.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_ELEMENT),
     )?;
@@ -466,10 +483,6 @@ fn write_metadata_sections(
     copy_encoded_section(
         encoded.custom.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_CUSTOM),
-    )?;
-    copy_encoded_section(
-        encoded.debug.as_ref(),
-        section_buffers.get_mut(output_section_id::WASM_DEBUG),
     )?;
     Ok(())
 }
@@ -499,6 +512,30 @@ fn copy_encoded_section(encoded: Option<&Vec<u8>>, out: &mut [u8]) -> Result<()>
 /// Section envelope size: 1-byte id + payload size LEB + payload.
 fn wasm_section_size(payload_size: u64) -> u64 {
     1 + uleb128_size(payload_size) as u64 + payload_size
+}
+
+/// Output offset of each function body's locals declaration within the CODE section payload.
+///
+/// The first body starts after the function-count LEB, matching wasm-ld's `outSecOff`. The
+/// returned offset points past the body-size LEB, at the start of the locals declaration, which
+/// is where DWARF code addresses point (wasm-ld's `WasmFunction::CodeOffset`).
+fn output_function_offsets(bodies: &[WasmFunctionBody<'_>]) -> Result<Vec<u32>> {
+    let mut offset = u32::try_from(uleb128_size(bodies.len() as u64))
+        .context("Wasm code section size overflow")?;
+    let mut offsets = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        let body_len = u32::try_from(body.bytes.len()).context("Wasm function body too large")?;
+        let prefix = u32::try_from(uleb128_size(u64::from(body_len)))
+            .context("Wasm function body size overflow")?;
+        offset = offset
+            .checked_add(prefix)
+            .context("Wasm code section size overflow")?;
+        offsets.push(offset);
+        offset = offset
+            .checked_add(body_len)
+            .context("Wasm code section size overflow")?;
+    }
+    Ok(offsets)
 }
 
 fn code_section_payload_size(bodies: &[WasmFunctionBody<'_>]) -> u64 {
@@ -965,6 +1002,7 @@ pub(crate) fn build_import_section(imports: &[OutputImport<'_>]) -> Result<Impor
             OutputImportEntity::Global(ty) => {
                 wasm_encoder::EntityType::Global(convert_global_type(ty)?)
             }
+            OutputImportEntity::Tag(ty) => wasm_encoder::EntityType::Tag(ty),
             OutputImportEntity::Memory(ty) => {
                 wasm_encoder::EntityType::Memory(convert_memory_type(ty))
             }
@@ -1052,6 +1090,7 @@ pub(crate) enum OutputImportEntity {
     Global(wasmparser::GlobalType),
     Memory(wasmparser::MemoryType),
     Table(wasmparser::TableType),
+    Tag(wasm_encoder::TagType),
 }
 
 #[derive(Debug, Clone)]
@@ -1140,6 +1179,7 @@ pub(crate) struct EncodedMetadata {
     import: Option<Vec<u8>>,
     function: Option<Vec<u8>>,
     global: Option<Vec<u8>>,
+    tag: Option<Vec<u8>>,
     export: Option<Vec<u8>>,
     memory: Option<Vec<u8>>,
     table: Option<Vec<u8>>,
@@ -1150,7 +1190,6 @@ pub(crate) struct EncodedMetadata {
     producers: Option<Vec<u8>>,
     target_features: Option<Vec<u8>>,
     custom: Option<Vec<u8>>,
-    debug: Option<Vec<u8>>,
 }
 
 impl EncodedMetadata {
@@ -1180,6 +1219,7 @@ impl EncodedMetadata {
             crate::wasm::part_id::WASM_GLOBAL,
             self.global.as_ref(),
         );
+        add_encoded_section_size(sizes, crate::wasm::part_id::WASM_TAG, self.tag.as_ref());
         add_encoded_section_size(
             sizes,
             crate::wasm::part_id::WASM_EXPORT,
@@ -1212,7 +1252,6 @@ impl EncodedMetadata {
             crate::wasm::part_id::WASM_CUSTOM,
             self.custom.as_ref(),
         );
-        add_encoded_section_size(sizes, crate::wasm::part_id::WASM_DEBUG, self.debug.as_ref());
     }
 }
 
@@ -1263,6 +1302,17 @@ pub(crate) fn encode_metadata_sections(
         let global_section = build_global_section(&layout.globals)?;
         if !global_section.is_empty() {
             encoded.global = Some(encode_wasm_section(&global_section));
+        }
+    }
+
+    {
+        timing_phase!("Encode Wasm tag section");
+        let mut tag_section = wasm_encoder::TagSection::new();
+        for &tag in &layout.tags {
+            tag_section.tag(tag);
+        }
+        if !tag_section.is_empty() {
+            encoded.tag = Some(encode_wasm_section(&tag_section));
         }
     }
 
@@ -1347,11 +1397,6 @@ pub(crate) fn encode_metadata_sections(
         encoded.custom = build_custom_sections(&layout.custom_sections)?;
     }
 
-    // TODO(wasm): Enable this when full debug info lands
-    if false {
-        encoded.debug = build_debug_section(&layout.debug_sections)?;
-    }
-
     Ok(encoded)
 }
 
@@ -1392,34 +1437,276 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
     Ok(Some(out))
 }
 
-fn build_debug_section(sections: &[DebugSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
-    use wasm_encoder::Section as _;
+/// Input debug sections that are concatenated into one output custom section.
+#[derive(Debug)]
+pub(crate) struct DebugSectionGroup<'data> {
+    name: &'data str,
+    sections: Vec<DebugSectionInput<'data>>,
+    data_len: u32,
+}
 
-    let mut by_name: indexmap::IndexMap<&[u8], Vec<u8>> = indexmap::IndexMap::new();
+impl DebugSectionGroup<'_> {
+    fn payload_size(&self) -> u64 {
+        let name_len = self.name.len() as u64;
+        uleb128_size(name_len) as u64 + name_len + u64::from(self.data_len)
+    }
+}
+
+pub(crate) fn group_debug_sections<'data>(
+    sections: impl Iterator<Item = DebugSectionInput<'data>>,
+) -> Result<Vec<DebugSectionGroup<'data>>> {
+    let mut by_name: indexmap::IndexMap<&[u8], Vec<DebugSectionInput>> = indexmap::IndexMap::new();
     for section in sections {
-        if section.data.is_empty() {
-            continue;
+        by_name.entry(section.name).or_default().push(section);
+    }
+
+    by_name
+        .into_iter()
+        .map(|(name, sections)| {
+            let data_len: u64 = sections.iter().map(|s| s.data.len() as u64).sum();
+            Ok(DebugSectionGroup {
+                name: std::str::from_utf8(name).context("debug section name is not valid UTF-8")?,
+                sections,
+                data_len: u32::try_from(data_len).context("Wasm debug section size overflow")?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn compute_debug_sections_size(groups: &[DebugSectionGroup<'_>]) -> u64 {
+    groups
+        .iter()
+        .filter(|group| group.data_len > 0)
+        .map(|group| wasm_section_size(group.payload_size()))
+        .sum()
+}
+
+/// Base offsets of input debug sections within the concatenated payload for their name.
+type DebugSectionBases = hashbrown::HashMap<(usize, u32), u32>;
+
+struct DebugSectionSlot<'out, 'data> {
+    buf: &'out mut [u8],
+    section: &'out DebugSectionInput<'data>,
+    tombstone: u32,
+}
+
+fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Result<()> {
+    let groups = &wasm_layout.debug_section_groups;
+    let mut bases = DebugSectionBases::new();
+    let mut slots = Vec::new();
+    {
+        verbose_timing_phase!("Split Wasm debug section slots");
+        for group in groups {
+            if group.data_len > 0 {
+                let payload_size = group.payload_size();
+                let header_len =
+                    (wasm_section_size(payload_size) - u64::from(group.data_len)) as usize;
+                let header = out
+                    .split_off_mut(..header_len)
+                    .context("Wasm debug section header overflow")?;
+                header[0] = object::wasm::SEC_CUSTOM.0;
+                let mut pos = 1;
+                pos += write_uleb128(&mut header[pos..], payload_size);
+                pos += write_uleb128(&mut header[pos..], group.name.len() as u64);
+                header[pos..].copy_from_slice(group.name.as_bytes());
+            }
+
+            // wasm-ld emits the DWARF 6 tombstone constants.
+            let tombstone = DwarfTombstone::Dwarf6.value(group.name.as_bytes()) as u32;
+            let mut base = 0;
+            for section in &group.sections {
+                bases.insert((section.object_index, section.section_index), base);
+                base += section.data.len() as u32;
+                slots.push(DebugSectionSlot {
+                    buf: out
+                        .split_off_mut(..section.data.len())
+                        .context("Wasm debug section slot overflow")?,
+                    section,
+                    tombstone,
+                });
+            }
         }
-        by_name
-            .entry(section.name)
-            .or_default()
-            .extend_from_slice(section.data);
+        ensure!(
+            out.is_empty(),
+            "Wasm debug sections have {} trailing unused bytes",
+            out.len()
+        );
     }
 
-    if by_name.is_empty() {
-        return Ok(None);
+    if slots.is_empty() {
+        return Ok(());
     }
 
-    let mut out = Vec::new();
-    for (name, data) in &by_name {
-        let name = std::str::from_utf8(name).context("debug section name is not valid UTF-8")?;
-        let section = wasm_encoder::CustomSection {
-            name: name.into(),
-            data: data.as_slice().into(),
-        };
-        section.append_to(&mut out);
+    let function_offsets = output_function_offsets(&wasm_layout.function_bodies)?;
+    let function_imports = u32::try_from(count_output_imports(wasm_layout).0)
+        .context("too many Wasm function imports")?;
+
+    verbose_timing_phase!("Emit Wasm debug sections");
+    slots.into_par_iter().try_for_each(|slot| -> Result<()> {
+        verbose_timing_phase!("Emit Wasm debug section");
+        let DebugSectionSlot {
+            buf,
+            section,
+            tombstone,
+        } = slot;
+        buf.copy_from_slice(section.data);
+        for reloc in section.relocations {
+            apply_debug_reloc(
+                wasm_layout,
+                &bases,
+                tombstone,
+                &function_offsets,
+                function_imports,
+                section.object_index,
+                reloc,
+                buf,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn debug_section_base(
+    bases: &DebugSectionBases,
+    object_index: usize,
+    section_index: u32,
+) -> Result<u32> {
+    bases
+        .get(&(object_index, section_index))
+        .copied()
+        .with_context(|| {
+            format!(
+                "Wasm debug section {section_index} of object {object_index} is not in the output"
+            )
+        })
+}
+
+/// Whether a symbol referenced by a debug relocation was removed from the output.
+///
+/// Debug info is allowed to reference functions, globals, and data that the linker removes. Those
+/// references are written as tombstones rather than resolved to a real output index or address.
+fn debug_symbol_was_removed(
+    index_map: &WasmObjectIndexMap,
+    symbol_offset: usize,
+    sym: &WasmSymbol,
+) -> bool {
+    match sym.kind {
+        object::wasm::SYM_TYPE_FUNCTION => {
+            index_map.function_indices.get(sym.index as usize).copied() == Some(WASM_DEAD_INDEX)
+        }
+        object::wasm::SYM_TYPE_GLOBAL => {
+            index_map.global_indices.get(sym.index as usize).copied() == Some(WASM_DEAD_INDEX)
+        }
+        object::wasm::SYM_TYPE_DATA => matches!(
+            index_map.data_addresses.get(symbol_offset),
+            Some(WasmDataAddress::Missing)
+        ),
+        _ => false,
     }
-    Ok(Some(out))
+}
+
+/// Apply one relocation to `buf`, the output bytes of the input debug section it belongs to.
+fn apply_debug_reloc(
+    layout: &WasmLayout<'_>,
+    bases: &DebugSectionBases,
+    tombstone: u32,
+    function_offsets: &[u32],
+    function_imports: u32,
+    object_index: usize,
+    reloc: &object::wasm::Relocation,
+    buf: &mut [u8],
+) -> Result<()> {
+    let index_map = layout
+        .object_index_maps
+        .get(object_index)
+        .with_context(|| format!("missing Wasm index map for object {object_index}"))?;
+    let symbols = layout
+        .per_object_symbols
+        .get(object_index)
+        .with_context(|| format!("missing Wasm symbols for object {object_index}"))?;
+
+    // write a tombstone, instead of checking this relocation
+    if reloc.r_type != object::wasm::R_WASM_TYPE_INDEX_LEB {
+        let sym = symbols
+            .get(reloc.r_index as usize)
+            .context("Wasm debug relocation symbol index out of range")?;
+        if sym.kind != object::wasm::SYM_TYPE_SECTION
+            && debug_symbol_was_removed(index_map, reloc.r_index as usize, sym)
+        {
+            return apply_relocation(buf, reloc, tombstone);
+        }
+    }
+
+    // Thread-local debug addresses are relative to `__tls_base`: the DWARF expression emitted for
+    // the shared-memory TLS model already adds `__tls_base`. For shared-memory output the address
+    // is already a TLS offset; for non-shared output `Placed` is absolute, so subtract the TLS
+    // base. Objects not compiled with the TLS model (`SYM_TLS`) use a plain absolute address.
+    if reloc.r_type == object::wasm::R_WASM_MEMORY_ADDR_I32
+        && let Some(sym) = symbols.get(reloc.r_index as usize)
+        && sym.flags.contains(object::wasm::SYM_TLS)
+        && let Some(addr) = index_map
+            .data_addresses
+            .get(reloc.r_index as usize)
+            .copied()
+    {
+        let value = tls_reloc_value(addr, layout.tls_base, reloc.r_addend)?;
+        return apply_relocation(buf, reloc, value);
+    }
+
+    match reloc.r_type {
+        object::wasm::R_WASM_SECTION_OFFSET_I32 => {
+            let sym = symbols
+                .get(reloc.r_index as usize)
+                .context("Wasm debug relocation symbol index out of range")?;
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_SECTION,
+                "R_WASM_SECTION_OFFSET_I32 references a non-section symbol"
+            );
+            let target_base = debug_section_base(bases, object_index, sym.index)?;
+            let value = reloc_value_with_addend(target_base, reloc.r_addend)?;
+            apply_relocation(buf, reloc, value)
+        }
+        object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
+            let sym = symbols
+                .get(reloc.r_index as usize)
+                .context("Wasm debug relocation symbol index out of range")?;
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_FUNCTION,
+                "R_WASM_FUNCTION_OFFSET_I32 references a non-function symbol"
+            );
+            // Imported functions have no body, so there is no output offset to write. Dead
+            // functions were already tombstoned above.
+            if sym.is_undefined() {
+                return Ok(());
+            }
+            let output_index = index_map.output_function_index(reloc.r_index as usize, sym)?;
+            let Some(body_index) = output_index.checked_sub(function_imports) else {
+                // Imported functions have no body in the output.
+                return Ok(());
+            };
+            // function body offsets points at the start of locals declaration
+            // which is where the DWARF code addresses start
+            let body_offset = function_offsets
+                .get(body_index as usize)
+                .context("missing Wasm output function offset")?;
+            let value = i64::from(*body_offset) + reloc.r_addend;
+            let value = u32::try_from(value)
+                .context("Wasm function offset relocation value out of range")?;
+            apply_relocation(buf, reloc, value)
+        }
+        // TODO(wasm): Resolve 64-bit function offsets.
+        object::wasm::R_WASM_FUNCTION_OFFSET_I64 => Ok(()),
+        _ => apply_resolved_reloc(
+            index_map,
+            reloc,
+            symbols,
+            &layout.function_table_slots,
+            layout.memory_base,
+            layout.table_base,
+            layout.tls_base,
+            buf,
+        ),
+    }
 }
 
 fn encode_wasm_section(section: &impl wasm_encoder::Section) -> Vec<u8> {
@@ -1460,7 +1747,9 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
                     set_name_first_wins(&mut global_names, next_global_import, import.name);
                     next_global_import += 1;
                 }
-                OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
+                OutputImportEntity::Memory(_)
+                | OutputImportEntity::Table(_)
+                | OutputImportEntity::Tag(_) => {}
             }
         }
 

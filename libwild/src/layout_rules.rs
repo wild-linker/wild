@@ -132,11 +132,18 @@ pub(crate) struct SectionRule<'data> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SectionRuleOutcome {
     Section(SectionOutputInfo),
+    /// As `Section`, but with the GC behaviour of `CustomNonAlloc`.
+    SectionNonAlloc(SectionOutputInfo),
+    /// As `Debug`, but placed in the output section selected by the linker script.
+    SectionDebug(SectionOutputInfo),
     Discard,
     Custom,
     /// As `Custom`, but the section is kept even if nothing references it, like `KEEP` in a
     /// linker script.
     CustomKeep,
+    /// As `Custom`, but GC treats the section like debug info. It's kept even if nothing references
+    /// it, without keeping the sections that it references.
+    CustomNonAlloc,
     EhFrame,
     NoteGnuProperty,
     NoteGnuStack,
@@ -783,15 +790,37 @@ impl<'data> SectionRules<'data> {
         }
 
         if let Some(rule) = self.lookup_rule(section_name, file_name) {
-            return rule.outcome;
+            return match rule.outcome {
+                SectionRuleOutcome::Section(info) if !section_header.is_alloc() => {
+                    if section_name.starts_with(b".debug_") {
+                        SectionRuleOutcome::SectionDebug(info)
+                    } else if is_concatenable_non_alloc(section_header) {
+                        SectionRuleOutcome::SectionNonAlloc(info)
+                    } else {
+                        rule.outcome
+                    }
+                }
+                outcome => outcome,
+            };
         }
 
         if section_name.is_empty() {
             return unnamed_section_output::<P>(section_header);
         }
 
+        if is_concatenable_non_alloc(section_header) {
+            return SectionRuleOutcome::CustomNonAlloc;
+        }
+
         SectionRuleOutcome::Custom
     }
+}
+
+/// Other types of non-alloc sections, e.g. SHT_GNU_ATTRIBUTES, can't simply be concatenated.
+fn is_concatenable_non_alloc(section_header: &impl SectionHeader) -> bool {
+    !section_header.is_alloc()
+        && section_header.is_prog_bits()
+        && section_header.link_order_target().is_none()
 }
 
 /// Returns a hash of the first four bytes of the supplied name, zero-padding if shorter than 4

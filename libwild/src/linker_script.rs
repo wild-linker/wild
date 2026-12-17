@@ -1154,6 +1154,8 @@ fn parse_entry<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     let symbol_name = parse_token(input)?;
     skip_comments_and_whitespace(input)?;
     ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
     Ok(symbol_name)
 }
 
@@ -1458,10 +1460,7 @@ fn parse_exclude_file<'input>(input: &mut &'input BStr) -> winnow::Result<Vec<&'
     skip_comments_and_whitespace(input)?;
     let (files, _) = repeat_till(
         1..,
-        winnow::combinator::terminated(
-            take_while(1.., |b: u8| b != b')' && !b.is_ascii_whitespace()),
-            skip_comments_and_whitespace,
-        ),
+        winnow::combinator::terminated(parse_token, skip_comments_and_whitespace),
         ')',
     )
     .parse_next(input)?;
@@ -2571,5 +2570,11 @@ mod tests {
             ",
         );
         assert!(script.is_err());
+    }
+
+    #[test]
+    fn test_entry_parsing() {
+        let script = parse_script("ENTRY(foo);").unwrap();
+        assert_eq!(script.commands[0], Command::Entry(b"foo"));
     }
 }

@@ -22,6 +22,7 @@ use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
+use crate::wasm_writer::DebugSectionGroup;
 use crate::wasm_writer::EncodedMetadata;
 use crate::wasm_writer::OutputExport;
 use crate::wasm_writer::OutputGlobal;
@@ -30,6 +31,7 @@ use crate::wasm_writer::OutputImportEntity;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
 use indexmap::IndexMap;
+use itertools::Itertools;
 use leb128::write::unsigned_len as uleb128_size;
 use linker_utils::utils::u32_from_slice;
 use linker_utils::wasm::RelocationKindInfo;
@@ -53,6 +55,7 @@ use wasmparser::GlobalType;
 use wasmparser::ImportSectionReader;
 use wasmparser::MemorySectionReader;
 use wasmparser::MemoryType;
+use wasmparser::TagSectionReader;
 use wasmparser::TypeRef;
 use wasmparser::TypeSectionReader;
 
@@ -141,6 +144,7 @@ define_wasm_sections! {
     (WasmFunction, WASM_FUNCTION, b"function"),
     (WasmTable, WASM_TABLE, b"table"),
     (WasmMemory, WASM_MEMORY, b"memory"),
+    (WasmTag, WASM_TAG, b"tag"),
     (WasmGlobal, WASM_GLOBAL, b"global"),
     (WasmExport, WASM_EXPORT, b"export"),
     (WasmStart, WASM_START, b"start"),
@@ -155,8 +159,8 @@ define_wasm_sections! {
     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
 }
 
-/// Size of a `[Option<u32>; _]` lookup indexed by a standard section id through `data_count`.
-pub(crate) const STANDARD_SECTION_LOOKUP_LEN: usize = object::wasm::SEC_DATA_COUNT.0 as usize + 1;
+/// Size of a lookup indexed by a standard section id through `tag`.
+pub(crate) const STANDARD_SECTION_LOOKUP_LEN: usize = object::wasm::SEC_TAG.0 as usize + 1;
 
 /// Name of the indirect function table (`--export-table` / `--import-table`).
 const INDIRECT_FUNCTION_TABLE_NAME: &str = "__indirect_function_table";
@@ -271,6 +275,7 @@ fn standard_section_name(id: u8) -> Option<&'static [u8]> {
         object::wasm::SEC_TABLE => b"table",
         object::wasm::SEC_MEMORY => b"memory",
         object::wasm::SEC_GLOBAL => b"global",
+        object::wasm::SEC_TAG => b"tag",
         object::wasm::SEC_EXPORT => b"export",
         object::wasm::SEC_START => b"start",
         object::wasm::SEC_ELEMENT => b"element",
@@ -316,6 +321,10 @@ impl WasmSymbol {
         self.flags.contains(object::wasm::SYM_EXPLICIT_NAME)
     }
 
+    fn requires_definition(&self) -> bool {
+        self.is_undefined() && !self.is_weak() && !self.is_explicit_name()
+    }
+
     fn has_name(&self) -> bool {
         self.name_len != 0
     }
@@ -341,6 +350,14 @@ pub(crate) struct WasmGlobalImport<'data> {
     pub(crate) module: &'data str,
     pub(crate) name: &'data str,
     pub(crate) ty: GlobalType,
+}
+
+/// A single imported tag.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct WasmTagImport<'data> {
+    pub(crate) module: &'data str,
+    pub(crate) name: &'data str,
+    pub(crate) ty: wasmparser::TagType,
 }
 
 /// A global defined inside the module (not imported).
@@ -450,12 +467,13 @@ pub(crate) struct DebugSectionInput<'data> {
     /// The section name, e.g. `.debug_info`.
     pub(crate) name: &'data [u8],
     /// Index of this section within the input object's section list.
-    #[expect(dead_code)]
     pub(crate) section_index: u32,
     /// Index of the owning object within the object layout inputs.
     pub(crate) object_index: usize,
     /// The raw DWARF payload, excluding the custom section's name.
     pub(crate) data: &'data [u8],
+    /// Relocations targeting this section, as read from the input object.
+    pub(crate) relocations: &'data [object::wasm::Relocation],
 }
 
 pub(crate) const PRODUCERS_SECTION_NAME: &str = "producers";
@@ -554,6 +572,11 @@ impl<'data> File<'data> {
                     return None;
                 }
                 let (name, data) = header.custom_name_and_data(self.data)?;
+                // Debug sections use their own concatenation path so that their relocations can
+                // be rebased against the merged output sections.
+                if is_debug_section_name(name) {
+                    return None;
+                }
                 Some(CustomSectionInput { name, data })
             })
     }
@@ -574,7 +597,7 @@ impl<'data> File<'data> {
         Ok(producers)
     }
 
-    fn debug_sections(&self) -> impl Iterator<Item = DebugSectionInput<'data>> + '_ {
+    fn debug_sections(&'data self) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
         self.sections
             .iter()
             .enumerate()
@@ -588,6 +611,7 @@ impl<'data> File<'data> {
                     section_index: index as u32,
                     object_index: 0,
                     data,
+                    relocations: &header.relocations,
                 })
             })
     }
@@ -608,6 +632,7 @@ impl<'data> File<'data> {
         import_section_reader, object::wasm::SEC_IMPORT.0, ImportSectionReader;
         function_section_reader, object::wasm::SEC_FUNCTION.0, FunctionSectionReader;
         global_section_reader, object::wasm::SEC_GLOBAL.0, GlobalSectionReader;
+        tag_section_reader, object::wasm::SEC_TAG.0, TagSectionReader;
         data_section_reader, object::wasm::SEC_DATA.0, DataSectionReader;
         code_section_reader, object::wasm::SEC_CODE.0, CodeSectionReader;
         memory_section_reader, object::wasm::SEC_MEMORY.0, MemorySectionReader;
@@ -1124,6 +1149,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) imports: Vec<OutputImport<'data>>,
     pub(crate) function_type_indices: Vec<u32>,
     pub(crate) globals: Vec<OutputGlobal<'data>>,
+    pub(crate) tags: Vec<wasm_encoder::TagType>,
     pub(crate) exports: Vec<OutputExport<'data>>,
     pub(crate) function_bodies: Vec<WasmFunctionBody<'data>>,
     pub(crate) memories: Vec<MemoryType>,
@@ -1153,12 +1179,13 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) per_object_data: Vec<&'data [u8]>,
     pub(crate) code_section_size: u64,
     pub(crate) data_section_size: u64,
+    pub(crate) debug_sections_size: u64,
     pub(crate) encoded_metadata: EncodedMetadata,
     pub(crate) name_inputs: WasmNameInputs<'data>,
     pub(crate) target_feature_inputs: Vec<WasmInputTargetFeature<'data>>,
     pub(crate) producers: Vec<WasmProducer<'data>>,
     pub(crate) custom_sections: Vec<CustomSectionInput<'data>>,
-    pub(crate) debug_sections: Vec<DebugSectionInput<'data>>,
+    pub(crate) debug_section_groups: Vec<DebugSectionGroup<'data>>,
     pub(crate) extra_features: &'data [String],
     pub(crate) features: Option<&'data [String]>,
     pub(crate) check_features: bool,
@@ -1227,7 +1254,9 @@ pub(crate) fn count_output_imports(layout: &WasmLayout<'_>) -> (usize, usize) {
         match import.entity {
             OutputImportEntity::Function { .. } => functions += 1,
             OutputImportEntity::Global(_) => globals += 1,
-            OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
+            OutputImportEntity::Memory(_)
+            | OutputImportEntity::Table(_)
+            | OutputImportEntity::Tag(_) => {}
         }
     }
     (functions, globals)
@@ -1350,6 +1379,9 @@ impl<'data> WasmLayout<'data> {
         }
         if self.data_section_size > 0 {
             sizes.increment(part_id::WASM_DATA, self.data_section_size);
+        }
+        if self.debug_sections_size > 0 {
+            sizes.increment(part_id::WASM_DEBUG, self.debug_sections_size);
         }
     }
 }
@@ -2118,6 +2150,7 @@ pub(crate) struct WasmObjectIndexMap {
     pub(crate) type_indices: Vec<u32>,
     pub(crate) function_indices: Vec<u32>,
     pub(crate) global_indices: Vec<u32>,
+    pub(crate) tag_indices: Vec<u32>,
     pub(crate) memory_indices: Vec<u32>,
     pub(crate) table_indices: Vec<u32>,
     pub(crate) data_addresses: Vec<WasmDataAddress>,
@@ -2369,12 +2402,14 @@ struct WasmObjectLayoutInput<'data> {
     types: Vec<wasmparser::FuncType>,
     function_imports: Vec<WasmFunctionImport<'data>>,
     global_imports: Vec<WasmGlobalImport<'data>>,
+    tag_imports: Vec<WasmTagImport<'data>>,
     live_function_imports: Vec<bool>,
     live_global_imports: Vec<bool>,
     memory_imports: Vec<MemoryType>,
     table_imports: Vec<wasmparser::TableType>,
     module_functions: Vec<u32>,
     globals: Vec<OutputGlobal<'data>>,
+    tags: Vec<wasmparser::TagType>,
     exports: Vec<OutputExport<'data>>,
     function_bodies: Vec<WasmFunctionBody<'data>>,
     memories: Vec<MemoryType>,
@@ -2385,6 +2420,7 @@ struct WasmObjectLayoutInput<'data> {
     segment_infos: &'data [WasmSegmentInfo<'data>],
     data_relocations: Vec<object::wasm::Relocation>,
     symbols: &'data [WasmSymbol],
+    tag_symbol_indices: Vec<usize>,
     init_funcs: &'data [object::wasm::InitFunc],
     target_features: &'data [object::wasm::TargetFeature<'data>],
     producers: Vec<WasmProducer<'data>>,
@@ -2427,10 +2463,18 @@ impl<'data> WasmObjectLayoutInput<'data> {
             }
         }
 
+        let mut tags = Vec::new();
+        if let Some(reader) = file.tag_section_reader()? {
+            for tag in reader {
+                tags.push(tag?);
+            }
+        }
+
         let mut function_imports = Vec::new();
         let mut global_imports = Vec::new();
         let mut memory_imports = Vec::new();
         let mut table_imports = Vec::new();
+        let mut tag_imports = Vec::new();
         if let Some(imports) = file.import_section_reader()? {
             for import in imports.into_imports() {
                 let import = import?;
@@ -2455,7 +2499,11 @@ impl<'data> WasmObjectLayoutInput<'data> {
                     TypeRef::Memory(memory) => {
                         memory_imports.push(memory);
                     }
-                    TypeRef::Tag(_) => bail!("Wasm tag imports are not emitted"),
+                    TypeRef::Tag(ty) => tag_imports.push(WasmTagImport {
+                        module: import.module,
+                        name: import.name,
+                        ty,
+                    }),
                 }
             }
         }
@@ -2473,9 +2521,8 @@ impl<'data> WasmObjectLayoutInput<'data> {
             None => DecodedCodeData::decode(file)?,
         };
 
-        // TODO(wasm): Relocations targeting `.debug*` are not applied yet. The sections are
-        // emitted (see `build_debug_section`), but until their relocations are resolved, the
-        // emitted debug info points at stale offsets.
+        // Relocations targeting `.debug*` are applied while the debug sections are assembled, so
+        // they don't make the object unsupported. Any other relocation outside code/data does.
         let has_unsupported_non_code_relocs =
             file.sections.iter().enumerate().any(|(index, section)| {
                 if section.relocations.is_empty() {
@@ -2614,12 +2661,14 @@ impl<'data> WasmObjectLayoutInput<'data> {
             types,
             function_imports,
             global_imports,
+            tag_imports,
             live_function_imports: layout.gc_function_imports.clone(),
             live_global_imports: layout.gc_global_imports.clone(),
             memory_imports,
             table_imports,
             module_functions,
             globals,
+            tags,
             exports,
             function_bodies,
             memories,
@@ -2630,6 +2679,14 @@ impl<'data> WasmObjectLayoutInput<'data> {
             segment_infos: file.segment_infos.as_slice(),
             data_relocations,
             symbols: file.symbols.as_slice(),
+            tag_symbol_indices: file
+                .symbols
+                .iter()
+                .enumerate()
+                .filter_map(|(index, sym)| {
+                    (sym.kind == object::wasm::SYM_TYPE_EVENT).then_some(index)
+                })
+                .collect(),
             init_funcs: file.init_funcs.as_slice(),
             target_features: file.target_features.as_slice(),
             producers: file.producers()?,
@@ -2675,6 +2732,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             global_indices: Vec::with_capacity(
                 self.global_imports.len() + self.defined_global_live_ordinal.len(),
             ),
+            tag_indices: Vec::new(),
             // Imported and defined memories are merged into a single output memory.
             memory_indices: vec![0; self.memory_imports.len() + self.memories.len()],
             table_indices: vec![0; self.table_imports.len()],
@@ -2682,57 +2740,26 @@ impl<'data> WasmObjectLayoutInput<'data> {
         };
 
         for (i, resolution) in resolutions.function_resolutions.iter().enumerate() {
-            if !self.live_function_imports.get(i).copied().unwrap_or(false) {
-                index_map.function_indices.push(WASM_DEAD_INDEX);
-                continue;
-            }
-            match *resolution {
+            let live = self.live_function_imports.get(i) == Some(&true);
+            let index = match *resolution {
                 ImportResolution::Unresolved => {
-                    let output_function_index = shared_imports
-                        .function_index(object_index, i)
-                        .with_context(|| {
-                            format!(
-                                "missing shared function import index for object {object_index} \
-                                 import {i}"
-                            )
-                        })?;
-                    index_map.function_indices.push(output_function_index);
+                    shared_imports.function_index(&self.function_imports[i])
                 }
-                ImportResolution::LinkerDefined(known) => {
-                    let index = indices
-                        .function_index(known)
-                        .with_context(|| format!("missing reserved Wasm function for {known:?}"))?;
-                    index_map.function_indices.push(index);
-                }
-                ImportResolution::WeakUndefStub { stub_index } => {
-                    let index = indices
-                        .weak_undef_stubs
-                        .get(stub_index as usize)
-                        .map(|s| s.function_index)
-                        .with_context(|| {
-                            format!("Wasm weak-undef stub index {stub_index} out of range")
-                        })?;
-                    index_map.function_indices.push(index);
-                }
+                ImportResolution::LinkerDefined(known) => indices.function_index(known),
+                ImportResolution::WeakUndefStub { stub_index } => indices
+                    .weak_undef_stubs
+                    .get(stub_index as usize)
+                    .map(|stub| stub.function_index),
                 ImportResolution::ResolvedFunction {
-                    object_index: def_object_index,
+                    object_index,
                     local_defined_index,
                 } => {
-                    ensure!(
-                        def_object_index < all_index_bases.len(),
-                        "Wasm function import resolution references object index \
-                         {def_object_index} out of range"
-                    );
-                    ensure!(
-                        local_defined_index != WASM_DEAD_INDEX,
-                        "Wasm function import resolved to a GC'd definition"
-                    );
-                    let target_bases = &all_index_bases[def_object_index];
-                    let output_function_index = target_bases
-                        .defined_function_base
-                        .checked_add(local_defined_index)
-                        .context("Wasm function index overflow")?;
-                    index_map.function_indices.push(output_function_index);
+                    let bases = all_index_bases.get(object_index);
+                    let base = bases.map(|bases| bases.defined_function_base);
+                    resolved_import_index(base, local_defined_index)
+                }
+                ImportResolution::ResolvedTag { .. } => {
+                    bail!("function import resolved as tag");
                 }
                 ImportResolution::ResolvedGlobal { .. }
                 | ImportResolution::GotMemSlot(_)
@@ -2740,72 +2767,53 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 | ImportResolution::UndefinedGlobal => {
                     bail!("function import resolved as global");
                 }
-            }
+            };
+            ensure!(
+                index.is_some() || !live,
+                "no output index for function import {i} of object {object_index}: {resolution:?}"
+            );
+            index_map
+                .function_indices
+                .push(index.unwrap_or(WASM_DEAD_INDEX));
         }
 
         for (i, resolution) in resolutions.global_resolutions.iter().enumerate() {
-            if !self.live_global_imports.get(i).copied().unwrap_or(false) {
-                index_map.global_indices.push(WASM_DEAD_INDEX);
-                continue;
-            }
-            match *resolution {
+            let live = self.live_global_imports.get(i) == Some(&true);
+            let index = match *resolution {
                 ImportResolution::Unresolved => {
-                    let output_global_index = shared_imports
-                        .global_index(object_index, i)
-                        .with_context(|| {
-                            format!(
-                                "missing shared global import index for object {object_index} \
-                                 import {i}"
-                            )
-                        })?;
-                    index_map.global_indices.push(output_global_index);
+                    shared_imports.global_index(&self.global_imports[i])
                 }
-                ImportResolution::LinkerDefined(known) => {
-                    let index = indices
-                        .global_index(known)
-                        .with_context(|| format!("missing reserved Wasm global for {known:?}"))?;
-                    index_map.global_indices.push(index);
-                }
+                ImportResolution::LinkerDefined(known) => indices.global_index(known),
                 ImportResolution::GotMemSlot(slot) => {
-                    let base = indices
-                        .got_mem_global_base
-                        .context("missing GOT.mem base")?;
-                    index_map.global_indices.push(base + slot);
+                    indices.got_mem_global_base.map(|base| base + slot)
                 }
                 ImportResolution::GotFuncSlot(slot) => {
-                    let base = indices
-                        .got_func_global_base
-                        .context("missing GOT.func base")?;
-                    index_map.global_indices.push(base + slot);
+                    indices.got_func_global_base.map(|base| base + slot)
                 }
                 ImportResolution::ResolvedGlobal {
                     object_index,
                     local_defined_index,
                 } => {
-                    ensure!(
-                        object_index < all_index_bases.len(),
-                        "Wasm global import resolution references object index {object_index} out \
-                         of range"
-                    );
-                    ensure!(
-                        local_defined_index != WASM_DEAD_INDEX,
-                        "Wasm global import resolved to a GC'd definition"
-                    );
-                    let target_bases = &all_index_bases[object_index];
-                    let output_global_index = target_bases
-                        .defined_global_base
-                        .checked_add(local_defined_index)
-                        .context("Wasm global index overflow")?;
-                    index_map.global_indices.push(output_global_index);
+                    let bases = all_index_bases.get(object_index);
+                    let base = bases.map(|bases| bases.defined_global_base);
+                    resolved_import_index(base, local_defined_index)
                 }
-                ImportResolution::UndefinedGlobal => {
-                    index_map.global_indices.push(0);
-                }
+                ImportResolution::UndefinedGlobal => live.then_some(0),
                 ImportResolution::ResolvedFunction { .. }
                 | ImportResolution::WeakUndefStub { .. } => {
                     bail!("global import resolved as function");
                 }
-            }
+                ImportResolution::ResolvedTag { .. } => {
+                    bail!("global import resolved as tag");
+                }
+            };
+            ensure!(
+                index.is_some() || !live,
+                "no output index for global import {i} of object {object_index}: {resolution:?}"
+            );
+            index_map
+                .global_indices
+                .push(index.unwrap_or(WASM_DEAD_INDEX));
         }
 
         // Full function index space: imports (above) + original defined ordinals.
@@ -2859,12 +2867,55 @@ impl<'data> WasmObjectLayoutInput<'data> {
                         remap_wasm_index(&index_map.memory_indices, export.index, "memory")?
                     }
                     ExternalKind::Table => 0, // single output table
-                    ExternalKind::Tag => bail!("Wasm tag exports are not emitted"),
+                    ExternalKind::Tag => {
+                        remap_wasm_index(&index_map.tag_indices, export.index, "tag")?
+                    }
                 };
                 Ok(OutputExport { index, ..*export })
             })
             .collect()
     }
+
+    fn function_import_type(&self, import: &WasmFunctionImport<'_>) -> Result<&FuncType> {
+        self.types.get(import.type_index as usize).with_context(|| {
+            format!(
+                "Wasm type index {} out of range for import `{}`.`{}`",
+                import.type_index, import.module, import.name
+            )
+        })
+    }
+
+    /// Position of a defined function or global among the live ones of this object, or `None` if
+    /// GC removed it.
+    fn local_defined_index(&self, sym: &WasmSymbol) -> Result<Option<u32>> {
+        let index = sym.index;
+        let (n_imports, live_ordinals, kind) = match sym.kind {
+            object::wasm::SYM_TYPE_FUNCTION => (
+                self.function_imports.len(),
+                &self.defined_function_live_ordinal,
+                "function",
+            ),
+            object::wasm::SYM_TYPE_GLOBAL => (
+                self.global_imports.len(),
+                &self.defined_global_live_ordinal,
+                "global",
+            ),
+            other => bail!("Wasm {other:?} symbol has no defined index"),
+        };
+        let original = index.checked_sub(n_imports as u32).with_context(|| {
+            format!("defined Wasm {kind} symbol index {index} is within import range")
+        })?;
+        let dense = live_ordinals.get(original as usize).copied();
+        Ok(dense.filter(|&dense| dense != WASM_DEAD_INDEX))
+    }
+}
+
+/// Output index of the definition an import resolved to, given the defining object's base index.
+fn resolved_import_index(base: Option<u32>, local_defined_index: u32) -> Option<u32> {
+    if local_defined_index == WASM_DEAD_INDEX {
+        return None;
+    }
+    base?.checked_add(local_defined_index)
 }
 
 /// Describes how a single import was resolved during cross-object linking.
@@ -2884,6 +2935,8 @@ enum ImportResolution {
         object_index: usize,
         local_defined_index: u32,
     },
+    /// The import was resolved to a defined tag in `object_index` at tag index `tag_index`.
+    ResolvedTag { object_index: usize, tag_index: u32 },
     /// Resolved to a linker-synthesized function or global.
     LinkerDefined(WasmLinkerSymbol),
     /// Undefined weak function absorbed into a shared `unreachable` stub.
@@ -2902,28 +2955,23 @@ struct ObjectImportResolutions {
     global_resolutions: Vec<ImportResolution>,
 }
 
-#[derive(Debug, Clone)]
-struct SharedFunctionImport<'data> {
-    module: &'data str,
-    name: &'data str,
-    first_object: usize,
-    local_type_index: u32,
+fn is_live_unresolved(live: &[bool], resolutions: &[ImportResolution], i: usize) -> bool {
+    live.get(i) == Some(&true) && matches!(resolutions.get(i), Some(ImportResolution::Unresolved))
 }
 
-#[derive(Debug, Clone)]
-struct SharedGlobalImport<'data> {
-    module: &'data str,
-    name: &'data str,
-    ty: GlobalType,
+type SharedImports<'data, T> = IndexMap<(&'data str, &'data str), T, hashbrown::DefaultHashBuilder>;
+
+#[derive(Debug)]
+struct SharedFunctionImport {
+    first_object: usize,
+    local_type_index: u32,
 }
 
 /// Unresolved host imports coalesced by `(module, name)` across objects.
 #[derive(Debug, Default)]
 struct SharedUnresolvedImports<'data> {
-    functions: Vec<SharedFunctionImport<'data>>,
-    globals: Vec<SharedGlobalImport<'data>>,
-    function_indices: Vec<Vec<Option<u32>>>,
-    global_indices: Vec<Vec<Option<u32>>>,
+    functions: SharedImports<'data, SharedFunctionImport>,
+    globals: SharedImports<'data, GlobalType>,
 }
 
 impl<'data> SharedUnresolvedImports<'data> {
@@ -2935,20 +2983,14 @@ impl<'data> SharedUnresolvedImports<'data> {
         self.globals.len() as u32
     }
 
-    fn function_index(&self, object_index: usize, local_import: usize) -> Option<u32> {
-        self.function_indices
-            .get(object_index)?
-            .get(local_import)
-            .copied()
-            .flatten()
+    fn function_index(&self, import: &WasmFunctionImport<'data>) -> Option<u32> {
+        let index = self.functions.get_index_of(&(import.module, import.name))?;
+        u32::try_from(index).ok()
     }
 
-    fn global_index(&self, object_index: usize, local_import: usize) -> Option<u32> {
-        self.global_indices
-            .get(object_index)?
-            .get(local_import)
-            .copied()
-            .flatten()
+    fn global_index(&self, import: &WasmGlobalImport<'data>) -> Option<u32> {
+        let index = self.globals.get_index_of(&(import.module, import.name))?;
+        u32::try_from(index).ok()
     }
 
     fn to_output_imports(
@@ -2956,22 +2998,22 @@ impl<'data> SharedUnresolvedImports<'data> {
         object_type_indices: &[Vec<u32>],
     ) -> Result<Vec<OutputImport<'data>>> {
         let mut imports = Vec::with_capacity(self.functions.len() + self.globals.len());
-        for imp in &self.functions {
+        for (&(module, name), import) in &self.functions {
             let type_indices = object_type_indices
-                .get(imp.first_object)
+                .get(import.first_object)
                 .context("Wasm shared import object index out of range")?;
-            let type_index = remap_wasm_index(type_indices, imp.local_type_index, "type")?;
+            let type_index = remap_wasm_index(type_indices, import.local_type_index, "type")?;
             imports.push(OutputImport {
-                module: imp.module,
-                name: imp.name,
+                module,
+                name,
                 entity: OutputImportEntity::Function { type_index },
             });
         }
-        for imp in &self.globals {
+        for (&(module, name), &ty) in &self.globals {
             imports.push(OutputImport {
-                module: imp.module,
-                name: imp.name,
-                entity: OutputImportEntity::Global(imp.ty),
+                module,
+                name,
+                entity: OutputImportEntity::Global(ty),
             });
         }
         Ok(imports)
@@ -2997,6 +3039,27 @@ fn emit_unresolved_symbol_diagnostics(
     }
 }
 
+/// Records an "undefined symbol" diagnostic for the symbol at `sym_offset`, deduplicated by file
+/// and symbol name.
+fn push_undefined_symbol_error(
+    input: &WasmObjectLayoutInput<'_>,
+    sym_offset: usize,
+    symbol_db: &SymbolDb<'_, Wasm>,
+    seen: &mut HashSet<(String, String)>,
+    errors: &mut Vec<String>,
+) -> Result {
+    let file_display = symbol_db.file(input.file_id).to_string();
+    let Some(name) = wasm_symbol_name_str(input.data, &input.symbols[sym_offset]) else {
+        bail!("{file_display}: undefined symbol with no name (linking symbol index {sym_offset})");
+    };
+    if !seen.insert((file_display.clone(), name.to_owned())) {
+        return Ok(());
+    }
+    let name = demangle_symbol_name(name, symbol_db.args.common().demangle);
+    errors.push(format!("{file_display}: undefined symbol: {name}"));
+    Ok(())
+}
+
 fn report_disallowed_unresolved_imports<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
     resolutions: &[ObjectImportResolutions],
@@ -3007,52 +3070,27 @@ fn report_disallowed_unresolved_imports<'data>(
     }
 
     let mut errors: Vec<String> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen = HashSet::new();
 
     for (input, res) in inputs.iter().zip(resolutions.iter()) {
-        let file_display = symbol_db.file(input.file_id).to_string();
         for (sym_offset, sym) in input.symbols.iter().enumerate() {
-            if !sym.is_undefined() || sym.is_weak() || sym.is_explicit_name() {
+            if !sym.requires_definition() {
                 continue;
             }
 
-            let is_unresolved = match sym.kind {
-                object::wasm::SYM_TYPE_FUNCTION if symbol_db.args.import_undefined => false,
+            let (live, resolutions) = match sym.kind {
+                object::wasm::SYM_TYPE_FUNCTION if symbol_db.args.import_undefined => continue,
                 object::wasm::SYM_TYPE_FUNCTION => {
-                    let idx = sym.index as usize;
-                    input
-                        .live_function_imports
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(false)
-                        && res
-                            .function_resolutions
-                            .get(idx)
-                            .is_some_and(|r| matches!(r, ImportResolution::Unresolved))
+                    (&input.live_function_imports, &res.function_resolutions)
                 }
                 object::wasm::SYM_TYPE_GLOBAL => {
-                    let idx = sym.index as usize;
-                    input.live_global_imports.get(idx).copied().unwrap_or(false)
-                        && res
-                            .global_resolutions
-                            .get(idx)
-                            .is_some_and(|r| matches!(r, ImportResolution::Unresolved))
+                    (&input.live_global_imports, &res.global_resolutions)
                 }
-                _ => false,
+                _ => continue,
             };
-            if !is_unresolved {
-                continue;
+            if is_live_unresolved(live, resolutions, sym.index as usize) {
+                push_undefined_symbol_error(input, sym_offset, symbol_db, &mut seen, &mut errors)?;
             }
-            let Some(name) = wasm_symbol_name_str(input.data, sym) else {
-                bail!(
-                    "{file_display}: undefined symbol with no name (linking symbol index {sym_offset})"
-                );
-            };
-            if !seen.insert((file_display.clone(), name.to_owned())) {
-                continue;
-            }
-            let name = demangle_symbol_name(name, symbol_db.args.common().demangle);
-            errors.push(format!("{file_display}: undefined symbol: {name}"));
         }
     }
 
@@ -3065,134 +3103,40 @@ fn collect_shared_unresolved_imports<'data>(
 ) -> Result<SharedUnresolvedImports<'data>> {
     timing_phase!("Collect shared unresolved Wasm imports");
 
-    let mut functions: Vec<SharedFunctionImport<'data>> = Vec::new();
-    let mut globals: Vec<SharedGlobalImport<'data>> = Vec::new();
-    let mut func_key_to_idx: HashMap<(&str, &str), u32> = HashMap::new();
-    let mut global_key_to_idx: HashMap<(&str, &str), u32> = HashMap::new();
-    let mut function_indices = Vec::with_capacity(inputs.len());
-    let mut global_indices = Vec::with_capacity(inputs.len());
-
-    for (obj_idx, (input, res)) in inputs.iter().zip(resolutions.iter()).enumerate() {
-        let mut func_map = vec![None; input.function_imports.len()];
+    let mut shared = SharedUnresolvedImports::default();
+    for (obj_idx, (input, res)) in inputs.iter().zip(resolutions).enumerate() {
         for (i, import) in input.function_imports.iter().enumerate() {
-            if !input.live_function_imports.get(i).copied().unwrap_or(false) {
+            if !is_live_unresolved(&input.live_function_imports, &res.function_resolutions, i) {
                 continue;
             }
-            if !matches!(
-                res.function_resolutions.get(i),
-                Some(ImportResolution::Unresolved)
-            ) {
-                continue;
-            }
-            let local_type_index = import.type_index;
+            let ty = input.function_import_type(import)?;
+            let key = (import.module, import.name);
+            let first = shared.functions.entry(key).or_insert(SharedFunctionImport {
+                first_object: obj_idx,
+                local_type_index: import.type_index,
+            });
             ensure!(
-                (local_type_index as usize) < input.types.len(),
-                "Wasm type index {local_type_index} out of range for import `{}`.`{}`",
+                inputs[first.first_object].types[first.local_type_index as usize] == *ty,
+                "conflicting types for import `{}`.`{}`",
                 import.module,
                 import.name
             );
-            let key = (import.module, import.name);
-            let shared_idx = if let Some(&idx) = func_key_to_idx.get(&key) {
-                let existing = &functions[idx as usize];
-                let existing_ty =
-                    &inputs[existing.first_object].types[existing.local_type_index as usize];
-                let this_ty = &input.types[local_type_index as usize];
-                ensure!(
-                    existing_ty == this_ty,
-                    "conflicting types for import `{}`.`{}`",
-                    import.module,
-                    import.name
-                );
-                idx
-            } else {
-                let idx =
-                    u32::try_from(functions.len()).context("too many Wasm function imports")?;
-                functions.push(SharedFunctionImport {
-                    module: import.module,
-                    name: import.name,
-                    first_object: obj_idx,
-                    local_type_index,
-                });
-                func_key_to_idx.insert(key, idx);
-                idx
-            };
-            func_map[i] = Some(shared_idx);
         }
-        function_indices.push(func_map);
 
-        let mut global_map = vec![None; input.global_imports.len()];
         for (i, import) in input.global_imports.iter().enumerate() {
-            if !input.live_global_imports.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if !matches!(
-                res.global_resolutions.get(i),
-                Some(ImportResolution::Unresolved)
-            ) {
+            if !is_live_unresolved(&input.live_global_imports, &res.global_resolutions, i) {
                 continue;
             }
             let key = (import.module, import.name);
-            let shared_idx = if let Some(&idx) = global_key_to_idx.get(&key) {
-                let existing = &globals[idx as usize];
-                ensure!(
-                    existing.ty == import.ty,
-                    "conflicting types for import `{}`.`{}`",
-                    import.module,
-                    import.name
-                );
-                idx
-            } else {
-                let idx = u32::try_from(globals.len()).context("too many Wasm global imports")?;
-                globals.push(SharedGlobalImport {
-                    module: import.module,
-                    name: import.name,
-                    ty: import.ty,
-                });
-                global_key_to_idx.insert(key, idx);
-                idx
-            };
-            global_map[i] = Some(shared_idx);
+            ensure!(
+                *shared.globals.entry(key).or_insert(import.ty) == import.ty,
+                "conflicting types for import `{}`.`{}`",
+                import.module,
+                import.name
+            );
         }
-        global_indices.push(global_map);
     }
-
-    Ok(SharedUnresolvedImports {
-        functions,
-        globals,
-        function_indices,
-        global_indices,
-    })
-}
-
-fn local_defined_function_index(
-    input: &WasmObjectLayoutInput<'_>,
-    sym: &WasmSymbol,
-) -> Result<u32> {
-    let original = sym.index - input.function_imports.len() as u32;
-    let dense = input
-        .defined_function_live_ordinal
-        .get(original as usize)
-        .copied()
-        .unwrap_or(WASM_DEAD_INDEX);
-    ensure!(
-        dense != WASM_DEAD_INDEX,
-        "reference to GC'd Wasm defined function {original}"
-    );
-    Ok(dense)
-}
-
-fn local_defined_global_index(input: &WasmObjectLayoutInput<'_>, sym: &WasmSymbol) -> Result<u32> {
-    let original = sym.index - input.global_imports.len() as u32;
-    let dense = input
-        .defined_global_live_ordinal
-        .get(original as usize)
-        .copied()
-        .unwrap_or(WASM_DEAD_INDEX);
-    ensure!(
-        dense != WASM_DEAD_INDEX,
-        "reference to GC'd Wasm defined global {original}"
-    );
-    Ok(dense)
+    Ok(shared)
 }
 
 /// Resolve cross-object imports. For each object's undefined function/global symbol, checks whether
@@ -3210,16 +3154,18 @@ fn resolve_cross_object_imports<'data>(
         .map(|input| {
             verbose_timing_phase!("Resolve Wasm object imports");
             let function_resolutions = resolve_import_symbols(
-                input.function_imports.len(),
                 object::wasm::SYM_TYPE_FUNCTION,
+                &input.live_function_imports,
+                input.function_imports.iter().map(|import| import.name),
                 input,
                 inputs,
                 symbol_db,
                 file_id_to_index,
             )?;
             let global_resolutions = resolve_import_symbols(
-                input.global_imports.len(),
                 object::wasm::SYM_TYPE_GLOBAL,
+                &input.live_global_imports,
+                input.global_imports.iter().map(|import| import.name),
                 input,
                 inputs,
                 symbol_db,
@@ -3234,63 +3180,48 @@ fn resolve_cross_object_imports<'data>(
 }
 
 fn resolve_import_symbols<'data>(
-    import_count: usize,
     kind: object::wasm::SymbolKind,
+    live_imports: &[bool],
+    import_names: impl ExactSizeIterator<Item = &'data str>,
     input: &WasmObjectLayoutInput<'data>,
     all_inputs: &[WasmObjectLayoutInput<'data>],
     symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
 ) -> Result<Vec<ImportResolution>> {
+    let import_count = import_names.len();
     ensure!(u32::try_from(import_count).is_ok(), "too many Wasm imports");
     let mut resolutions = vec![ImportResolution::Unresolved; import_count];
-
-    let live_imports = match kind {
-        object::wasm::SYM_TYPE_FUNCTION => input.live_function_imports.as_slice(),
-        object::wasm::SYM_TYPE_GLOBAL => input.live_global_imports.as_slice(),
-        _ => &[],
-    };
 
     for (sym_offset, sym) in input.symbols.iter().enumerate() {
         if !sym.is_undefined() || sym.kind != kind {
             continue;
         }
         let import_idx = sym.index as usize;
-        if import_idx >= import_count {
+        let Some(slot) = resolutions.get_mut(import_idx) else {
             continue;
-        }
-        // Dead import slots are not emitted.
-        if !live_imports.get(import_idx).copied().unwrap_or(false) {
-            continue;
-        }
+        };
+        // Dead import slots are not emitted, but debug info may still reference them, so resolve
+        // them too. `build_object_index_map` tombstones references to definitions that GC
+        // removed.
         let resolution = resolve_one_import(
             sym_offset,
             kind,
+            live_imports.get(import_idx) == Some(&true),
             input,
             all_inputs,
             symbol_db,
             file_id_to_index,
         )?;
-        if matches!(resolutions[import_idx], ImportResolution::Unresolved)
-            && !matches!(resolution, ImportResolution::Unresolved)
-        {
-            resolutions[import_idx] = resolution;
+        if matches!(slot, ImportResolution::Unresolved) {
+            *slot = resolution;
         }
     }
 
-    let import_names: Vec<&str> = match kind {
-        object::wasm::SYM_TYPE_FUNCTION => input.function_imports.iter().map(|i| i.name).collect(),
-        object::wasm::SYM_TYPE_GLOBAL => input.global_imports.iter().map(|i| i.name).collect(),
-        _ => Vec::new(),
-    };
-    for (import_idx, name) in import_names.iter().enumerate() {
-        if !live_imports.get(import_idx).copied().unwrap_or(false) {
-            continue;
-        }
-        if !matches!(resolutions[import_idx], ImportResolution::Unresolved) {
-            continue;
-        }
-        if let Some(resolution) = linker_defined_import_resolution(name, kind, symbol_db) {
-            resolutions[import_idx] = resolution;
+    for (slot, name) in resolutions.iter_mut().zip(import_names) {
+        if matches!(slot, ImportResolution::Unresolved)
+            && let Some(resolution) = linker_defined_import_resolution(name, kind, symbol_db)
+        {
+            *slot = resolution;
         }
     }
 
@@ -3301,12 +3232,14 @@ fn resolve_import_symbols<'data>(
 fn resolve_one_import<'data>(
     sym_offset: usize,
     expected_kind: object::wasm::SymbolKind,
+    import_live: bool,
     input: &WasmObjectLayoutInput<'data>,
     all_inputs: &[WasmObjectLayoutInput<'data>],
     symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
 ) -> Result<ImportResolution> {
     let symbol_id = input.symbol_id_range.offset_to_id(sym_offset);
+    let sym = &input.symbols[sym_offset];
     let def_id = symbol_db.definition(symbol_id);
     if def_id == symbol_id {
         return Ok(ImportResolution::Unresolved);
@@ -3328,29 +3261,58 @@ fn resolve_one_import<'data>(
     if def_sym.is_undefined() || def_sym.kind != expected_kind {
         return Ok(ImportResolution::Unresolved);
     }
-    let sym = &input.symbols[sym_offset];
+    // Tags have no GC'd dense index; they resolve directly to the definition's tag index.
+    if expected_kind == object::wasm::SYM_TYPE_EVENT {
+        ensure!(
+            def_sym.index >= def_input.tag_imports.len() as u32,
+            "defined Wasm tag symbol index {} is within import range",
+            def_sym.index
+        );
+        let import_ty = input
+            .types
+            .get(tag_type(input, sym.index)?.func_type_idx as usize)
+            .context("Wasm tag type out of range")?;
+        let def_ty = def_input
+            .types
+            .get(tag_type(def_input, def_sym.index)?.func_type_idx as usize)
+            .context("Wasm defined tag type out of range")?;
+        if import_ty != def_ty {
+            return Err(type_mismatch_error(
+                "Tag", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
+            ));
+        }
+        return Ok(ImportResolution::ResolvedTag {
+            object_index: def_obj_idx,
+            tag_index: def_sym.index,
+        });
+    }
+    let local_defined_index = match def_input.local_defined_index(def_sym)? {
+        Some(index) => index,
+        // A dead import may point at a definition that GC removed. Debug references to it are
+        // tombstoned by `build_object_index_map`.
+        None if !import_live => WASM_DEAD_INDEX,
+        None => bail!("reference to GC'd Wasm definition {}", def_sym.index),
+    };
     match expected_kind {
         object::wasm::SYM_TYPE_FUNCTION => {
-            ensure!(
-                def_sym.index >= def_input.function_imports.len() as u32,
-                "defined Wasm function symbol index {} is within import range",
-                def_sym.index
-            );
-            let local_defined_index = local_defined_function_index(def_input, def_sym)?;
-            let import_ty = input
-                .function_imports
-                .get(sym.index as usize)
-                .and_then(|import| input.types.get(import.type_index as usize))
-                .context("Wasm function import type out of range")?;
-            let def_ty = def_input
-                .module_functions
-                .get(local_defined_index as usize)
-                .and_then(|&type_index| def_input.types.get(type_index as usize))
-                .context("Wasm defined function type out of range")?;
-            if import_ty != def_ty && is_called_directly(input, sym_offset) {
-                return Err(type_mismatch_error(
-                    "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
-                ));
+            // Only calls that survive GC can observe a type mismatch, and the definition must
+            // still be present to compare against.
+            if local_defined_index != WASM_DEAD_INDEX {
+                let import_ty = input
+                    .function_imports
+                    .get(sym.index as usize)
+                    .and_then(|import| input.types.get(import.type_index as usize))
+                    .context("Wasm function import type out of range")?;
+                let def_ty = def_input
+                    .module_functions
+                    .get(local_defined_index as usize)
+                    .and_then(|&type_index| def_input.types.get(type_index as usize))
+                    .context("Wasm defined function type out of range")?;
+                if import_ty != def_ty && is_called_directly(input, sym_offset) {
+                    return Err(type_mismatch_error(
+                        "Function", symbol_id, def_input, def_ty, input, import_ty, symbol_db,
+                    ));
+                }
             }
             Ok(ImportResolution::ResolvedFunction {
                 object_index: def_obj_idx,
@@ -3358,33 +3320,30 @@ fn resolve_one_import<'data>(
             })
         }
         object::wasm::SYM_TYPE_GLOBAL => {
-            ensure!(
-                def_sym.index >= def_input.global_imports.len() as u32,
-                "defined Wasm global symbol index {} is within import range",
-                def_sym.index
-            );
-            let local_defined_index = local_defined_global_index(def_input, def_sym)?;
-            let import_ty = input
-                .global_imports
-                .get(sym.index as usize)
-                .context("Wasm global import index out of range")?
-                .ty;
-            let def_ty = def_input
-                .globals
-                .get(local_defined_index as usize)
-                .context("Wasm defined global index out of range")?
-                .ty;
-            if import_ty.content_type != def_ty.content_type || import_ty.mutable != def_ty.mutable
-            {
-                return Err(type_mismatch_error(
-                    "Global",
-                    symbol_id,
-                    def_input,
-                    &DisplayGlobalType(def_ty),
-                    input,
-                    &DisplayGlobalType(import_ty),
-                    symbol_db,
-                ));
+            if import_live {
+                let import_ty = input
+                    .global_imports
+                    .get(sym.index as usize)
+                    .context("Wasm global import index out of range")?
+                    .ty;
+                let def_ty = def_input
+                    .globals
+                    .get(local_defined_index as usize)
+                    .context("Wasm defined global index out of range")?
+                    .ty;
+                if import_ty.content_type != def_ty.content_type
+                    || import_ty.mutable != def_ty.mutable
+                {
+                    return Err(type_mismatch_error(
+                        "Global",
+                        symbol_id,
+                        def_input,
+                        &DisplayGlobalType(def_ty),
+                        input,
+                        &DisplayGlobalType(import_ty),
+                        symbol_db,
+                    ));
+                }
             }
             Ok(ImportResolution::ResolvedGlobal {
                 object_index: def_obj_idx,
@@ -3392,6 +3351,20 @@ fn resolve_one_import<'data>(
             })
         }
         _ => Ok(ImportResolution::Unresolved),
+    }
+}
+
+/// Type of a tag in the object's combined imported + defined tag index space.
+fn tag_type(input: &WasmObjectLayoutInput<'_>, index: u32) -> Result<wasmparser::TagType> {
+    let index = index as usize;
+    if let Some(import) = input.tag_imports.get(index) {
+        Ok(import.ty)
+    } else {
+        input
+            .tags
+            .get(index - input.tag_imports.len())
+            .copied()
+            .context("Wasm tag definition index out of range")
     }
 }
 
@@ -3463,55 +3436,30 @@ fn linker_defined_import_resolution(
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct LinkerImportAbsorption {
-    needs_memory_base: bool,
-    needs_table_base: bool,
-    needs_tls_base: bool,
-    needs_tls_size: bool,
-    needs_tls_align: bool,
-    needs_init_tls: bool,
-    needs_ctors: bool,
+struct LinkerSymbolNeeds {
+    memory_base: bool,
+    table_base: bool,
+    tls_base: bool,
+    tls_size: bool,
+    tls_align: bool,
+    init_tls: bool,
+    ctors: bool,
 }
 
-impl LinkerImportAbsorption {
+impl LinkerSymbolNeeds {
     fn need(&mut self, known: WasmLinkerSymbol) {
         match known {
-            WasmLinkerSymbol::CallCtors => self.needs_ctors = true,
-            WasmLinkerSymbol::MemoryBase => self.needs_memory_base = true,
-            WasmLinkerSymbol::TableBase => self.needs_table_base = true,
+            WasmLinkerSymbol::CallCtors => self.ctors = true,
+            WasmLinkerSymbol::MemoryBase => self.memory_base = true,
+            WasmLinkerSymbol::TableBase => self.table_base = true,
             // Single-thread `__tls_base` is immutable. Shared-memory TLS forces the mutable base
             // plus `__tls_size`, `__tls_align`, and `__wasm_init_tls`.
-            WasmLinkerSymbol::TlsBase => self.needs_tls_base = true,
-            WasmLinkerSymbol::TlsSize => self.needs_tls_size = true,
-            WasmLinkerSymbol::TlsAlign => self.needs_tls_align = true,
-            WasmLinkerSymbol::InitTls => self.needs_init_tls = true,
+            WasmLinkerSymbol::TlsBase => self.tls_base = true,
+            WasmLinkerSymbol::TlsSize => self.tls_size = true,
+            WasmLinkerSymbol::TlsAlign => self.tls_align = true,
+            WasmLinkerSymbol::InitTls => self.init_tls = true,
             _ => {}
         }
-    }
-
-    fn from_resolutions(
-        resolutions: &ObjectImportResolutions,
-        live_function_imports: &[bool],
-        live_global_imports: &[bool],
-    ) -> Self {
-        let mut absorption = Self::default();
-        for (i, resolution) in resolutions.function_resolutions.iter().enumerate() {
-            if !live_function_imports.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if let ImportResolution::LinkerDefined(known) = *resolution {
-                absorption.need(known);
-            }
-        }
-        for (i, resolution) in resolutions.global_resolutions.iter().enumerate() {
-            if !live_global_imports.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if let ImportResolution::LinkerDefined(known) = *resolution {
-                absorption.need(known);
-            }
-        }
-        absorption
     }
 }
 
@@ -3764,16 +3712,9 @@ fn absorb_weak_undef_function_imports<'data>(
         .zip(resolutions.iter().zip(pure_weak_flags.iter()))
     {
         for (i, import) in input.function_imports.iter().enumerate() {
-            if !input.live_function_imports.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if !matches!(
-                res.function_resolutions.get(i),
-                Some(ImportResolution::Unresolved)
-            ) {
-                continue;
-            }
-            if !flags.get(i).copied().unwrap_or(false) {
+            if is_live_unresolved(&input.live_function_imports, &res.function_resolutions, i)
+                && !flags[i]
+            {
                 non_weak_names.insert(import.name);
             }
         }
@@ -3787,31 +3728,13 @@ fn absorb_weak_undef_function_imports<'data>(
         .zip(resolutions.iter_mut().zip(pure_weak_flags.iter()))
     {
         for (i, import) in input.function_imports.iter().enumerate() {
-            if !input.live_function_imports.get(i).copied().unwrap_or(false) {
+            if !is_live_unresolved(&input.live_function_imports, &res.function_resolutions, i)
+                || !flags[i]
+                || non_weak_names.contains(import.name)
+            {
                 continue;
             }
-            if !matches!(
-                res.function_resolutions.get(i),
-                Some(ImportResolution::Unresolved)
-            ) {
-                continue;
-            }
-            if !flags.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if non_weak_names.contains(import.name) {
-                continue;
-            }
-            let ty = input
-                .types
-                .get(import.type_index as usize)
-                .with_context(|| {
-                    format!(
-                        "Wasm type index {} out of range for weak import `{}`",
-                        import.type_index, import.name
-                    )
-                })?
-                .clone();
+            let ty = input.function_import_type(import)?.clone();
             let stub_index = if let Some(&idx) = name_to_stub.get(import.name) {
                 ensure!(
                     stubs[idx as usize].ty == ty,
@@ -3849,28 +3772,12 @@ fn absorb_signature_undef_stubs<'data>(
             input.function_imports.len(),
         );
         for (i, import) in input.function_imports.iter().enumerate() {
-            if !input.live_function_imports.get(i).copied().unwrap_or(false) {
+            if !is_live_unresolved(&input.live_function_imports, &res.function_resolutions, i)
+                || explicit[i]
+            {
                 continue;
             }
-            if !matches!(
-                res.function_resolutions.get(i),
-                Some(ImportResolution::Unresolved)
-            ) {
-                continue;
-            }
-            if explicit[i] {
-                continue;
-            }
-            let ty = input
-                .types
-                .get(import.type_index as usize)
-                .with_context(|| {
-                    format!(
-                        "Wasm type index {} out of range for unresolved function `{}`",
-                        import.type_index, import.name
-                    )
-                })?
-                .clone();
+            let ty = input.function_import_type(import)?.clone();
             let stub_index = if let Some(&idx) = type_to_stub.get(&ty) {
                 idx
             } else {
@@ -3988,11 +3895,7 @@ fn note_undefined_data_from_reloc(
     let Some(sym) = input.symbols.get(reloc.r_index as usize) else {
         return Ok(());
     };
-    if sym.kind != object::wasm::SYM_TYPE_DATA
-        || !sym.is_undefined()
-        || sym.is_weak()
-        || sym.is_explicit_name()
-    {
+    if sym.kind != object::wasm::SYM_TYPE_DATA || !sym.requires_definition() {
         return Ok(());
     }
     let symbol_id = input.symbol_id_range.offset_to_id(reloc.r_index as usize);
@@ -4357,15 +4260,26 @@ impl LinkerDefinedIndices {
         mut weak_undef_stubs: Vec<WeakUndefFunctionStub>,
         request: &LinkerDefinedIndexRequest,
     ) -> Result<Self> {
-        let mut needs_memory_base = request.needs_memory_base;
-        let mut needs_table_base = request.needs_table_base;
-        let mut needs_tls_base = false;
-        let mut needs_tls_size = false;
-        let mut needs_tls_align = false;
-        let mut needs_init_tls = false;
-        let mut needs_ctors = request.has_init_funcs;
+        let mut needs = LinkerSymbolNeeds {
+            memory_base: request.needs_memory_base,
+            table_base: request.needs_table_base,
+            ctors: request.has_init_funcs,
+            ..Default::default()
+        };
+        for (input, res) in layout_inputs.iter().zip(import_resolutions) {
+            for (live, resolutions) in [
+                (&input.live_function_imports, &res.function_resolutions),
+                (&input.live_global_imports, &res.global_resolutions),
+            ] {
+                for (&live, resolution) in live.iter().zip(resolutions) {
+                    if live && let ImportResolution::LinkerDefined(known) = *resolution {
+                        needs.need(known);
+                    }
+                }
+            }
+        }
         let mut export_data = Vec::new();
-        let mut export_needs = LinkerImportAbsorption::default();
+        let mut export_memory_base = false;
         for &sym in &request.export_symbols {
             if !sym.materialize_on_export() {
                 continue;
@@ -4374,44 +4288,29 @@ impl LinkerDefinedIndices {
                 if !export_data.contains(&sym) {
                     export_data.push(sym);
                 }
+            } else if sym == WasmLinkerSymbol::MemoryBase {
+                // Exporting `__memory_base` alone does not move the memory base.
+                export_memory_base = true;
             } else {
-                export_needs.need(sym);
+                needs.need(sym);
             }
-        }
-        needs_ctors |= export_needs.needs_ctors;
-        needs_table_base |= export_needs.needs_table_base;
-        let export_memory_base = export_needs.needs_memory_base;
-
-        for (input, resolutions) in layout_inputs.iter().zip(import_resolutions.iter()) {
-            let absorption = LinkerImportAbsorption::from_resolutions(
-                resolutions,
-                &input.live_function_imports,
-                &input.live_global_imports,
-            );
-            needs_ctors |= absorption.needs_ctors;
-            needs_memory_base |= absorption.needs_memory_base;
-            needs_table_base |= absorption.needs_table_base;
-            needs_tls_base |= absorption.needs_tls_base;
-            needs_tls_size |= absorption.needs_tls_size;
-            needs_tls_align |= absorption.needs_tls_align;
-            needs_init_tls |= absorption.needs_init_tls;
         }
         // Imported `__tls_size` / `__tls_align` / `__wasm_init_tls` only exist in the prelude when
         // shared memory is on, so a single-thread `__tls_base` import does not create them.
         let shared_memory_tls = request.shared_memory
-            && (request.has_tls || needs_tls_size || needs_tls_align || needs_init_tls);
+            && (request.has_tls || needs.tls_size || needs.tls_align || needs.init_tls);
         if shared_memory_tls {
-            needs_tls_base = true;
-            needs_tls_size = true;
-            needs_tls_align = true;
-            needs_init_tls = true;
+            needs.tls_base = true;
+            needs.tls_size = true;
+            needs.tls_align = true;
+            needs.init_tls = true;
         }
-        let memory_base_init = if needs_memory_base {
+        let memory_base_init = if needs.memory_base {
             LINKER_MEMORY_BASE
         } else {
             0
         };
-        needs_memory_base |= export_memory_base;
+        needs.memory_base |= export_memory_base;
 
         fn take_index(next: &mut u32, needed: bool) -> Option<u32> {
             needed.then(|| {
@@ -4432,12 +4331,12 @@ impl LinkerDefinedIndices {
         }
 
         let mut next_global = global_import_count;
-        let memory_base_global = take_index(&mut next_global, needs_memory_base);
-        let table_base_global = take_index(&mut next_global, needs_table_base);
+        let memory_base_global = take_index(&mut next_global, needs.memory_base);
+        let table_base_global = take_index(&mut next_global, needs.table_base);
         let stack_pointer_global = take_index(&mut next_global, true);
-        let tls_base_global = take_index(&mut next_global, needs_tls_base);
-        let tls_size_global = take_index(&mut next_global, needs_tls_size);
-        let tls_align_global = take_index(&mut next_global, needs_tls_align);
+        let tls_base_global = take_index(&mut next_global, needs.tls_base);
+        let tls_size_global = take_index(&mut next_global, needs.tls_size);
+        let tls_align_global = take_index(&mut next_global, needs.tls_align);
         let mut data_address_globals = Vec::with_capacity(export_data.len());
         for known in export_data {
             data_address_globals.push((known, next_global));
@@ -4453,8 +4352,8 @@ impl LinkerDefinedIndices {
         let num_defined_globals = next_global - global_import_count;
 
         let mut next_func = function_import_count;
-        let call_ctors_func = take_index(&mut next_func, needs_ctors);
-        let init_tls_func = take_index(&mut next_func, needs_init_tls);
+        let call_ctors_func = take_index(&mut next_func, needs.ctors);
+        let init_tls_func = take_index(&mut next_func, needs.init_tls);
         let init_memory_func = take_index(&mut next_func, request.needs_init_memory);
         for stub in &mut weak_undef_stubs {
             stub.function_index = next_func;
@@ -4594,16 +4493,20 @@ fn live_local_types(
     resolutions: &ObjectImportResolutions,
 ) -> Result<Vec<bool>> {
     let mut live = vec![false; input.types.len()];
+    for tag in &input.tags {
+        mark_local_type_live(&mut live, tag.func_type_idx)?;
+    }
+    for import in &input.tag_imports {
+        mark_local_type_live(&mut live, import.ty.func_type_idx)?;
+    }
     for &type_index in &input.module_functions {
         mark_local_type_live(&mut live, type_index)?;
     }
     for (i, import) in input.function_imports.iter().enumerate() {
-        if !input.live_function_imports.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        if matches!(
-            resolutions.function_resolutions.get(i),
-            Some(ImportResolution::Unresolved)
+        if is_live_unresolved(
+            &input.live_function_imports,
+            &resolutions.function_resolutions,
+            i,
         ) {
             mark_local_type_live(&mut live, import.type_index)?;
         }
@@ -4746,7 +4649,9 @@ fn function_type_for_symbol<'a>(
     let type_index = if sym_index < n_imports {
         input.function_imports[sym_index].type_index
     } else {
-        let dense = local_defined_function_index(input, sym)?;
+        let dense = input
+            .local_defined_index(sym)?
+            .with_context(|| format!("reference to GC'd Wasm function {}", sym.index))?;
         *input
             .module_functions
             .get(dense as usize)
@@ -5429,6 +5334,178 @@ fn try_export_linker_defined(
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TagTarget {
+    object_index: usize,
+    tag_index: usize,
+}
+
+/// Resolve each object's tags (imported and defined) to their final target based on the symbol
+/// table. Unresolved tags map to themselves.
+fn resolve_tags<'data>(
+    inputs: &[WasmObjectLayoutInput<'data>],
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_indices: &HashMap<crate::input_data::FileId, usize>,
+) -> Result<Vec<Vec<TagTarget>>> {
+    let mut targets = inputs
+        .iter()
+        .enumerate()
+        .map(|(obj, input)| {
+            (0..input.tag_imports.len() + input.tags.len())
+                .map(|idx| TagTarget {
+                    object_index: obj,
+                    tag_index: idx,
+                })
+                .collect_vec()
+        })
+        .collect_vec();
+
+    for (obj, input) in inputs.iter().enumerate() {
+        for &symbol_offset in &input.tag_symbol_indices {
+            // Covers both imports and defined tags overridden by another definition.
+            if let ImportResolution::ResolvedTag {
+                object_index,
+                tag_index,
+            } = resolve_one_import(
+                symbol_offset,
+                object::wasm::SYM_TYPE_EVENT,
+                // Tags are not GC'd yet, so they are always live.
+                true,
+                input,
+                inputs,
+                symbol_db,
+                file_indices,
+            )? {
+                let sym = &input.symbols[symbol_offset];
+                let slot = targets[obj]
+                    .get_mut(sym.index as usize)
+                    .context("Wasm tag symbol index out of range")?;
+                *slot = TagTarget {
+                    object_index,
+                    tag_index: tag_index as usize,
+                };
+            }
+        }
+    }
+
+    Ok(targets)
+}
+
+/// Resolve and emit all tags. Imported and defined tags share a separate module index space.
+///
+/// TODO: Implement a proper GC phase for tags. The number of tags is usually small, so we keep
+/// all of them for now. Known limitation: an undefined tag referenced only by functions that are
+/// removed by GC is still treated as referenced, so the link can fail with Wild while wasm-ld
+/// accepts it.
+fn layout_tags<'data>(
+    inputs: &[WasmObjectLayoutInput<'data>],
+    maps: &mut [WasmObjectIndexMap],
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_indices: &HashMap<crate::input_data::FileId, usize>,
+) -> Result<(Vec<wasm_encoder::TagType>, Vec<OutputImport<'data>>)> {
+    timing_phase!("Build per-object Wasm tag maps");
+    let convert_tag_ty = |obj: usize, ty: wasmparser::TagType| -> Result<wasm_encoder::TagType> {
+        Ok(wasm_encoder::TagType {
+            kind: wasm_encoder::TagKind::Exception,
+            func_type_idx: remap_wasm_index(&maps[obj].type_indices, ty.func_type_idx, "tag type")?,
+        })
+    };
+
+    let targets = resolve_tags(inputs, symbol_db, file_indices)?;
+    let mut output_indices = targets
+        .iter()
+        .map(|t| vec![WASM_DEAD_INDEX; t.len()])
+        .collect_vec();
+
+    // Iterate all the imported tags and if not resolved locally, create the output import table.
+    let mut imports = Vec::new();
+    let mut shared = HashMap::new();
+    let mut unresolved = Vec::new();
+    let mut seen_unresolved = HashSet::new();
+    for (obj, input) in inputs.iter().enumerate() {
+        for (idx, &WasmTagImport { module, name, ty }) in input.tag_imports.iter().enumerate() {
+            // Imports resolved to a definition are emitted in the tag section instead.
+            if targets[obj][idx]
+                != (TagTarget {
+                    object_index: obj,
+                    tag_index: idx,
+                })
+            {
+                continue;
+            }
+            if symbol_db.args.unresolved_symbols != UnresolvedSymbols::Ignore
+                && let Some(&symbol_offset) =
+                    input.tag_symbol_indices.iter().find(|&&symbol_offset| {
+                        let sym = &input.symbols[symbol_offset];
+                        sym.index as usize == idx && sym.requires_definition()
+                    })
+            {
+                push_undefined_symbol_error(
+                    input,
+                    symbol_offset,
+                    symbol_db,
+                    &mut seen_unresolved,
+                    &mut unresolved,
+                )?;
+            }
+            let ty = convert_tag_ty(obj, ty)?;
+            let index = if let Some(&(index, prev_ty)) = shared.get(&(module, name)) {
+                ensure!(
+                    ty == prev_ty,
+                    "Wasm tag import type mismatch for {module}.{name}"
+                );
+                index
+            } else {
+                let index = u32::try_from(imports.len()).context("too many Wasm tag imports")?;
+                imports.push(OutputImport {
+                    module,
+                    name,
+                    entity: OutputImportEntity::Tag(ty),
+                });
+                shared.insert((module, name), (index, ty));
+                index
+            };
+            output_indices[obj][idx] = index;
+        }
+    }
+    emit_unresolved_symbol_diagnostics(unresolved, symbol_db)?;
+
+    // Assign output indices for the local tags.
+    let mut tags = Vec::new();
+    for (obj, input) in inputs.iter().enumerate() {
+        for (idx, &ty) in input.tags.iter().enumerate() {
+            let local = input.tag_imports.len() + idx;
+            // Skip definitions overridden by another object's definition (e.g. duplicate weak
+            // tags such as `__cpp_exception`); they're never referenced in the output.
+            if targets[obj][local]
+                != (TagTarget {
+                    object_index: obj,
+                    tag_index: local,
+                })
+            {
+                continue;
+            }
+            output_indices[obj][local] =
+                u32::try_from(imports.len() + tags.len()).context("too many Wasm tags")?;
+            tags.push(convert_tag_ty(obj, ty)?);
+        }
+    }
+
+    // Save the built output indices into the input maps.
+    for (obj, target_map) in targets.iter().enumerate() {
+        maps[obj].tag_indices = target_map
+            .iter()
+            .map(|target| {
+                output_indices[target.object_index]
+                    .get(target.tag_index)
+                    .copied()
+                    .context("Wasm tag definition index out of range")
+            })
+            .collect::<Result<_>>()?;
+    }
+    Ok((tags, imports))
+}
+
 /// Export symbols requested via `--export` and `--export-if-defined`.
 fn ensure_force_exports<'data>(
     exports: &mut Vec<OutputExport<'data>>,
@@ -5481,6 +5558,10 @@ fn ensure_force_exports<'data>(
             object::wasm::SYM_TYPE_GLOBAL => (
                 ExternalKind::Global,
                 remap_wasm_index(&index_map.global_indices, symbol.index, "global")?,
+            ),
+            object::wasm::SYM_TYPE_EVENT => (
+                ExternalKind::Tag,
+                remap_wasm_index(&index_map.tag_indices, symbol.index, "tag")?,
             ),
             object::wasm::SYM_TYPE_DATA => (
                 ExternalKind::Global,
@@ -5717,6 +5798,10 @@ fn ensure_dynamic_exports<'data>(
                 ExternalKind::Global,
                 remap_wasm_index(&index_map.global_indices, sym.index, "global")?,
             ),
+            object::wasm::SYM_TYPE_EVENT => (
+                ExternalKind::Tag,
+                remap_wasm_index(&index_map.tag_indices, sym.index, "tag")?,
+            ),
             other => bail!("unexpected --export-dynamic symbol kind {other:?}"),
         };
         push_export(exports, export.name, kind, index);
@@ -5814,7 +5899,7 @@ where
     let got_func = &reloc_scan.got_func;
     let merged = merge_live_output_types(&layout_inputs, &import_resolutions, &indices)?;
     let index_bases = allocate_wasm_object_index_bases(&layout_inputs, &shared_imports, &indices)?;
-    let object_index_maps = {
+    let mut object_index_maps = {
         timing_phase!("Build per-object Wasm index maps");
         layout_inputs
             .par_iter_mut()
@@ -5840,6 +5925,13 @@ where
             .collect::<Result<Vec<_>>>()?
     };
 
+    let (tags, tag_imports) = layout_tags(
+        &layout_inputs,
+        &mut object_index_maps,
+        symbol_db,
+        &file_id_to_index,
+    )?;
+
     let linker_memory = layout_inputs
         .iter()
         .any(|input| !input.memory_imports.is_empty() || !input.memories.is_empty());
@@ -5857,6 +5949,7 @@ where
         ensure_stack_size_aligned(stack_size)?;
     }
     let mut layout = WasmLayout {
+        tags,
         memory_base: if linker_memory || indices.memory_base_init == LINKER_MEMORY_BASE {
             LINKER_MEMORY_BASE
         } else {
@@ -5888,6 +5981,7 @@ where
             timing_phase!("Merge Wasm section lists");
             layout.output_types = merged.types;
             layout.imports = shared_imports.to_output_imports(&merged.object_type_indices)?;
+            layout.imports.extend(tag_imports);
             for (input, index_map) in layout_inputs
                 .iter_mut()
                 .zip(layout.object_index_maps.iter())
@@ -6200,27 +6294,29 @@ where
         .flat_map(|input| input.custom_sections.iter().copied())
         .collect();
     if !symbol_db.args.should_strip_debug() {
-        layout.debug_sections = layout_inputs
-            .iter()
-            .enumerate()
-            .flat_map(|(object_index, input)| {
-                input
-                    .debug_sections
-                    .iter()
-                    .copied()
-                    .map(move |mut section| {
-                        section.object_index = object_index;
-                        section
-                    })
-            })
-            .collect();
+        timing_phase!("Group Wasm debug sections");
+        layout.debug_section_groups =
+            crate::wasm_writer::group_debug_sections(layout_inputs.iter().enumerate().flat_map(
+                |(object_index, input)| {
+                    input
+                        .debug_sections
+                        .iter()
+                        .copied()
+                        .map(move |mut section| {
+                            section.object_index = object_index;
+                            section
+                        })
+                },
+            ))?;
     }
     {
-        timing_phase!("Compute Wasm code/data section sizes");
+        timing_phase!("Compute Wasm code/data/debug section sizes");
         layout.code_section_size =
             crate::wasm_writer::compute_code_section_size(&layout.function_bodies);
         layout.data_section_size =
             crate::wasm_writer::compute_data_section_size(&layout.output_data_segments);
+        layout.debug_sections_size =
+            crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
     }
     let encoded_metadata =
         crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
@@ -7202,7 +7298,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
         };
         let id = id.0;
         let (payload_range, name_range) = section_ranges(input, &section)?;
-        if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_DATA_COUNT.0).contains(&id) {
+        if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_TAG.0).contains(&id) {
             standard_section_index[id as usize] = Some(sections.len() as u32);
         }
 
@@ -7441,6 +7537,7 @@ fn is_dynamic_export_candidate(
         object::wasm::SYM_TYPE_FUNCTION
             | object::wasm::SYM_TYPE_GLOBAL
             | object::wasm::SYM_TYPE_DATA
+            | object::wasm::SYM_TYPE_EVENT
     ) && !sym.is_undefined()
         && !sym.is_local()
         && !sym.is_hidden()
@@ -7671,10 +7768,8 @@ fn wasm_symbol_from_object(
     };
 
     let skip_name = kind == object::wasm::SYM_TYPE_SECTION
-        || (matches!(
-            kind,
-            object::wasm::SYM_TYPE_EVENT | object::wasm::SYM_TYPE_TABLE
-        ) && flags.contains(object::wasm::SYM_UNDEFINED)
+        || (kind == object::wasm::SYM_TYPE_TABLE
+            && flags.contains(object::wasm::SYM_UNDEFINED)
             && !flags.contains(object::wasm::SYM_EXPLICIT_NAME));
     if !skip_name {
         let name = symbol
@@ -7725,12 +7820,14 @@ mod tests {
             types: Vec::new(),
             function_imports: Vec::new(),
             global_imports: Vec::new(),
+            tag_imports: Vec::new(),
             live_function_imports: Vec::new(),
             live_global_imports: Vec::new(),
             memory_imports: Vec::new(),
             table_imports: Vec::new(),
             module_functions: Vec::new(),
             globals: Vec::new(),
+            tags: Vec::new(),
             exports: Vec::new(),
             function_bodies: Vec::new(),
             memories: Vec::new(),
@@ -7741,6 +7838,7 @@ mod tests {
             segment_infos: &[],
             data_relocations: Vec::new(),
             symbols: &[],
+            tag_symbol_indices: Vec::new(),
             init_funcs: &[],
             target_features: features,
             producers: Vec::new(),

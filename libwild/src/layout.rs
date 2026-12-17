@@ -1674,6 +1674,11 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
             let common_symbol = resources
                 .symbol_db
                 .merged_common_symbol(symbol_id, common_symbol);
+            // The size comes from the input file, can't be trusted.
+            common
+                .allocated(common_symbol.part_id)
+                .checked_add(common_symbol.size)
+                .context("The combined size of COMMON symbols is too large")?;
             common.allocate(common_symbol.part_id, common_symbol.size);
         }
 
@@ -2062,6 +2067,7 @@ pub(crate) struct Section {
 pub(crate) struct SortedSection {
     pub(crate) address: u64,
     pub(crate) section: Section,
+    pub(crate) is_debug_info: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2865,7 +2871,13 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
 
     let mut total_sizes: OutputSectionPartMap<u64> = output_sections.new_part_map();
     for group_state in group_states.iter() {
-        total_sizes.merge(&group_state.common.mem_sizes);
+        // Each group's sizes fit in a `u64`, but their sum might not.
+        for (part_id, &size) in group_state.common.mem_sizes.iter() {
+            let total = total_sizes.get_mut(part_id);
+            *total = total
+                .checked_add(size)
+                .context("The combined size of the output sections is too large")?;
+        }
     }
 
     // Compute and allocate the .gdb_index section size if --gdb-index is enabled.
@@ -5073,7 +5085,10 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
 
         for (i, section) in self.sections.iter().enumerate() {
             match section {
-                SectionSlot::MustLoad(..) | SectionSlot::UnloadedDebugInfo { must_load: true } => {
+                SectionSlot::MustLoad(..)
+                | SectionSlot::UnloadedDebugInfo {
+                    must_load: true, ..
+                } => {
                     queue.send_gc_unit_request::<A>(
                         self.file_id,
                         SectionGcUnit::new(object::SectionIndex(i)),
@@ -5081,7 +5096,10 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                         scope,
                     );
                 }
-                SectionSlot::Unloaded(_) | SectionSlot::UnloadedDebugInfo { must_load: false } => {
+                SectionSlot::Unloaded(_)
+                | SectionSlot::UnloadedDebugInfo {
+                    must_load: false, ..
+                } => {
                     if no_gc
                         && !(resources.symbol_db.args.emit_relocs()
                             && self
@@ -5264,10 +5282,10 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             SectionSlot::Unloaded(unloaded) | SectionSlot::MustLoad(unloaded) => {
                 self.load_section::<A>(common, queue, *unloaded, section_index, resources, scope)?;
             }
-            SectionSlot::UnloadedDebugInfo { .. } => {
+            &SectionSlot::UnloadedDebugInfo { needs_sorting, .. } => {
                 // On RISC-V, the debug info sections contain relocations to local symbols (e.g.
                 // labels).
-                self.load_debug_section::<A>(common, section_index, resources)?;
+                self.load_debug_section::<A>(common, section_index, needs_sorting, resources)?;
             }
             SectionSlot::Discard => {
                 if self.section_groups.is_discarded(section_index) {
@@ -5341,6 +5359,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 // Filled in later.
                 address: 0,
                 section,
+                is_debug_info: false,
             })
         } else {
             // Space for the section is allocated by `finalise_sizes`, once we know that the section
@@ -5408,6 +5427,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         section_index: SectionIndex,
+        needs_sorting: bool,
         resources: &'scope GraphResources<'data, '_, P>,
     ) -> Result {
         let part_id = self.section_part_id(section_index, &resources.symbol_db.section_part_ids);
@@ -5423,8 +5443,20 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         // live sections.
 
         tracing::debug!(loaded_debug_section = %self.object.section_display_name(section_index),);
+        self.sections[section_index.0] = if needs_sorting {
+            self.script_sorted_sections.push(ScriptSortedSectionDetail {
+                index: section_index.into(),
+            });
+            SectionSlot::Sorted(SortedSection {
+                // Filled in later.
+                address: 0,
+                section,
+                is_debug_info: true,
+            })
+        } else {
+            SectionSlot::LoadedDebugInfo(section)
+        };
         common.store_section_attributes(part_id, header, resources.output_sections);
-        self.sections[section_index.0] = SectionSlot::LoadedDebugInfo(section);
         self.load_relocation_section(common, section_index, resources)?;
 
         Ok(())
