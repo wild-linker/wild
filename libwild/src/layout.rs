@@ -4598,7 +4598,7 @@ pub(crate) fn check_for_undefined<A: Arch>(
     if symbol_db.args.should_error_on_unresolved_symbols() {
         resources.report_error(crate::error::Error::undefined_symbol(
             symbol_name.to_string(),
-            source_info.to_string(),
+            source_info,
             object.input.to_string(),
         ));
     } else {

@@ -1895,10 +1895,11 @@ pub(crate) trait SectionAttributes:
 
 pub(crate) struct SourceInfo(pub(crate) Option<SourceInfoDetails>);
 
-#[derive(Debug)]
-pub(crate) struct SourceInfoDetails {
-    pub(crate) path: PathBuf,
-    pub(crate) line: u64,
+/// Source location of a reference, when available from debug information.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SourceInfoDetails {
+    pub path: PathBuf,
+    pub line: u64,
 }
 
 /// An index into the exception frames for an object. Interpretation of the value is up to the

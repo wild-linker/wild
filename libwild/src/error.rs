@@ -1,3 +1,5 @@
+use crate::platform::SourceInfo;
+pub use crate::platform::SourceInfoDetails;
 use colored::Colorize as _;
 use std::fmt::Display;
 
@@ -19,10 +21,10 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// No additional details are available.
     Other,
-    /// The symbol and reference as displayed by the linker.
+    /// An undefined symbol and the location of its reference.
     UndefinedSymbol {
         symbol: String,
-        referenced_by: String,
+        referenced_by: Option<SourceInfoDetails>,
         input: String,
     },
 }
@@ -93,13 +95,17 @@ impl Error {
     }
 
     #[cold]
-    pub(crate) fn undefined_symbol(symbol: String, referenced_by: String, input: String) -> Self {
+    pub(crate) fn undefined_symbol(
+        symbol: String,
+        referenced_by: SourceInfo,
+        input: String,
+    ) -> Self {
         let message =
             format!("Undefined symbol {symbol}, referenced by {referenced_by}\n    {input}");
         Error(Box::new(vec![Diagnostic {
             kind: DiagnosticKind::UndefinedSymbol {
                 symbol,
-                referenced_by,
+                referenced_by: referenced_by.0,
                 input,
             },
             messages: vec![message],
@@ -343,7 +349,10 @@ mod tests {
         builder.add_error(Error::with_message("first"));
         let result: Result = Err(Error::undefined_symbol(
             "foo".into(),
-            "a.c:2".into(),
+            SourceInfo(Some(SourceInfoDetails {
+                path: "a.c".into(),
+                line: 2,
+            })),
             "a.o".into(),
         ));
         builder.add_error(result.context("linking").unwrap_err());
@@ -355,14 +364,33 @@ mod tests {
             diagnostics[1].kind(),
             &DiagnosticKind::UndefinedSymbol {
                 symbol: "foo".into(),
-                referenced_by: "a.c:2".into(),
+                referenced_by: Some(SourceInfoDetails {
+                    path: "a.c".into(),
+                    line: 2
+                }),
                 input: "a.o".into(),
             }
         );
         assert_eq!(diagnostics[1].messages()[1], "linking");
         assert_eq!(
             error.to_string(),
-            "first\nlinking\n  Caused by:\n    Undefined symbol foo, referenced by a.c:2\n    a.o\n"
+            "first\nlinking\n  Caused by:\n    Undefined symbol foo, referenced by \n    a.c:2\n    a.o\n"
+        );
+    }
+
+    #[test]
+    fn undefined_symbol_without_source_info() {
+        let error = Error::undefined_symbol("foo".into(), SourceInfo(None), "a.o".into());
+        assert!(matches!(
+            error.diagnostics()[0].kind(),
+            DiagnosticKind::UndefinedSymbol {
+                referenced_by: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Undefined symbol foo, referenced by \n    a.o\n"
         );
     }
 
