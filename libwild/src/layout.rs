@@ -6529,6 +6529,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
                         };
 
                         let (raw_deltas, min_margin) = A::collect_relaxation_deltas(
+                            obj.object,
                             sec_output_addr,
                             section_bytes,
                             relocs,
