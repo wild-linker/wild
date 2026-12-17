@@ -511,8 +511,10 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                 let output_offset = input_offset - existing_cum - new_cumulative_delta;
                 let p = section_output_address + output_offset;
 
-                // The alignment the assembler requested.
-                let alignment = addend.next_power_of_two();
+                // The addend is the number of padding bytes, which is the requested alignment less
+                // the size of the smallest instruction. The alignment is therefore the smallest
+                // power of two greater than the addend.
+                let alignment = (addend + 1).next_power_of_two();
                 let desired = p.next_multiple_of(alignment);
                 let actual = p + addend; // address if we kept all NOPs
 
