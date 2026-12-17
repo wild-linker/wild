@@ -6782,7 +6782,7 @@ fn compute_layout_sections<'data, P: Platform>(
         None
     };
     let mut headers_segment_active = custom_layout_without_phdrs;
-    let mut min_alloc_vaddr: Option<u64> = None;
+    let mut min_alloc_vaddr_and_file: Option<(u64, u64)> = None;
     let mut lma_offset = mem_offset;
     let mut nonalloc_mem_offsets: OutputSectionMap<u64> =
         OutputSectionMap::with_size(output_sections.num_sections());
@@ -7167,11 +7167,12 @@ fn compute_layout_sections<'data, P: Platform>(
 
                 if custom_layout_without_phdrs && !section_id.is_header::<P>() && is_alloc {
                     let sec_layout = section_layouts.get(section_id);
-                    if sec_layout.mem_size > 0 {
-                        min_alloc_vaddr = Some(
-                            min_alloc_vaddr
-                                .map_or(sec_layout.mem_offset, |m| m.min(sec_layout.mem_offset)),
-                        );
+                    if sec_layout.mem_size > 0
+                        && min_alloc_vaddr_and_file
+                            .is_none_or(|(min_vaddr, _)| sec_layout.mem_offset < min_vaddr)
+                    {
+                        min_alloc_vaddr_and_file =
+                            Some((sec_layout.mem_offset, sec_layout.file_offset as u64));
                     }
                 }
             }
@@ -7190,9 +7191,10 @@ fn compute_layout_sections<'data, P: Platform>(
     }
 
     let should_load_headers = if custom_layout_without_phdrs {
-        let header_vaddr = min_alloc_vaddr.and_then(|min_vaddr| {
+        let header_vaddr = min_alloc_vaddr_and_file.and_then(|(min_vaddr, min_file_offset)| {
             let offset_in_page = min_vaddr % alignment;
-            (offset_in_page >= sizeof_headers).then_some(min_vaddr - offset_in_page)
+            (offset_in_page >= sizeof_headers && min_file_offset == offset_in_page)
+                .then_some(min_vaddr - offset_in_page)
         });
         let mapped = header_vaddr.is_some();
         let vaddr = header_vaddr.unwrap_or(0);
