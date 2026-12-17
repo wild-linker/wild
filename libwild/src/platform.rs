@@ -684,7 +684,7 @@ pub(crate) trait Platform:
     /// folded.
     fn icf_sections<'data, A: Arch<Platform = Self>>(
         _groups: &mut [layout::GroupState<'data, Self>],
-        _symbol_db: &mut SymbolDb<'data, Self>,
+        _symbol_db: &SymbolDb<'data, Self>,
         _per_symbol_flags: &crate::value_flags::PerSymbolFlags,
         _output_sections: &OutputSections<'data, Self>,
         _merged_strings: &OutputSectionMap<crate::string_merging::MergedStringsSection<'data>>,

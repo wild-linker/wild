@@ -246,38 +246,26 @@ impl ThunkLayoutBuilder {
                 return None;
             }
 
-            let fid = symbol_db.file_id_for_symbol(definition_id);
-            if let Some(FileLayoutState::Object(obj)) = group_states
-                .get(fid.group())
-                .and_then(|g| g.files.get(fid.file()))
-            {
-                let local_idx = obj.symbol_id_range.id_to_input(definition_id);
-                if let Ok(sym) = obj.object.symbol(local_idx)
-                    && let Ok(Some(sec_idx)) = obj.object.symbol_section(sym, local_idx)
-                    && let crate::resolution::SectionSlot::IcfFolded(leader) =
-                        obj.sections[sec_idx.0]
-                {
-                    if let FileLayoutState::Object(leader_obj) =
-                        &group_states[leader.file_id.group()].files[leader.file_id.file()]
-                    {
-                        let leader_part_id = leader_obj.section_part_id(
-                            leader.section_index.into(),
-                            &symbol_db.section_part_ids,
-                        );
-                        if leader_part_id != self.primary_function_part_id {
-                            return None;
-                        }
-                        return primary_ranges[leader.file_id.group()][leader.file_id.file()];
-                    }
-                    return None;
-                }
-            }
+            let file_id = symbol_db.file_id_for_symbol(definition_id);
+            let Some(FileLayoutState::Object(obj)) = group_states
+                .get(file_id.group())
+                .and_then(|group| group.files.get(file_id.file()))
+            else {
+                return None;
+            };
+            let symbol_index = obj.symbol_id_range.id_to_input(definition_id);
+            let symbol = obj.object.symbol(symbol_index).ok()?;
+            let section_index = obj.object.symbol_section(symbol, symbol_index).ok()??;
+            let (obj, section_index) =
+                layout::section_after_folding(group_states, obj, section_index);
 
-            if symbol_db.part_id_for_symbol(definition_id) != self.primary_function_part_id {
+            if obj.section_part_id(section_index, &symbol_db.section_part_ids)
+                != self.primary_function_part_id
+            {
                 return None;
             }
 
-            primary_ranges[fid.group()][fid.file()]
+            primary_ranges[obj.file_id.group()][obj.file_id.file()]
         };
 
         // Returns true if a thunk can be skipped based on known source and definition positions.
