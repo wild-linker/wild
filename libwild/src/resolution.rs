@@ -22,7 +22,6 @@ use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
 use crate::layout_rules::SectionRuleInput;
 use crate::layout_rules::SectionRuleOutcome;
-use crate::layout_rules::SectionSort;
 use crate::linker_script::Expression;
 use crate::macho_stub_library::DefinedStubLibrary;
 use crate::output_section_id::CustomSectionDetails;
@@ -825,7 +824,7 @@ pub(crate) struct UnloadedSection {
     /// symbols. In particular, the name of the section doesn't start with a ".".
     pub(crate) start_stop_eligible: bool,
 
-    pub(crate) sort: SectionSort,
+    pub(crate) needs_sorting: bool,
 }
 
 impl UnloadedSection {
@@ -833,7 +832,7 @@ impl UnloadedSection {
         Self {
             last_frame_index: None,
             start_stop_eligible: false,
-            sort: SectionSort::None,
+            needs_sorting: false,
         }
     }
 }
@@ -854,7 +853,6 @@ pub(crate) struct ResolvedCommon<'data, P: Platform> {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptSortedSectionDetail {
     pub(crate) index: InputSectionIndex,
-    pub(crate) sort: SectionSort,
 }
 
 #[derive(Debug)]
@@ -1019,6 +1017,13 @@ fn assign_section_ids<'data, P: Platform>(
 
                 apply_init_fini_secondaries(
                     &s.init_fini_sections,
+                    s.sections.as_slice(),
+                    obj_part_ids,
+                    output_sections,
+                );
+
+                P::apply_special_section_secondaries(
+                    &s.format_specific,
                     s.sections.as_slice(),
                     obj_part_ids,
                     output_sections,
@@ -1829,12 +1834,18 @@ fn resolve_section<'data, P: Platform>(
             };
 
             unloaded_section = UnloadedSection::new();
-            if Some(output_info.section_id) != P::PARTIAL_SINGLETONS_ID {
-                let mut sort = output_info.sort;
-                if args.sort_sections_by_name() {
-                    sort = sort.max(SectionSort::ByName);
-                }
-                unloaded_section.sort = sort;
+            unloaded_section.needs_sorting = Some(output_info.section_id)
+                != P::PARTIAL_SINGLETONS_ID
+                && (output_info.sorted || args.sort_sections_by_name());
+
+            if P::is_special_section(section_name) {
+                P::record_special_section(
+                    &mut obj.format_specific,
+                    input_section_index.into(),
+                    section_name,
+                    output_info.section_id,
+                    alignment,
+                );
             }
         }
         SectionRuleOutcome::SortedSection(output_info) => {
@@ -1851,7 +1862,6 @@ fn resolve_section<'data, P: Platform>(
             must_load |= output_info.must_keep;
 
             unloaded_section = UnloadedSection::new();
-            unloaded_section.sort = output_info.sort;
         }
         SectionRuleOutcome::Discard => {
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));

@@ -1187,18 +1187,17 @@ fn write_epilogue<A: Arch<Platform = Coff>>(
 ) -> Result {
     verbose_timing_phase!("Write epilogue");
 
-    for sorted_section in &layout.script_sorted_sections {
-        let FileLayout::Object(object) = layout.file_layout(sorted_section.file_id) else {
+    for idata_section in &layout.format_specific.idata_sections {
+        let FileLayout::Object(object) = layout.file_layout(idata_section.file_id) else {
             unreachable!();
         };
 
-        if let SectionSlot::Sorted(sec) = &object.sections[sorted_section.section_index.as_usize()]
-        {
+        if let SectionSlot::Sorted(sec) = &object.sections[idata_section.section_index.as_usize()] {
             write_object_section::<A>(
                 object,
                 layout,
                 sec.section,
-                sorted_section.section_index.into(),
+                idata_section.section_index.into(),
                 buffers,
                 trace,
             )?;
@@ -1210,36 +1209,34 @@ fn write_epilogue<A: Arch<Platform = Coff>>(
 
 fn write_data_directory(layout: &CoffLayout, bytes: &mut [u8]) -> Result {
     let data_directory: &mut [object::pe::ImageDataDirectory] = slice_from_all_bytes_mut(bytes);
-    for (i, data_directory) in data_directory.iter_mut().enumerate() {
+    for (i, entry) in data_directory.iter_mut().enumerate() {
         let (mut address, mut size) = (0, 0);
         if i == object::pe::IMAGE_DIRECTORY_ENTRY_IMPORT {
-            if let Some(section) = layout
-                .output_sections
-                .init_fini_secondary(
-                    output_section_id::IDATA,
-                    coff::parse_priority_suffix(b"2").unwrap(),
-                )
-                .map(|id| layout.section_layouts.get(id))
+            if let Some(section) = coff::find_special_secondary(
+                &layout.output_sections,
+                output_section_id::IDATA,
+                coff::IdataSubsection::ImportDirectoryTable.subsection_index(),
+            )
+            .map(|id| layout.section_layouts.get(id))
             {
-                address = va_to_rva(section.mem_offset, layout).try_into()?;
+                address = u64::from(va_to_rva(section.mem_offset, layout));
                 size = section.mem_size;
             }
         } else if i == object::pe::IMAGE_DIRECTORY_ENTRY_IAT
-            && let Some(section) = layout
-                .output_sections
-                .init_fini_secondary(
-                    output_section_id::IDATA,
-                    coff::parse_priority_suffix(b"5").unwrap(),
-                )
-                .map(|id| layout.section_layouts.get(id))
+            && let Some(section) = coff::find_special_secondary(
+                &layout.output_sections,
+                output_section_id::IDATA,
+                coff::IdataSubsection::ImportAddressTable.subsection_index(),
+            )
+            .map(|id| layout.section_layouts.get(id))
         {
-            address = va_to_rva(section.mem_offset, layout).try_into()?;
+            address = u64::from(va_to_rva(section.mem_offset, layout));
             size = section.mem_size;
         }
-        data_directory
+        entry
             .virtual_address
             .set(LittleEndian, u32::try_from(address)?);
-        data_directory.size.set(LittleEndian, u32::try_from(size)?);
+        entry.size.set(LittleEndian, u32::try_from(size)?);
     }
     Ok(())
 }
