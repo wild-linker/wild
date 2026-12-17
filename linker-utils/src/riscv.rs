@@ -59,8 +59,7 @@ impl RelaxationKind {
             RelaxationKind::NoOp => {}
             RelaxationKind::ReplaceWithNop => {
                 section_bytes[offset..offset + 4].copy_from_slice(&[
-                    0x01, 0x0, // nop
-                    0x01, 0x0, // nop
+                    0x13, 0x0, 0x0, 0x0, // nop
                 ]);
             }
             RelaxationKind::CallToJal => {

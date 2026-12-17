@@ -31,6 +31,7 @@ use linker_utils::riscv::distance_fits_cjal;
 use linker_utils::riscv::distance_fits_jal;
 use linker_utils::riscv::relocation_type_from_raw;
 use object::elf::EF_RISCV_RV64ILP32;
+use object::elf::EF_RISCV_RVC;
 use object::elf::EF_RISCV_RVE;
 use object::read::elf::Sym as _;
 use std::marker::PhantomData;
@@ -360,6 +361,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     }
 
     fn collect_relaxation_deltas(
+        object: &<Self::Platform as Platform>::File<'_>,
         section_output_address: u64,
         section_bytes: &[u8],
         relocations: RelocationList<C>,
@@ -367,6 +369,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
         emit_relocs: bool,
     ) -> (Vec<(u64, u32)>, Option<u64>) {
+        let rvc = object.eflags.contains(EF_RISCV_RVC);
         match relocations {
             RelocationList::Rela(rela_list) => collect_relaxation_deltas::<C, _>(
                 section_output_address,
@@ -375,6 +378,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 existing_deltas,
                 &mut resolve_symbol,
                 emit_relocs,
+                rvc,
             ),
             RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, _>(
                 section_output_address,
@@ -383,6 +387,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 existing_deltas,
                 &mut resolve_symbol,
                 emit_relocs,
+                rvc,
             ),
         }
     }
@@ -464,7 +469,8 @@ impl crate::platform::Relaxation for Relaxation {
 ///
 /// `section_output_address` is the output address of the section being scanned. `existing_deltas`,
 /// if present, is used to skip calls that were already relaxed in a previous pass. `resolve_symbol`
-/// returns the output address and interposability of a symbol.
+/// returns the output address and interposability of a symbol. `rvc` is whether the input object
+/// permits compressed instructions.
 fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     section_output_address: u64,
     section_bytes: &[u8],
@@ -472,6 +478,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     existing_deltas: Option<&SectionRelaxDeltas>,
     mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
     emit_relocs: bool,
+    rvc: bool,
 ) -> (Vec<(u64, u32)>, Option<u64>) {
     let mut raw_deltas = Vec::new();
     let mut min_unrelaxed_margin: Option<u64> = None;
@@ -553,7 +560,8 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                         } else {
                             None
                         };
-                        if C::ADDRESS_SIZE == 4
+                        if rvc
+                            && C::ADDRESS_SIZE == 4
                             && let Some(rd) = rd
                             && rd == 1
                             && distance_fits_cjal(distance)
@@ -594,7 +602,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                         if !emit_relocs && RelaxationKind::hi20_is_zero(value) {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
-                        } else if !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
+                        } else if rvc && !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
                             if RelaxationKind::hi20_fits_clui(value) {
                                 raw_deltas.push((hi20_offset + 2, 2));
                                 new_cumulative_delta += 2;
