@@ -1528,7 +1528,7 @@ fn foreach_input(
         match command {
             Command::Arg(arg) => {
                 let spec = if let Some(lib_name) = arg.strip_prefix(b"-l") {
-                    InputSpec::Lib(Box::from(to_str(lib_name)?))
+                    InputSpec::from_library_arg(to_str(lib_name)?)
                 } else {
                     InputSpec::File(Box::from(Path::new(to_str(arg)?)))
                 };
