@@ -1,9 +1,9 @@
 use crate::bit_misc::BitExtraction;
 use crate::bit_misc::BitRange;
+use anyhow::Context as _;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fmt;
-use std::io::Cursor;
 
 macro_rules! const_or_literal {
     ($name:ident $prefix:ident $const:ident = $value:expr) => {
@@ -1226,13 +1226,21 @@ impl RelocationKindInfo {
             RelocationKind::PairSubtractionULEB128RiscV
                 | RelocationKind::PairSubtractionULEB128LoongArch
         ) {
-            let mut writer = Cursor::new([0u8; u64::BITS.div_ceil(7) as usize]);
-            let n = leb128::write::unsigned(&mut writer, value).expect("Must fit into the buffer");
+            let last = output
+                .iter()
+                .position(|byte| byte & 0x80 == 0)
+                .context("Unterminated ULEB128 at relocation")?;
+            let mut remaining = value;
+            for byte in &mut output[..last] {
+                *byte = (remaining as u8) | 0x80;
+                remaining >>= 7;
+            }
             anyhow::ensure!(
-                output.len() >= n,
-                "cannot write encoded ULEB128 value of {n} bytes"
+                remaining < 0x80,
+                "ULEB128 value {value:#x} does not fit in the {} reserved bytes",
+                last + 1
             );
-            output[..n].copy_from_slice(&writer.into_inner()[..n]);
+            output[last] = remaining as u8;
         } else {
             match self.size {
                 RelocationSize::ByteSize(byte_size) => {
