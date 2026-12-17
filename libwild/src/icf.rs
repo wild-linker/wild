@@ -312,7 +312,9 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
                 None,
             );
             visit(
-                KeyPart::PcBegin((pc_begin_symbol as i64).wrapping_add(pc_begin.addend(eh_frame))),
+                KeyPart::PcBegin(
+                    (pc_begin_symbol as i64).wrapping_add(pc_begin.addend::<A>(eh_frame)?),
+                ),
                 None,
             );
             for rel in relocations {
@@ -333,9 +335,9 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
     ) -> Result {
         let (direct_addend, indirect_addend) =
             if addend_applies_to_symbol(A::relocation_from_raw(rel.raw_type())?.kind) {
-                (rel.addend(section_data), 0)
+                (rel.addend::<A>(section_data)?, 0)
             } else {
-                (0, rel.addend(section_data))
+                (0, rel.addend::<A>(section_data)?)
             };
         let (mut target, addend) = self.classify_target(obj, rel.symbol(), direct_addend)?;
         let mut edge = None;

@@ -1829,11 +1829,15 @@ pub(crate) trait Relocation: Send + Sync + Copy + 'static {
 
     fn offset(&self) -> u64;
 
-    fn addend(&self, section_bytes: &[u8]) -> i64 {
-        self.addend_at_offset(section_bytes, self.offset())
+    fn addend<A: Arch<Platform = Self::Platform>>(&self, section_bytes: &[u8]) -> Result<i64> {
+        self.addend_at_offset::<A>(section_bytes, self.offset())
     }
 
-    fn addend_at_offset(&self, section_bytes: &[u8], offset: u64) -> i64;
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        section_bytes: &[u8],
+        offset: u64,
+    ) -> Result<i64>;
 }
 
 pub(crate) trait RelocationSequence<'data> {

@@ -159,7 +159,7 @@ fn apply_section_relocations<
         let mut value = symbol
             .st_value(LittleEndian)
             .into()
-            .wrapping_add(rel.addend(section_data) as u64);
+            .wrapping_add(rel.addend::<A>(section_data)? as u64);
 
         let Some(section_index) = object.symbol_section(symbol, sym_index)? else {
             // Ignore undefined symbols.

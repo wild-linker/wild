@@ -209,7 +209,11 @@ impl Relocation for CoffRelocation {
         self.raw.virtual_address.get(LittleEndian).into()
     }
 
-    fn addend_at_offset(&self, _section_bytes: &[u8], _offset: u64) -> i64 {
+    fn addend_at_offset<A: crate::platform::Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
         unreachable!("COFF only uses implicit addends")
     }
 }
