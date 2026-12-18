@@ -13,6 +13,7 @@ use crate::arch::Architecture;
 use crate::args::RelocationModel;
 use crate::args::elf::BuildIdOption;
 use crate::args::elf::ElfArgs;
+use crate::args::elf::IcfMode;
 use crate::args::elf::Strip;
 use crate::bail;
 use crate::comdat::ObjectSectionGroups;
@@ -813,6 +814,11 @@ fn validate_incremental_args(args: &ElfArgs) -> Result {
     );
 
     ensure!(
+        args.icf == IcfMode::None,
+        "Incremental linking requires --icf=none (default)"
+    );
+
+    ensure!(
         matches!(args.build_id, BuildIdOption::None),
         "Incremental linking requires --build-id=none"
     );
@@ -1476,7 +1482,7 @@ impl<'data> PreparedObject<'data> {
             RetainedRelocations::new(
                 object,
                 index,
-                &self.sections[index.0],
+                &self.sections,
                 &self.section_resolutions,
                 &self.relocations,
             )?
@@ -1946,7 +1952,7 @@ impl<'data> ObjectReferences<'data> {
             RetainedRelocations::new(
                 object.object,
                 index,
-                &object.sections[index.0],
+                &object.sections,
                 &object.section_resolutions,
                 &object.relocations,
             )?
@@ -1972,13 +1978,14 @@ impl<'data> RetainedRelocations<'data> {
     fn new(
         object: &File<'data, Class64>,
         index: SectionIndex,
-        slot: &SectionSlot,
+        sections: &[SectionSlot],
         resolutions: &[SectionResolution],
         relocations: &object::read::elf::RelocationSections,
     ) -> Result<Self> {
-        let frame_ranges = if matches!(slot, SectionSlot::FrameData(_)) {
+        let frame_ranges = if matches!(sections[index.0], SectionSlot::FrameData(_)) {
             Some(crate::elf_writer::retained_frame_ranges(
                 object,
+                sections,
                 resolutions,
                 index,
                 relocations,
@@ -2983,6 +2990,7 @@ impl Frames {
             let index = SectionIndex(index);
             let size = crate::elf_writer::retained_frame_ranges(
                 object.object,
+                &object.sections,
                 &object.section_resolutions,
                 index,
                 &object.relocations,
