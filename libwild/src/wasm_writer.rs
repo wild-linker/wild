@@ -1124,7 +1124,17 @@ fn convert_val_type(t: wasmparser::ValType) -> Result<wasm_encoder::ValType> {
         wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
         wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
         wasmparser::ValType::V128 => wasm_encoder::ValType::V128,
-        wasmparser::ValType::Ref(_) => bail!("reference value types are not supported yet"),
+        wasmparser::ValType::Ref(ty) => wasm_encoder::ValType::Ref(convert_ref_type(ty)?),
+    })
+}
+
+fn convert_ref_type(ty: wasmparser::RefType) -> Result<wasm_encoder::RefType> {
+    Ok(match ty {
+        wasmparser::RefType::FUNCREF => wasm_encoder::RefType::FUNCREF,
+        wasmparser::RefType::EXTERNREF => wasm_encoder::RefType::EXTERNREF,
+        wasmparser::RefType::EXNREF => wasm_encoder::RefType::EXNREF,
+        // Indices in concrete types would need to be remapped to output type indices.
+        _ => bail!("Wasm reference type {ty} is not supported yet"),
     })
 }
 
