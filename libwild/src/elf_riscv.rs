@@ -600,7 +600,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                             u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
                         let rd = (lui_word >> 7) & 0x1f;
                         let value = (output_address as i64 + addend) as u64;
-                        if !emit_relocs && RelaxationKind::hi20_is_zero(value) {
+                        if !emit_relocs && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
                         } else if rvc && !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
@@ -633,7 +633,10 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                     && let Some(info) = resolve_symbol(sym_idx)
                     && !info.is_interposable
                     && !info.is_ifunc
-                    && RelaxationKind::hi20_is_zero((info.output_address as i64 + addend) as u64)
+                    && RelaxationKind::hi20_is_zero(
+                        (info.output_address as i64 + addend) as u64,
+                        C::ADDRESS_SIZE,
+                    )
                 {
                     raw_deltas.push((lo12_offset, 0));
                 }
