@@ -4,7 +4,7 @@
 // Previously we flagged that section symbol for output and failed with "Symbol is in a section that
 // we didn't load".
 
-//#Arch:x86_64
+//#Arch:x86_64,i386
 //#Object:duplicate.s
 //#LinkArgs:-r -X
 //#RunEnabled:false
@@ -20,7 +20,7 @@
 .type first,@function
 first:
   .cfi_startproc
-  lea comdat_fn(%rip), %rax
+  call comdat_fn
   ret
   .cfi_endproc
 
