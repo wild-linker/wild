@@ -39,8 +39,11 @@ pub(crate) fn map_input(file: &File, path: &Path, prepopulate: bool) -> Result<m
 }
 
 /// `preallocate` for hosts without `fallocate`.
-pub(crate) fn preallocate_unsupported(_file: &File, _size: u64) -> Result {
-    bail!("fallocate is only supported on Linux")
+pub(crate) fn preallocate_unsupported(_file: &File, _size: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fallocate is only supported on Linux",
+    ))
 }
 
 /// `advise_huge_pages` for hosts without `MADV_HUGEPAGE`.

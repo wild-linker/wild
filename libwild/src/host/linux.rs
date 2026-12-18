@@ -15,16 +15,13 @@ pub(crate) mod fs {
 
     cfg_select! {
         target_os = "linux" => {
-            pub(crate) fn preallocate(file: &File, size: u64) -> crate::error::Result {
-                use crate::error::Context as _;
-
+            pub(crate) fn preallocate(file: &File, size: u64) -> std::io::Result<()> {
                 if size > 0 {
                     nix::fcntl::fallocate(
                         file,
                         nix::fcntl::FallocateFlags::empty(),
                         0,
-                        libc::off_t::try_from(size)
-                            .context("Output file is too large for fallocate")?,
+                        i64::try_from(size).map_err(|_| std::io::ErrorKind::FileTooLarge)?,
                     )?;
                 }
 
@@ -51,6 +48,7 @@ pub(crate) mod fs {
         Some(match fs_type {
             statfs::BTRFS_SUPER_MAGIC => FilesystemKind::Btrfs,
             statfs::MSDOS_SUPER_MAGIC => FilesystemKind::Vfat,
+            statfs::TMPFS_MAGIC => FilesystemKind::Tmpfs,
             // Note, despite the constant name, this actually applies to ext3 and ext2 as well as
             // ext4.
             statfs::EXT4_SUPER_MAGIC => FilesystemKind::Ext4,
