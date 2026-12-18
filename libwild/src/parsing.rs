@@ -44,6 +44,7 @@ pub(crate) fn process_linker_scripts<'data, P: Platform>(
             )
         })
         .collect::<Result<Vec<ProcessedLinkerScript<P>>>>()?;
+    output_sections.has_section_table |= has_section_table;
     Ok((processed_scripts, has_section_table))
 }
 

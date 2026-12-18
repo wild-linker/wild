@@ -3406,6 +3406,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 let (_, lc_stop) = loc_info.location_counters;
                 builder.emit_location_counters_up_to(lc_stop);
             }
+        } else if output_sections.has_section_table {
+            builder.emit_location_counters_up_to(builder.num_location_counters());
         }
         emit_orphans(&mut builder, Placement::BeforeStart);
 
