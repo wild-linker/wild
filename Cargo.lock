@@ -707,9 +707,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itanium-demangle"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986e2b645817bb44ad341862604b2ba6f5b921c37c61baa99bcbee01b0c346d6"
+checksum = "3c753c50f05a7632a2b453da6e345ad855ff104e1d542db5be8f211fde9f8798"
 
 [[package]]
 name = "itertools"
