@@ -3633,8 +3633,10 @@ fn setup_got_mem_and_indices<'data>(
         weak_undef_stubs
     };
     report_disallowed_unresolved_imports(layout_inputs, resolutions, symbol_db)?;
-    if symbol_db.args.unresolved_symbols == UnresolvedSymbols::Warn
-        && !symbol_db.args.import_undefined
+    if matches!(
+        symbol_db.args.unresolved_symbols,
+        UnresolvedSymbols::Warn | UnresolvedSymbols::Ignore
+    ) && !symbol_db.args.import_undefined
     {
         absorb_signature_undef_stubs(layout_inputs, resolutions, &mut weak_undef_stubs)?;
         mark_unresolved_globals_undefined(layout_inputs, resolutions);
