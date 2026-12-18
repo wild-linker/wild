@@ -1515,79 +1515,62 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             }
             let keep_referenced_locals = !resources.symbol_db.args.discard_none();
             let gc_sections = resources.symbol_db.args.should_gc_sections();
+
+            let mut process_symbol = |s: object::SymbolIndex| -> Result {
+                let local_symbol_id = state.symbol_id_range.input_to_id(s);
+
+                // relocation ref to local sym in a section that is discarded like copy
+                // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
+                // discarded. Such a symbol has no output address, so we mustn't request
+                // it or flag it for writing to the symbol table. The relocation is
+                // written against symbol 0 instead.
+                let symbol = state.object.symbol(s)?;
+                if platform::Symbol::is_local(symbol)
+                    && let Some(symbol_section) = state.object.symbol_section(symbol, s)?
+                    && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
+                {
+                    return Ok(());
+                }
+
+                // Request the definition so that its section gets
+                // loaded. We only need the symbol's value, so we deliberately don't
+                // reuse `note_relocation_symbol_reference`, which would also account
+                // for GOT / PLT entries that a relocatable object doesn't have.
+                //
+                // This must come before we flag `local_symbol_id` .
+                if gc_sections {
+                    let symbol_id = resources.symbol_db.definition(local_symbol_id);
+                    let previous_flags = resources
+                        .per_symbol_flags
+                        .get_atomic(symbol_id)
+                        .fetch_or(ValueFlags::DIRECT);
+                    if !previous_flags.has_resolution() {
+                        queue.send_symbol_request::<A>(symbol_id, resources, scope);
+                    }
+                }
+
+                if keep_referenced_locals {
+                    resources
+                        .per_symbol_flags
+                        .get_atomic(local_symbol_id)
+                        .fetch_or(ValueFlags::DIRECT);
+                }
+                Ok(())
+            };
+
             if keep_referenced_locals || gc_sections {
                 match state.relocations(section_index)? {
                     RelocationList::Rela(relocations) => {
                         for raw in relocations {
-                            let rel = ElfRela::<C>::new(*raw);
-                            let Some(s) = rel.symbol() else {
-                                continue;
-                            };
-                            let local_symbol_id = state.symbol_id_range.input_to_id(s);
-
-                            // relocation ref to local sym in a section that is discarded like copy
-                            // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
-                            // discarded. Such a symbol has no output address, so we mustn't request
-                            // it or flag it for writing to the symbol table. The relocation is
-                            // written against symbol 0 instead.
-                            let symbol = state.object.symbol(s)?;
-                            if platform::Symbol::is_local(symbol)
-                                && let Some(symbol_section) =
-                                    state.object.symbol_section(symbol, s)?
-                                && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
-                            {
-                                continue;
-                            }
-
-                            // Request the definition so that its section gets
-                            // loaded. We only need the symbol's value, so we deliberately don't
-                            // reuse `note_relocation_symbol_reference`, which would also account
-                            // for GOT / PLT entries that a relocatable object doesn't have.
-                            //
-                            // This must come before we flag `local_symbol_id` .
-                            if gc_sections {
-                                let symbol_id = resources.symbol_db.definition(local_symbol_id);
-                                let previous_flags = resources
-                                    .per_symbol_flags
-                                    .get_atomic(symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
-                                if !previous_flags.has_resolution() {
-                                    queue.send_symbol_request::<A>(symbol_id, resources, scope);
-                                }
-                            }
-
-                            if keep_referenced_locals {
-                                resources
-                                    .per_symbol_flags
-                                    .get_atomic(local_symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
+                            if let Some(s) = ElfRela::<C>::new(*raw).symbol() {
+                                process_symbol(s)?;
                             }
                         }
                     }
                     RelocationList::Rel(relocations) => {
                         for raw in relocations {
-                            let rel = ElfRel::<C>::new(*raw);
-                            let Some(s) = rel.symbol() else {
-                                continue;
-                            };
-                            let local_symbol_id = state.symbol_id_range.input_to_id(s);
-
-                            if gc_sections {
-                                let symbol_id = resources.symbol_db.definition(local_symbol_id);
-                                let previous_flags = resources
-                                    .per_symbol_flags
-                                    .get_atomic(symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
-                                if !previous_flags.has_resolution() {
-                                    queue.send_symbol_request::<A>(symbol_id, resources, scope);
-                                }
-                            }
-
-                            if keep_referenced_locals {
-                                resources
-                                    .per_symbol_flags
-                                    .get_atomic(local_symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
+                            if let Some(s) = ElfRel::<C>::new(*raw).symbol() {
+                                process_symbol(s)?;
                             }
                         }
                     }

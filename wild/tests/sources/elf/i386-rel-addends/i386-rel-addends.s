@@ -3,6 +3,11 @@
 //#Compiler:clang
 //#RunEnabled:false
 
+//#Config:absolute32:default
+//#LinkArgs:-no-pie --no-gc-sections --defsym=base=1
+//#Object:absolute32.s
+//#ExpectSectionBytes:.data=0xffffffff00000080
+
 //#Config:ctors:default
 // LLD keeps .ctors instead of reversing it into .init_array.
 //#ReferenceLinkers:bfd
