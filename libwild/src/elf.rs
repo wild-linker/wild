@@ -1813,6 +1813,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         args: &ElfArgs,
         groups: &'files mut [layout::GroupState<'data, Self>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        _output_sections: &OutputSections<'data, Self>,
     ) -> Result<LayoutExt>
     where
         'data: 'files,

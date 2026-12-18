@@ -111,6 +111,7 @@ pub(crate) struct OutputSections<'data, P: Platform> {
     custom_by_identity: HashMap<SectionIdentity<'data, P>, OutputSectionId>,
 
     init_fini_by_priority: HashMap<(OutputSectionId, u32), OutputSectionId>,
+    pub(crate) special_by_priority: HashMap<(OutputSectionId, u32), OutputSectionId>,
 
     rosegment: bool,
 
@@ -290,11 +291,13 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         let mut keyed: Vec<(u32, OutputSectionId)> = secondaries
             .iter()
             .map(|&sid| {
-                // default: put non-initfini after all initfini, and keep their relative order
+                // default: put non-ordered sections after ordered ones, and keep their relative
+                // order
                 let key_pri = match self.output_sections.secondary_order(sid) {
-                    Some(crate::output_section_id::SecondaryOrder::InitFini { priority }) => {
-                        priority
-                    }
+                    Some(
+                        SecondaryOrder::InitFini { priority }
+                        | SecondaryOrder::Special { priority },
+                    ) => priority,
                     None => u32::MAX,
                 };
                 (key_pri, sid)
@@ -783,9 +786,10 @@ impl Debug for SectionName<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecondaryOrder {
     InitFini { priority: u32 },
+    Special { priority: u32 },
 }
 
 impl<'data, P: Platform> OutputSections<'data, P> {
@@ -996,6 +1000,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
             custom_by_identity: HashMap::new(),
             output_section_indexes: Default::default(),
             init_fini_by_priority: HashMap::new(),
+            special_by_priority: HashMap::new(),
             rosegment: true,
             output_kind,
         }

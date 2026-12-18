@@ -7064,6 +7064,7 @@ impl platform::Platform for Wasm {
         _args: &Self::Args,
         groups: &'files mut [layout::GroupState<'data, Self>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        _output_sections: &crate::output_section_id::OutputSections<'data, Self>,
     ) -> crate::error::Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,

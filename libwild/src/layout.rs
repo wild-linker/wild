@@ -208,8 +208,12 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
         num_symbols: 0,
     });
 
-    let finalise_sizes_ext =
-        P::create_finalise_sizes_ext::<A>(symbol_db.args, &mut group_states, &symbol_db)?;
+    let finalise_sizes_ext = P::create_finalise_sizes_ext::<A>(
+        symbol_db.args,
+        &mut group_states,
+        &symbol_db,
+        &output_sections,
+    )?;
 
     // Compute address-independent layout metadata alongside size finalisation, address
     // assignment and metadata resolution.
@@ -541,6 +545,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &mut group_states,
         &starting_mem_offsets_by_group,
         &mut script_sorted_sections,
+        finalise_sizes_ext,
     );
 
     let mut symbol_resolutions = SymbolResolutions {
@@ -5349,7 +5354,17 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         tracing::debug!(loaded_section = %self.object.section_display_name(section_index), file = %self.input);
 
-        self.sections[section_index.0] = if unloaded.needs_sorting {
+        self.sections[section_index.0] = if unloaded.needs_sorting
+            && P::is_special_section(self.object.section_name(section_index).unwrap_or_default())
+        {
+            P::record_loaded_special_section(&mut self.format_specific, section_index.into());
+            SectionSlot::Sorted(SortedSection {
+                // Filled in later.
+                address: 0,
+                section,
+                is_debug_info: false,
+            })
+        } else if unloaded.needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
             });
@@ -7971,14 +7986,15 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
         .collect()
 }
 
-fn assign_addresses_to_sorted_sections<P: Platform>(
-    group_states: &mut [GroupState<P>],
+fn assign_addresses_to_sorted_sections<'data, P: Platform>(
+    group_states: &mut [GroupState<'data, P>],
     starting_mem_offsets_by_group: &[OutputSectionPartMap<u64>],
-    sorted_sections: &mut [InputSortedSection],
+    script_sorted_sections: &mut [InputSortedSection],
+    finalise_sizes_ext: &P::FinaliseSizesExt<'data>,
 ) {
     let mut epilogue_offsets = starting_mem_offsets_by_group.last().unwrap().clone();
 
-    for sec in sorted_sections {
+    for sec in script_sorted_sections {
         let offset = epilogue_offsets.get_mut(sec.part_id);
         *offset = sec.alignment.align_up(*offset);
 
@@ -7995,4 +8011,6 @@ fn assign_addresses_to_sorted_sections<P: Platform>(
         slot.address = *offset;
         *offset += sec.size;
     }
+
+    P::assign_special_section_addresses(group_states, &mut epilogue_offsets, finalise_sizes_ext);
 }
