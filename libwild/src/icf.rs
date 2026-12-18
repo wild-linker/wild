@@ -38,6 +38,7 @@ use crate::value_flags::PerSymbolFlags;
 use crate::value_flags::ValueFlags;
 use crate::verbose_timing_phase;
 use hashbrown::HashMap;
+use linker_utils::elf::RelocationKind;
 use linker_utils::relaxation::RelocationModifier;
 use object::LittleEndian;
 use object::read::elf::SectionHeader as _;
@@ -98,7 +99,31 @@ enum KeyPart<'data> {
         r_type: object::elf::RelocationType,
         target: RelocTarget,
         addend: i64,
+        indirect_addend: i64,
     },
+}
+
+/// Other kinds add the addend to something that belongs to the symbol, e.g. its GOT entry.
+fn addend_applies_to_symbol(kind: RelocationKind) -> bool {
+    matches!(
+        kind,
+        RelocationKind::Absolute
+            | RelocationKind::AbsoluteSet
+            | RelocationKind::AbsoluteSetWord6
+            | RelocationKind::AbsoluteAddition
+            | RelocationKind::AbsoluteAdditionWord6
+            | RelocationKind::AbsoluteSubtraction
+            | RelocationKind::AbsoluteSubtractionWord6
+            | RelocationKind::AbsoluteLowPart
+            | RelocationKind::PairSubtractionULEB128RiscV
+            | RelocationKind::PairSubtractionULEB128LoongArch
+            | RelocationKind::Relative
+            | RelocationKind::RelativeLoongArchHigh
+            | RelocationKind::RelativeRiscVLow12
+            | RelocationKind::SymRelGotBase
+            | RelocationKind::DtpOff
+            | RelocationKind::TpOff
+    )
 }
 
 /// Sections that are identical as far as we know.
@@ -232,7 +257,7 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
         visit(KeyPart::Bytes(obj.object.raw_section_data(header)?), None);
 
         obj.relocations(section_index)?.for_each(|rel| {
-            self.visit_relocation(obj, &rel, 0, visit)?;
+            self.visit_relocation::<A>(obj, &rel, 0, visit)?;
             Ok(RelocationModifier::Normal)
         })?;
 
@@ -287,21 +312,27 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
                 None,
             );
             for rel in relocations {
-                self.visit_relocation(obj, &rel, frame_start as u64, visit)?;
+                self.visit_relocation::<A>(obj, &rel, frame_start as u64, visit)?;
             }
         }
 
         Ok(())
     }
 
-    fn visit_relocation(
+    fn visit_relocation<A: Arch<Platform = Elf<C>>>(
         &self,
         obj: &ObjectLayoutState<'data, Elf<C>>,
         rel: &impl Relocation<Platform = Elf<C>>,
         base_offset: u64,
         visit: &mut impl FnMut(KeyPart<'data>, Option<u32>),
     ) -> Result {
-        let (mut target, addend) = self.classify_target(obj, rel.symbol(), rel.addend())?;
+        let (direct_addend, indirect_addend) =
+            if addend_applies_to_symbol(A::relocation_from_raw(rel.raw_type())?.kind) {
+                (rel.addend(), 0)
+            } else {
+                (0, rel.addend())
+            };
+        let (mut target, addend) = self.classify_target(obj, rel.symbol(), direct_addend)?;
         let mut edge = None;
         if let RelocTarget::Section(section_id) = target {
             let icf_idx = self.section_id_to_icf_idx[section_id.as_usize()].load(Ordering::Relaxed);
@@ -316,6 +347,7 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
                 r_type: rel.raw_type(),
                 target,
                 addend,
+                indirect_addend,
             },
             edge,
         );
