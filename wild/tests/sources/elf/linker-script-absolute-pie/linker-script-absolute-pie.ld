@@ -1,4 +1,7 @@
 abs_outside = 0x5678;
+seg_start = SEGMENT_START("text", 0x1000);
+seg_start_add = seg_start + 0;
+seg_start_align = ALIGN(seg_start, 16);
 
 ENTRY(_start)
 PHDRS {
@@ -9,6 +12,7 @@ PHDRS {
     dynamic PT_DYNAMIC;
 }
 SECTIONS {
+    pre_sec_abs = 0x1111;
     . = SIZEOF_HEADERS;
     .interp : { *(.interp) } :text :interp
     .dynsym : { *(.dynsym) } :text
@@ -21,6 +25,7 @@ SECTIONS {
         *(.text .text.*)
         absolute_value = ABSOLUTE(0x1233) + 1;
     } :text
+    mid_abs = 0x2222;
     . = ALIGN(0x1000);
     .dynamic : { *(.dynamic) } :data :dynamic
     .data : { *(.data .data.*) } :data
