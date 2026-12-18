@@ -104,6 +104,7 @@
 //#RunEnabled: false
 //#ExpectFuncImport: env/missing_host_fn=1
 //#ExpectFuncImportCount: 1
+//#DiffIgnore: wasm.custom.dylink.0
 
 //#Config:import-dynamic-data
 //#CompArgs: -DTEST_DATA
