@@ -24,5 +24,6 @@ pub(crate) enum FilesystemKind {
     /// ext2, ext3 or ext4. They share a superblock magic.
     Ext4,
     Xfs,
+    Tmpfs,
     Other,
 }
