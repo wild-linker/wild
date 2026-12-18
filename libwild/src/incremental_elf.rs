@@ -814,7 +814,7 @@ fn validate_incremental_args(args: &ElfArgs) -> Result {
 
     ensure!(
         args.icf == IcfMode::None,
-        "Incremental linking does not support --icf=all"
+        "Incremental linking requires --icf=none (default)"
     );
 
     ensure!(
