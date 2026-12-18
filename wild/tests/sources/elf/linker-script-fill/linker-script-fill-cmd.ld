@@ -8,6 +8,7 @@ SECTIONS {
     .fill2 : {
         FILL(0x11)
         *(.fill2.first)
+        *(.fill2.middle)
         FILL(0x90)
         *(.fill2.second)
     }
