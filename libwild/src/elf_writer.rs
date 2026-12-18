@@ -4616,6 +4616,12 @@ fn apply_relocation<
 
             return Ok(RelocationModifier::Normal);
         }
+        // A relaxation deleted the instruction that this relocation applies to.
+        _ if A::supports_size_reduction_relaxations()
+            && relax_deltas.is_some_and(|deltas| deltas.delta_bytes_at(rel.offset()) != 0) =>
+        {
+            return Ok(RelocationModifier::Normal);
+        }
         RelocationKind::Relative if rel.symbol().is_none() => {
             if layout.symbol_db.output_kind.is_position_independent() {
                 bail!(

@@ -11,7 +11,7 @@ pub struct RelaxDelta {
     pub input_offset: u64,
     /// Cumulative bytes deleted up to and including this entry.
     pub cumulative_deleted: u64,
-    /// Number of bytes deleted at this position.
+    /// Number of bytes deleted at this position. Zero if the instruction here was only changed.
     pub bytes_deleted: u32,
 }
 
