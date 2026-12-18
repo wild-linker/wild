@@ -492,7 +492,7 @@ fn is_eligible_section<C: ElfClass>(
     }
 
     let header = obj.object.section(section_index)?;
-    if !header.is_alloc() || header.is_no_bits() || header.is_tls() {
+    if !header.is_alloc() || header.is_writable() || header.is_no_bits() || header.is_tls() {
         return Ok(false);
     }
 
