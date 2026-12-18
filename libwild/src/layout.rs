@@ -2975,13 +2975,23 @@ impl<'data, P: Platform> GroupActivationInputs<'data, P> {
             common: CommonGroupState::new(resources.output_sections),
         };
 
+        let mut all_activated = true;
+
         for file in &mut group.files {
             let r = activate::<A>(&mut group.common, file, &mut group.queue, resources, scope)
                 .with_context(|| format!("Failed to activate {file}"));
 
             if let Err(error) = r {
                 resources.report_error(error);
+                all_activated = false;
             }
+        }
+
+        // An object that failed to activate might be only partially initialised, so it isn't safe
+        // to process work for it. We skip all pending work for this group. The reported error stops
+        // the link once the graph traversal finishes.
+        if !all_activated {
+            return;
         }
 
         group.do_pending_work::<A>(resources, scope);
