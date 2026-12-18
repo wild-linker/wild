@@ -204,7 +204,31 @@ fn compare_sections<A: Arch>(
     // We need to process relocations in order since we diff the gaps between the relocations as we
     // go. We can't do that if there might be another relocation between that we just haven't seen
     // yet.
+    let original_data = original_section.data()?;
     let mut relocations = original_section.relocations().collect_vec();
+    for (offset, rel) in &mut relocations {
+        if rel.has_implicit_addend() {
+            let start = *offset as usize;
+            let addend = match rel.size() {
+                8 => original_data
+                    .get(start..start + 1)
+                    .map(|b| i64::from(i8::from_le_bytes(b.try_into().unwrap()))),
+                16 => original_data
+                    .get(start..start + 2)
+                    .map(|b| i64::from(i16::from_le_bytes(b.try_into().unwrap()))),
+                32 => original_data
+                    .get(start..start + 4)
+                    .map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap()))),
+                64 => original_data
+                    .get(start..start + 8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap())),
+                _ => None,
+            };
+            if let Some(addend) = addend {
+                rel.set_addend(addend);
+            }
+        }
+    }
     relocations.sort_by_key(|(offset, _)| *offset);
 
     let mut relocations = relocations.into_iter().peekable();

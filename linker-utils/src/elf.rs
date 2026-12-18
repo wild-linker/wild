@@ -271,8 +271,12 @@ pub mod secnames {
     pub const RELA_SECTION_NAME: &[u8] = RELA_SECTION_NAME_STR.as_bytes();
     pub const CREL_SECTION_NAME_STR: &str = ".crel";
     pub const CREL_SECTION_NAME: &[u8] = CREL_SECTION_NAME_STR.as_bytes();
+    pub const REL_SECTION_NAME_STR: &str = ".rel";
+    pub const REL_SECTION_NAME: &[u8] = REL_SECTION_NAME_STR.as_bytes();
     pub const RELA_PLT_SECTION_NAME_STR: &str = ".rela.plt";
     pub const RELA_PLT_SECTION_NAME: &[u8] = RELA_PLT_SECTION_NAME_STR.as_bytes();
+    pub const REL_PLT_SECTION_NAME_STR: &str = ".rel.plt";
+    pub const REL_PLT_SECTION_NAME: &[u8] = REL_PLT_SECTION_NAME_STR.as_bytes();
     pub const COMMENT_SECTION_NAME_STR: &str = ".comment";
     pub const COMMENT_SECTION_NAME: &[u8] = COMMENT_SECTION_NAME_STR.as_bytes();
     pub const DYNAMIC_SECTION_NAME_STR: &str = ".dynamic";
@@ -283,6 +287,8 @@ pub mod secnames {
     pub const DYNSTR_SECTION_NAME: &[u8] = DYNSTR_SECTION_NAME_STR.as_bytes();
     pub const RELA_DYN_SECTION_NAME_STR: &str = ".rela.dyn";
     pub const RELA_DYN_SECTION_NAME: &[u8] = RELA_DYN_SECTION_NAME_STR.as_bytes();
+    pub const REL_DYN_SECTION_NAME_STR: &str = ".rel.dyn";
+    pub const REL_DYN_SECTION_NAME: &[u8] = REL_DYN_SECTION_NAME_STR.as_bytes();
     pub const RELR_DYN_SECTION_NAME_STR: &str = ".relr.dyn";
     pub const RELR_DYN_SECTION_NAME: &[u8] = RELR_DYN_SECTION_NAME_STR.as_bytes();
     pub const GCC_EXCEPT_TABLE_SECTION_NAME_STR: &str = ".gcc_except_table";
@@ -814,13 +820,21 @@ impl DynamicRelocationKind {
     }
 
     #[must_use]
-    pub fn from_i386_r_type(_r_type: object::elf::RelocationType) -> Option<Self> {
-        None
+    pub fn from_i386_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
+        let kind = match r_type {
+            object::elf::R_386_RELATIVE => DynamicRelocationKind::Relative,
+            _ => return None,
+        };
+
+        Some(kind)
     }
 
     #[must_use]
     pub fn i386_r_type(self) -> object::elf::RelocationType {
-        todo!()
+        match self {
+            DynamicRelocationKind::Relative => object::elf::R_386_RELATIVE,
+            _ => todo!(),
+        }
     }
 }
 

@@ -1452,14 +1452,14 @@ impl platform::Platform for MachO {
     ) {
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: crate::platform::Arch<Platform = Self>>(
         _prelude: &mut crate::layout::PreludeLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
         _resources: &crate::layout::GraphResources<'data, 'scope, Self>,
     ) {
     }
 
-    fn finalise_sizes_dynamic<'data>(
+    fn finalise_sizes_dynamic<'data, A: crate::platform::Arch<Platform = Self>>(
         _object: &mut crate::layout::DynamicLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
     ) -> Result {
@@ -2291,7 +2291,7 @@ impl platform::Platform for MachO {
         Ok(())
     }
 
-    fn allocate_resolution(
+    fn allocate_resolution<A: crate::platform::Arch<Platform = Self>>(
         flags: crate::value_flags::ValueFlags,
         mem_sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
         _output_kind: crate::output_kind::OutputKind,

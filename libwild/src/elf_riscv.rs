@@ -372,7 +372,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     ) -> (Vec<(u64, u32)>, Option<u64>) {
         let rvc = object.eflags.contains(EF_RISCV_RVC);
         match relocations {
-            RelocationList::Rela(rela_list) => collect_relaxation_deltas::<C, _>(
+            RelocationList::Rela(rela_list) => collect_relaxation_deltas::<C, Self, _>(
                 section_output_address,
                 section_bytes,
                 rela_list.iter().copied().map(ElfRela::new),
@@ -381,7 +381,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 emit_relocs,
                 rvc,
             ),
-            RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, _>(
+            RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, Self, _>(
                 section_output_address,
                 section_bytes,
                 crel_iter.flatten().map(ElfCrel::new),
@@ -390,6 +390,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 emit_relocs,
                 rvc,
             ),
+            RelocationList::Rel(_) => unreachable!(),
         }
     }
 
@@ -406,6 +407,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 crel_iter.flatten().map(ElfCrel::new),
                 existing_deltas,
             ),
+            RelocationList::Rel(_) => unreachable!(),
         }
     }
 
@@ -472,7 +474,11 @@ impl crate::platform::Relaxation for Relaxation {
 /// if present, is used to skip calls that were already relaxed in a previous pass. `resolve_symbol`
 /// returns the output address and interposability of a symbol. `rvc` is whether the input object
 /// permits compressed instructions.
-fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
+fn collect_relaxation_deltas<
+    C: ElfClass,
+    A: crate::platform::Arch<Platform = Elf<C>>,
+    R: Relocation<Platform = Elf<C>>,
+>(
     section_output_address: u64,
     section_bytes: &[u8],
     relocations: impl Iterator<Item = R> + Clone,
@@ -492,7 +498,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
-                let addend = rel.addend() as u64;
+                let addend = rel.addend::<A>(section_bytes).unwrap_or(0) as u64;
                 let input_offset = rel.offset();
                 if addend == 0 || existing_deltas.is_some_and(|d| d.has_delta_at(input_offset)) {
                     prev_call = None;
@@ -537,9 +543,13 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                 prev_hi20 = None;
             }
             object::elf::R_RISCV_HI20 => {
-                prev_hi20 = rel
-                    .symbol()
-                    .map(|sym_idx| (rel.offset(), sym_idx, rel.addend()));
+                prev_hi20 = rel.symbol().map(|sym_idx| {
+                    (
+                        rel.offset(),
+                        sym_idx,
+                        rel.addend::<A>(section_bytes).unwrap_or(0),
+                    )
+                });
                 prev_call = None;
             }
             object::elf::R_RISCV_RELAX => {

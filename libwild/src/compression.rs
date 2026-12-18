@@ -406,6 +406,15 @@ fn build_regular_debug_section<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
                                 let relocations = object_layout.relocations(section_index)?;
                                 match relocations {
+                                    elf::RelocationList::Rel(rel) => {
+                                        apply_debug_relocations::<C, A, elf::ElfRel<C>, _>(
+                                            object_layout,
+                                            &mut group_buf[offset..end],
+                                            section_index,
+                                            rel.iter().map(|r| Ok(elf::ElfRel::<C>::new(*r))),
+                                            layout,
+                                        )?;
+                                    }
                                     elf::RelocationList::Rela(rela) => {
                                         apply_debug_relocations::<C, A, elf::ElfRela<C>, _>(
                                             object_layout,
