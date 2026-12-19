@@ -4881,43 +4881,35 @@ const WASM32_ADDRESS_SPACE_BYTES: u64 = 1u64 << 32;
 /// Largest initial memory size.
 const WASM32_MAX_INITIAL_MEMORY_BYTES: u64 = WASM32_ADDRESS_SPACE_BYTES - wasm_page_size();
 
-fn ensure_memory_covers(
-    layout: &mut WasmLayout<'_>,
-    stack_size: u32,
-    stack_first: bool,
-    initial_heap: u64,
-    initial_memory: Option<u64>,
-    max_memory: Option<u64>,
-    no_growable_memory: bool,
-    shared_memory: bool,
-) -> Result<u64> {
-    if no_growable_memory && max_memory.is_some_and(|max| max != 0) {
+fn ensure_memory_covers(layout: &mut WasmLayout<'_>, args: &WasmArgs) -> Result<u64> {
+    let stack_size = args.z_stack_size;
+    if args.no_growable_memory && args.max_memory.is_some_and(|max| max != 0) {
         bail!("--max-memory is incompatible with --no-growable-memory");
     }
 
     let page = wasm_page_size();
     let mut bytes_needed = u64::from(layout.data_end.max(layout.memory_base));
-    if !stack_first && stack_size > 0 {
+    if !args.stack_first && stack_size > 0 {
         bytes_needed = bytes_needed.max(u64::from(stack_high_after_data(
             layout.data_end,
             stack_size,
         )?));
     }
 
-    if initial_heap != 0 {
+    if args.initial_heap != 0 {
         ensure!(
-            initial_heap.is_multiple_of(page),
+            args.initial_heap.is_multiple_of(page),
             "initial heap must be aligned to the page size ({page} bytes)"
         );
-        let heap_base = u64::from(heap_base_address(layout.data_end, stack_size, stack_first)?);
+        let heap_base = heap_base_address(layout.data_end, stack_size, args.stack_first)?;
         bytes_needed = bytes_needed
-            .max(heap_base)
-            .checked_add(initial_heap)
+            .max(u64::from(heap_base))
+            .checked_add(args.initial_heap)
             .filter(|bytes| *bytes <= WASM32_MAX_INITIAL_MEMORY_BYTES)
             .context("initial heap too large")?;
     }
 
-    if let Some(requested) = initial_memory {
+    if let Some(requested) = args.initial_memory {
         ensure!(
             requested.is_multiple_of(page),
             "initial memory must be aligned to the page size ({page} bytes)"
@@ -4943,11 +4935,11 @@ fn ensure_memory_covers(
     let initial_pages = layout.memories.iter().map(|m| m.initial).max().unwrap_or(0);
     let initial_bytes = initial_pages.saturating_mul(page);
 
-    if no_growable_memory {
+    if args.no_growable_memory {
         for memory in &mut layout.memories {
             memory.maximum = Some(memory.initial);
         }
-    } else if let Some(requested) = max_memory {
+    } else if let Some(requested) = args.max_memory {
         ensure!(
             requested.is_multiple_of(page),
             "maximum memory must be aligned to the page size ({page} bytes)"
@@ -4966,7 +4958,7 @@ fn ensure_memory_covers(
         }
     }
 
-    if shared_memory {
+    if args.shared_memory {
         for memory in &mut layout.memories {
             memory.shared = true;
             // Shared memories must declare a maximum. Default to the final initial size.
@@ -5915,10 +5907,6 @@ where
         .any(|input| !input.memory_imports.is_empty() || !input.memories.is_empty());
     let stack_size = symbol_db.args.z_stack_size;
     let stack_first = symbol_db.args.stack_first;
-    let initial_heap = symbol_db.args.initial_heap;
-    let initial_memory = symbol_db.args.initial_memory;
-    let max_memory = symbol_db.args.max_memory;
-    let no_growable_memory = symbol_db.args.no_growable_memory;
     let shared_memory = symbol_db.args.shared_memory;
     let import_memory = symbol_db.args.memory_import();
     let export_memory = &symbol_db.args.export_memory;
@@ -6112,16 +6100,7 @@ where
         }
 
         layout.data_end = memory_cursor;
-        let initial_pages = ensure_memory_covers(
-            &mut layout,
-            stack_size,
-            stack_first,
-            initial_heap,
-            initial_memory,
-            max_memory,
-            no_growable_memory,
-            shared_memory,
-        )?;
+        let initial_pages = ensure_memory_covers(&mut layout, symbol_db.args)?;
         // wasm-ld only defines `__heap_end` when linear memory exists (end of `memory.initial`).
         // Executables always have at least one linear memory (inserted above if absent).
         let heap_end = Some(heap_end_from_initial_pages(initial_pages)?);
@@ -8104,33 +8083,15 @@ mod tests {
             ..Default::default()
         };
 
-        let pages = ensure_memory_covers(
-            &mut layout,
-            DEFAULT_STACK_SIZE,
-            true,
-            0,
-            None,
-            None,
-            false,
-            false,
-        )
-        .unwrap();
+        let mut args = WasmArgs::default();
+        let pages = ensure_memory_covers(&mut layout, &args).unwrap();
         assert_eq!(pages, 1);
         assert_eq!(layout.memories[0].initial, 1);
         assert_eq!(layout.memories[0].maximum, None);
         assert!(!layout.memories[0].shared);
 
-        let pages = ensure_memory_covers(
-            &mut layout,
-            DEFAULT_STACK_SIZE,
-            false,
-            0,
-            None,
-            None,
-            false,
-            false,
-        )
-        .unwrap();
+        args.stack_first = false;
+        let pages = ensure_memory_covers(&mut layout, &args).unwrap();
         let expected_pages = (u64::from(data_end) + u64::from(DEFAULT_STACK_SIZE))
             .div_ceil(wasm_page_size())
             .max(1);
