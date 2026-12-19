@@ -26,6 +26,12 @@
 //#LinkArgs:--shared --soname=symbol-versions.so --version-script=./symbol-versions-script.map
 //#CompArgs:-fPIE
 
+//#Config:multiple-parents:verdef
+// LLD only accepts a single parent per version.
+//#ReferenceLinkers:bfd
+//#LinkArgs:--shared --version-script=./multiple-parents.map
+//#CompArgs:-fPIE
+
 //#Config:verdef-lto:verdef
 // LLD does not support GCC LTO plugins.
 //#ReferenceLinkers:bfd
