@@ -6,21 +6,28 @@ use crate::bail;
 use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
+use crate::input_data::FileId;
 use crate::input_data::PRELUDE_FILE_ID;
 use crate::layout;
 use crate::layout_rules::SectionKind;
 use crate::layout_rules::SectionRule;
 use crate::layout_rules::SectionRuleOutcome;
+use crate::output_kind::OutputKind;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionName;
+use crate::output_section_part_map::OutputSectionPartMap;
+use crate::parsing::SymbolPlacement;
 use crate::part_id::PartId;
 use crate::platform;
 use crate::platform::Args as _;
 use crate::platform::Symbol as _;
+use crate::resolution::SectionSlot;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
+use crate::symbol_db::SymbolIdRange;
+use crate::symbol_db::Visibility;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm_writer::DebugSectionGroup;
@@ -57,9 +64,12 @@ use wasmparser::GlobalType;
 use wasmparser::ImportSectionReader;
 use wasmparser::MemorySectionReader;
 use wasmparser::MemoryType;
+use wasmparser::TableType;
 use wasmparser::TagSectionReader;
+use wasmparser::TagType;
 use wasmparser::TypeRef;
 use wasmparser::TypeSectionReader;
+use wasmparser::ValType;
 
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct Wasm;
@@ -67,7 +77,7 @@ pub(crate) struct Wasm;
 pub(crate) fn link_for_arch<'data, F: FileSystem>(
     linker: &'data crate::Linker<F>,
     args: &'data WasmArgs,
-) -> crate::error::Result<crate::LinkerOutput<'data>> {
+) -> Result<crate::LinkerOutput<'data>> {
     if !(cfg!(feature = "wasm")) {
         bail!(
             "Wasm support isn't included in this build. Rebuild with `--features wasm` to enable it."
@@ -346,7 +356,7 @@ pub(crate) struct WasmGlobalImport<'data> {
 pub(crate) struct WasmTagImport<'data> {
     pub(crate) module: &'data str,
     pub(crate) name: &'data str,
-    pub(crate) ty: wasmparser::TagType,
+    pub(crate) ty: TagType,
 }
 
 /// A global defined inside the module (not imported).
@@ -547,17 +557,13 @@ macro_rules! wasm_section_reader {
 impl<'data> File<'data> {
     fn custom_sections<'a>(
         &'a self,
-        slots: &'a [crate::resolution::SectionSlot],
+        slots: &'a [SectionSlot],
     ) -> impl Iterator<Item = CustomSectionInput<'data>> + 'a {
         self.sections
             .iter()
             .zip(slots.iter())
             .filter_map(|(header, slot)| {
-                if !matches!(
-                    slot,
-                    crate::resolution::SectionSlot::Unloaded(_)
-                        | crate::resolution::SectionSlot::MustLoad(_)
-                ) {
+                if !matches!(slot, SectionSlot::Unloaded(_) | SectionSlot::MustLoad(_)) {
                     return None;
                 }
                 let (name, data) = header.custom_name_and_data(self.data)?;
@@ -726,14 +732,11 @@ impl<'data> File<'data> {
 impl<'data> platform::ObjectFile<'data> for File<'data> {
     type Platform = Wasm;
 
-    fn parse_bytes(input: &'data [u8], _is_dynamic: bool) -> crate::error::Result<Self> {
+    fn parse_bytes(input: &'data [u8], _is_dynamic: bool) -> Result<Self> {
         parse_wasm_module(input).context("failed to parse Wasm object file")
     }
 
-    fn parse(
-        input: &crate::input_data::InputBytes<'data>,
-        _args: &<Self::Platform as platform::Platform>::Args,
-    ) -> crate::error::Result<Self> {
+    fn parse(input: &crate::input_data::InputBytes<'data>, _args: &WasmArgs) -> Result<Self> {
         Self::parse_bytes(input.data, false)
     }
 
@@ -745,26 +748,17 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         self.symbols.iter()
     }
 
-    fn symbol(
-        &self,
-        index: object::SymbolIndex,
-    ) -> crate::error::Result<&<Self::Platform as platform::Platform>::SymtabEntry> {
+    fn symbol(&self, index: object::SymbolIndex) -> Result<&WasmSymbol> {
         self.symbols
             .get(index.0)
             .with_context(|| format!("wasm symbol index {} out of range", index.0))
     }
 
-    fn section_size(
-        &self,
-        header: &<Self::Platform as platform::Platform>::SectionHeader,
-    ) -> crate::error::Result<u64> {
+    fn section_size(&self, header: &SectionHeader) -> Result<u64> {
         Ok(header.payload_range.len() as u64)
     }
 
-    fn symbol_name(
-        &self,
-        symbol: &<Self::Platform as platform::Platform>::SymtabEntry,
-    ) -> crate::error::Result<&'data [u8]> {
+    fn symbol_name(&self, symbol: &WasmSymbol) -> Result<&'data [u8]> {
         if !symbol.has_name() {
             return Ok(&[]);
         }
@@ -775,9 +769,9 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
 
     fn symbol_offset_in_section(
         &self,
-        symbol: &<Self::Platform as platform::Platform>::SymtabEntry,
+        symbol: &WasmSymbol,
         _section_index: object::SectionIndex,
-    ) -> crate::error::Result<u64> {
+    ) -> Result<u64> {
         Ok(match symbol.kind {
             wasm::SYM_TYPE_DATA => u64::from(symbol.offset),
             _ => 0,
@@ -788,40 +782,24 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         self.sections.len()
     }
 
-    fn section_iter<'a>(&'a self) -> <Self::Platform as platform::Platform>::SectionIterator<'a> {
+    fn section_iter<'a>(&'a self) -> core::slice::Iter<'a, SectionHeader> {
         self.sections.iter()
     }
 
-    fn enumerate_sections(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            object::SectionIndex,
-            &<Self::Platform as platform::Platform>::SectionHeader,
-        ),
-    > {
+    fn enumerate_sections(&self) -> impl Iterator<Item = (object::SectionIndex, &SectionHeader)> {
         self.sections
             .iter()
             .enumerate()
             .map(|(i, section)| (object::SectionIndex(i), section))
     }
 
-    fn section(
-        &self,
-        index: object::SectionIndex,
-    ) -> crate::error::Result<&<Self::Platform as platform::Platform>::SectionHeader> {
+    fn section(&self, index: object::SectionIndex) -> Result<&SectionHeader> {
         self.sections
             .get(index.0)
             .with_context(|| format!("wasm section index {} out of range", index.0))
     }
 
-    fn section_by_name(
-        &self,
-        name: &str,
-    ) -> Option<(
-        object::SectionIndex,
-        &<Self::Platform as platform::Platform>::SectionHeader,
-    )> {
+    fn section_by_name(&self, name: &str) -> Option<(object::SectionIndex, &SectionHeader)> {
         let needle = name.as_bytes();
         self.sections
             .iter()
@@ -832,13 +810,13 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
 
     fn symbol_section(
         &self,
-        _symbol: &<Self::Platform as platform::Platform>::SymtabEntry,
+        _symbol: &WasmSymbol,
         _index: object::SymbolIndex,
-    ) -> crate::error::Result<Option<object::SectionIndex>> {
+    ) -> Result<Option<object::SectionIndex>> {
         Ok(None)
     }
 
-    fn section_name(&self, index: object::SectionIndex) -> crate::error::Result<&'data [u8]> {
+    fn section_name(&self, index: object::SectionIndex) -> Result<&'data [u8]> {
         let header = self
             .sections
             .get(index.0)
@@ -848,18 +826,15 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
             .with_context(|| format!("unknown wasm section id {}", header.id))
     }
 
-    fn raw_section_data(
-        &self,
-        section: &<Self::Platform as platform::Platform>::SectionHeader,
-    ) -> crate::error::Result<&'data [u8]> {
+    fn raw_section_data(&self, section: &SectionHeader) -> Result<&'data [u8]> {
         Ok(&self.data[section.payload_range_usize()])
     }
 
     fn relocations(
         &self,
         index: object::SectionIndex,
-        _relocations: &<Self::Platform as platform::Platform>::RelocationSections,
-    ) -> crate::error::Result<<Self::Platform as platform::Platform>::RelocationList<'data>> {
+        _relocations: &(),
+    ) -> Result<RelocationList<'data>> {
         let target = u32::try_from(index.0).unwrap_or(u32::MAX);
         let entries = decode_relocs_for(self, Some(target));
         Ok(RelocationList {
@@ -868,33 +843,29 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         })
     }
 
-    fn section_display_name(&self, index: object::SectionIndex) -> std::borrow::Cow<'data, str> {
+    fn section_display_name(&self, index: object::SectionIndex) -> Cow<'data, str> {
         self.section_name(index).map_or_else(
             |_| format!("<index {}>", index.0).into(),
             String::from_utf8_lossy,
         )
     }
 
-    fn get_version_names(
-        &self,
-    ) -> crate::error::Result<<Self::Platform as platform::Platform>::VersionNames<'data>> {
+    fn get_version_names(&self) -> Result<()> {
         Ok(())
     }
 
     fn get_symbol_name_and_version(
         &self,
-        symbol: &<Self::Platform as platform::Platform>::SymtabEntry,
+        symbol: &WasmSymbol,
         _local_index: usize,
-        _version_names: &<Self::Platform as platform::Platform>::VersionNames<'data>,
-    ) -> crate::error::Result<<Self::Platform as platform::Platform>::RawSymbolName<'data>> {
+        _version_names: &(),
+    ) -> Result<RawSymbolName<'data>> {
         Ok(RawSymbolName {
             name: self.symbol_name(symbol)?,
         })
     }
 
-    fn verneed_table(
-        &self,
-    ) -> crate::error::Result<<Self::Platform as platform::Platform>::VerneedTable<'data>> {
+    fn verneed_table(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -944,11 +915,11 @@ impl platform::Symbol for WasmSymbol {
         self.flags.binding() == wasm::SYM_BINDING_WEAK
     }
 
-    fn visibility(&self) -> crate::symbol_db::Visibility {
+    fn visibility(&self) -> Visibility {
         if self.is_hidden() {
-            crate::symbol_db::Visibility::Hidden
+            Visibility::Hidden
         } else {
-            crate::symbol_db::Visibility::Default
+            Visibility::Default
         }
     }
 
@@ -1123,7 +1094,7 @@ impl<'data> platform::RelocationList<'data> for RelocationList<'data> {
 
 #[derive(Debug, Default)]
 pub(crate) struct WasmLayout<'data> {
-    pub(crate) output_types: Vec<wasmparser::FuncType>,
+    pub(crate) output_types: Vec<FuncType>,
     pub(crate) imports: Vec<OutputImport<'data>>,
     pub(crate) function_type_indices: Vec<u32>,
     pub(crate) globals: Vec<OutputGlobal<'data>>,
@@ -1131,7 +1102,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) exports: Vec<OutputExport<'data>>,
     pub(crate) function_bodies: Vec<WasmFunctionBody<'data>>,
     pub(crate) memories: Vec<MemoryType>,
-    pub(crate) tables: Vec<wasmparser::TableType>,
+    pub(crate) tables: Vec<TableType>,
     pub(crate) element_functions: Vec<u32>,
     pub(crate) function_table_slots: Vec<u32>,
     pub(crate) memory_base: u32,
@@ -1196,7 +1167,7 @@ pub(crate) struct WasmNameInputs<'data> {
 /// One `target_features` entry together with the input file that declared it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WasmInputTargetFeature<'data> {
-    pub(crate) file_id: crate::input_data::FileId,
+    pub(crate) file_id: FileId,
     pub(crate) feature: wasm::TargetFeature<'data>,
 }
 
@@ -1245,13 +1216,10 @@ pub(crate) fn wasm_symbol_name_str<'data>(
 /// Collect used / disallowed `target_features` entries.
 pub(crate) fn collect_target_feature_sets<'data>(
     entries: &[WasmInputTargetFeature<'data>],
-) -> Result<(
-    HashSet<&'data str>,
-    HashMap<&'data str, crate::input_data::FileId>,
-)> {
+) -> Result<(HashSet<&'data str>, HashMap<&'data str, FileId>)> {
     let mut used: HashSet<&'data str> = HashSet::new();
     // First file that disallowed each feature.
-    let mut disallowed: HashMap<&'data str, crate::input_data::FileId> = HashMap::new();
+    let mut disallowed: HashMap<&'data str, FileId> = HashMap::new();
 
     for &WasmInputTargetFeature { file_id, feature } in entries {
         match feature.prefix {
@@ -1315,10 +1283,7 @@ fn validate_shared_memory_features(
 }
 
 impl<'data> WasmLayout<'data> {
-    fn add_section_sizes_to(
-        &self,
-        sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
-    ) {
+    fn add_section_sizes_to(&self, sizes: &mut OutputSectionPartMap<u64>) {
         self.encoded_metadata.add_sizes_to(sizes);
         if self.code_section_size > 0 {
             sizes.increment(part_id::WASM_CODE, self.code_section_size);
@@ -2136,8 +2101,8 @@ pub(crate) enum WasmGcUnit {
 
 #[derive(Debug, Default)]
 pub(crate) struct WasmObjectLayout<'data> {
-    pub(crate) symbol_id_range: crate::symbol_db::SymbolIdRange,
-    pub(crate) file_id: crate::input_data::FileId,
+    pub(crate) symbol_id_range: SymbolIdRange,
+    pub(crate) file_id: FileId,
     gc_defined_functions: Vec<bool>,
     gc_defined_globals: Vec<bool>,
     gc_data_segments: Vec<bool>,
@@ -2342,17 +2307,17 @@ fn wasm_gc_unit_for_symbol(file: &File<'_>, symbol: &WasmSymbol) -> Option<WasmG
 struct WasmObjectLayoutInput<'data> {
     /// Input module bytes.
     data: &'data [u8],
-    types: Vec<wasmparser::FuncType>,
+    types: Vec<FuncType>,
     function_imports: Vec<WasmFunctionImport<'data>>,
     global_imports: Vec<WasmGlobalImport<'data>>,
     tag_imports: Vec<WasmTagImport<'data>>,
     live_function_imports: Vec<bool>,
     live_global_imports: Vec<bool>,
     memory_imports: Vec<MemoryType>,
-    table_imports: Vec<wasmparser::TableType>,
+    table_imports: Vec<TableType>,
     module_functions: Vec<u32>,
     globals: Vec<OutputGlobal<'data>>,
-    tags: Vec<wasmparser::TagType>,
+    tags: Vec<TagType>,
     exports: Vec<OutputExport<'data>>,
     function_bodies: Vec<WasmFunctionBody<'data>>,
     memories: Vec<MemoryType>,
@@ -2367,8 +2332,8 @@ struct WasmObjectLayoutInput<'data> {
     init_funcs: &'data [wasm::InitFunc],
     target_features: &'data [wasm::TargetFeature<'data>],
     producers: Vec<WasmProducer<'data>>,
-    symbol_id_range: crate::symbol_db::SymbolIdRange,
-    file_id: crate::input_data::FileId,
+    symbol_id_range: SymbolIdRange,
+    file_id: FileId,
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
     custom_sections: Vec<CustomSectionInput<'data>>,
@@ -2384,7 +2349,7 @@ struct WasmObjectIndexBases {
 impl<'data> WasmObjectLayoutInput<'data> {
     fn from_file(
         file: &'data File<'data>,
-        section_slots: &[crate::resolution::SectionSlot],
+        section_slots: &[SectionSlot],
         layout: &WasmObjectLayout<'data>,
         decoded: Option<DecodedCodeData<'data>>,
     ) -> Result<Self> {
@@ -3076,8 +3041,8 @@ fn collect_shared_unresolved_imports<'data>(
 /// (`sym.index`), not symbol-table order.
 fn resolve_cross_object_imports<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
-    symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<Vec<ObjectImportResolutions>> {
     timing_phase!("Resolve Wasm cross-object imports");
 
@@ -3117,8 +3082,8 @@ fn resolve_import_symbols<'data>(
     import_names: impl ExactSizeIterator<Item = &'data str>,
     input: &WasmObjectLayoutInput<'data>,
     all_inputs: &[WasmObjectLayoutInput<'data>],
-    symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<Vec<ImportResolution>> {
     let import_count = import_names.len();
     ensure!(u32::try_from(import_count).is_ok(), "too many Wasm imports");
@@ -3167,8 +3132,8 @@ fn resolve_one_import<'data>(
     import_live: bool,
     input: &WasmObjectLayoutInput<'data>,
     all_inputs: &[WasmObjectLayoutInput<'data>],
-    symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    symbol_db: &SymbolDb<'data, Wasm>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<ImportResolution> {
     let symbol_id = input.symbol_id_range.offset_to_id(sym_offset);
     let sym = &input.symbols[sym_offset];
@@ -3287,7 +3252,7 @@ fn resolve_one_import<'data>(
 }
 
 /// Type of a tag in the object's combined imported + defined tag index space.
-fn tag_type(input: &WasmObjectLayoutInput<'_>, index: u32) -> Result<wasmparser::TagType> {
+fn tag_type(input: &WasmObjectLayoutInput<'_>, index: u32) -> Result<TagType> {
     let index = index as usize;
     if let Some(import) = input.tag_imports.get(index) {
         Ok(import.ty)
@@ -3310,7 +3275,7 @@ fn is_called_directly(input: &WasmObjectLayoutInput<'_>, sym_offset: usize) -> b
 #[cold]
 fn type_mismatch_error(
     kind: &str,
-    symbol_id: crate::symbol_db::SymbolId,
+    symbol_id: SymbolId,
     def_input: &WasmObjectLayoutInput<'_>,
     def_ty: &dyn std::fmt::Display,
     input: &WasmObjectLayoutInput<'_>,
@@ -3341,12 +3306,12 @@ impl std::fmt::Display for DisplayGlobalType {
 }
 
 fn linker_defined_from_prelude_def(
-    def_id: crate::symbol_db::SymbolId,
+    def_id: SymbolId,
     expected_kind: wasm::SymbolKind,
     symbol_db: &SymbolDb<'_, Wasm>,
 ) -> Option<ImportResolution> {
     let def_info = symbol_db.prelude_symbol_def(def_id)?;
-    let crate::parsing::SymbolPlacement::PlatformSpecific(known) = &def_info.placement else {
+    let SymbolPlacement::PlatformSpecific(known) = &def_info.placement else {
         return None;
     };
     known
@@ -3397,7 +3362,7 @@ impl LinkerSymbolNeeds {
 /// Synthetic `unreachable` function for an unresolved function import.
 #[derive(Debug, Clone)]
 struct WeakUndefFunctionStub {
-    ty: wasmparser::FuncType,
+    ty: FuncType,
     function_index: u32,
     name: Option<&'static str>,
 }
@@ -3527,7 +3492,7 @@ fn setup_got_mem_and_indices<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     resolutions: &mut [ObjectImportResolutions],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
     has_init_funcs: bool,
     dynamic_data_count: u32,
     force_data_count: u32,
@@ -3697,7 +3662,7 @@ fn absorb_signature_undef_stubs<'data>(
     resolutions: &mut [ObjectImportResolutions],
     stubs: &mut Vec<WeakUndefFunctionStub>,
 ) -> Result<()> {
-    let mut type_to_stub: HashMap<wasmparser::FuncType, u32> = HashMap::new();
+    let mut type_to_stub: HashMap<FuncType, u32> = HashMap::new();
     for (input, res) in inputs.iter().zip(resolutions.iter_mut()) {
         let explicit =
             explicit_import_flags(input, wasm::SYM_TYPE_FUNCTION, input.function_imports.len());
@@ -3766,7 +3731,7 @@ fn resolve_got_mem_def(
     def_id: SymbolId,
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<GotMemDef> {
     let def_file_id = symbol_db.file_id_for_symbol(def_id);
     if let Some(&def_obj_idx) = file_id_to_index.get(&def_file_id) {
@@ -3789,7 +3754,7 @@ fn resolve_got_mem_def(
 
     // Linker-defined data live on the prelude file, not in `layout_inputs`.
     if let Some(def_info) = symbol_db.prelude_symbol_def(def_id)
-        && let crate::parsing::SymbolPlacement::PlatformSpecific(known) = def_info.placement
+        && let SymbolPlacement::PlatformSpecific(known) = def_info.placement
         && matches!(
             known,
             WasmLinkerSymbol::DataEnd
@@ -3958,7 +3923,7 @@ fn scan_object_layout_relocations(
 fn scan_layout_relocations(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<LayoutRelocScan> {
     timing_phase!("Scan Wasm layout relocations");
 
@@ -4051,7 +4016,7 @@ fn fill_function_symbol_redirects(
     object_index_maps: &mut [WasmObjectIndexMap],
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) {
     for (obj_idx, input) in layout_inputs.iter().enumerate() {
         let mut redirects = vec![None; input.symbols.len()];
@@ -4400,7 +4365,7 @@ fn merge_live_output_types(
         merger.add(&FuncType::new([], []))?;
     }
     if indices.init_tls_func.is_some() {
-        merger.add(&FuncType::new([wasmparser::ValType::I32], []))?;
+        merger.add(&FuncType::new([ValType::I32], []))?;
     }
     if indices.init_memory_func.is_some() {
         merger.add(&FuncType::new([], []))?;
@@ -4570,7 +4535,7 @@ fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<
 fn function_type_for_symbol<'a>(
     input: &'a WasmObjectLayoutInput<'_>,
     sym: &WasmSymbol,
-) -> Result<&'a wasmparser::FuncType> {
+) -> Result<&'a FuncType> {
     let sym_index = sym.index as usize;
     let n_imports = input.function_imports.len();
     let type_index = if sym_index < n_imports {
@@ -4633,7 +4598,7 @@ fn i32_global<'data>(
 ) -> OutputGlobal<'data> {
     OutputGlobal {
         ty: GlobalType {
-            content_type: wasmparser::ValType::I32,
+            content_type: ValType::I32,
             mutable,
             shared: false,
         },
@@ -4763,7 +4728,7 @@ fn emit_linker_defined_functions(
                 let tls_base_global = indices
                     .tls_base_global
                     .context("shared-memory TLS is missing __tls_base")?;
-                let init_tls_ty = FuncType::new([wasmparser::ValType::I32], []);
+                let init_tls_ty = FuncType::new([ValType::I32], []);
                 type_indices.push(merged_type_index(&layout.output_types, &init_tls_ty)?);
                 bodies.push(linker_function_body(encode_init_tls_body(
                     tls_base_global,
@@ -5169,7 +5134,7 @@ fn lookup_defined_object_symbol<'a, 'data>(
     name: &[u8],
     layout_inputs: &'a [WasmObjectLayoutInput<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Option<DefinedObjectSymbol<'a>> {
     let symbol_id = symbol_db.get_unversioned(&UnversionedSymbolName::prehashed(name))?;
     let def_id = symbol_db.definition(symbol_id);
@@ -5191,7 +5156,7 @@ fn resolve_entry_function<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     object_index_maps: &[WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
 ) -> Result<Option<OutputExport<'data>>> {
     let Some(entry_name_bytes) = symbol_db.entry_symbol_name() else {
         return Ok(None);
@@ -5259,7 +5224,7 @@ struct TagTarget {
 fn resolve_tags<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_indices: &HashMap<crate::input_data::FileId, usize>,
+    file_indices: &HashMap<FileId, usize>,
 ) -> Result<Vec<Vec<TagTarget>>> {
     let mut targets = inputs
         .iter()
@@ -5315,10 +5280,10 @@ fn layout_tags<'data>(
     inputs: &[WasmObjectLayoutInput<'data>],
     maps: &mut [WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_indices: &HashMap<crate::input_data::FileId, usize>,
+    file_indices: &HashMap<FileId, usize>,
 ) -> Result<(Vec<wasm_encoder::TagType>, Vec<OutputImport<'data>>)> {
     timing_phase!("Build per-object Wasm tag maps");
-    let convert_tag_ty = |obj: usize, ty: wasmparser::TagType| -> Result<wasm_encoder::TagType> {
+    let convert_tag_ty = |obj: usize, ty: TagType| -> Result<wasm_encoder::TagType> {
         Ok(wasm_encoder::TagType {
             kind: wasm_encoder::TagKind::Exception,
             func_type_idx: remap_wasm_index(&maps[obj].type_indices, ty.func_type_idx, "tag type")?,
@@ -5427,7 +5392,7 @@ fn ensure_force_exports<'data>(
     object_index_maps: &[WasmObjectIndexMap],
     symbol_db: &SymbolDb<'data, Wasm>,
     indices: &LinkerDefinedIndices,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
     dynamic_data: &[DynamicExport<'data>],
     force_data: &[DynamicExport<'data>],
 ) -> Result<()> {
@@ -5620,7 +5585,7 @@ fn collect_dynamic_exports<'data>(
 fn collect_force_data_exports<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
     dynamic_exports: &DynamicExports<'data>,
 ) -> Result<Vec<DynamicExport<'data>>> {
     let mut exports = Vec::new();
@@ -5719,7 +5684,7 @@ fn ensure_dynamic_exports<'data>(
 
 fn build_output_module_layout<'data, 'files>(
     groups: &'files mut [layout::GroupState<'data, Wasm>],
-    symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
+    symbol_db: &SymbolDb<'data, Wasm>,
 ) -> Result<WasmLayout<'data>>
 where
     'data: 'files,
@@ -5784,7 +5749,7 @@ where
         validate_shared_memory_features(&target_features, symbol_db)?;
     }
 
-    let file_id_to_index: HashMap<crate::input_data::FileId, usize> = layout_inputs
+    let file_id_to_index: HashMap<FileId, usize> = layout_inputs
         .iter()
         .enumerate()
         .map(|(i, input)| (input.file_id, i))
@@ -6302,7 +6267,7 @@ fn finalize_indirect_function_table(
     } else {
         Some(initial)
     };
-    let table = wasmparser::TableType {
+    let table = TableType {
         element_type: wasmparser::RefType::FUNCREF,
         initial,
         maximum,
@@ -6629,7 +6594,7 @@ fn compute_data_addresses(
     segment_places_by_object: &[Vec<SegmentPlace>],
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
-    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    file_id_to_index: &HashMap<FileId, usize>,
     memory: &MemoryLayout,
 ) -> Result {
     object_index_maps
@@ -6661,8 +6626,7 @@ fn compute_data_addresses(
                 }
 
                 if let Some(def_info) = symbol_db.prelude_symbol_def(def_id)
-                    && let crate::parsing::SymbolPlacement::PlatformSpecific(known) =
-                        &def_info.placement
+                    && let SymbolPlacement::PlatformSpecific(known) = &def_info.placement
                     && let Some(address) = known.data_address(memory)?
                 {
                     data_addresses[sym_idx] = WasmDataAddress::Placed(address);
@@ -6793,8 +6757,8 @@ impl platform::Platform for Wasm {
 
     fn write_output_file<'data, A: platform::Arch<Platform = Self>, F: FileSystem>(
         output: &crate::file_writer::Output<F>,
-        layout: &crate::layout::Layout<'data, Self>,
-    ) -> crate::error::Result<F::Output> {
+        layout: &layout::Layout<'data, Self>,
+    ) -> Result<F::Output> {
         output.write(layout, crate::wasm_writer::write::<A>)
     }
 
@@ -6802,10 +6766,7 @@ impl platform::Platform for Wasm {
         &SECTION_DEFINITIONS
     }
 
-    fn finalise_group_layout(
-        _memory_offsets: &crate::output_section_part_map::OutputSectionPartMap<u64>,
-    ) -> Self::GroupLayoutExt {
-    }
+    fn finalise_group_layout(_memory_offsets: &OutputSectionPartMap<u64>) -> Self::GroupLayoutExt {}
 
     fn layout_resources_ext<'data>(
         _groups: &[crate::grouping::Group<'data, Self>],
@@ -6816,17 +6777,17 @@ impl platform::Platform for Wasm {
         object: &Self::File<'data>,
         symbol: &Self::SymtabEntry,
         _symbol_index: object::SymbolIndex,
-    ) -> crate::error::Result<Option<Self::GcUnit>> {
+    ) -> Result<Option<Self::GcUnit>> {
         Ok(wasm_gc_unit_for_symbol(object, symbol))
     }
 
     fn activate_object_gc<'data, 'scope, A: platform::Arch<Platform = Self>>(
-        object: &mut crate::layout::ObjectLayoutState<'data, Self>,
-        _common: &mut crate::layout::CommonGroupState<'data, Self>,
-        resources: &'scope crate::layout::GraphResources<'data, 'scope, Self>,
-        queue: &mut crate::layout::LocalWorkQueue<Self>,
+        object: &mut layout::ObjectLayoutState<'data, Self>,
+        _common: &mut layout::CommonGroupState<'data, Self>,
+        resources: &'scope layout::GraphResources<'data, 'scope, Self>,
+        queue: &mut layout::LocalWorkQueue<Self>,
         scope: &rayon::Scope<'scope>,
-    ) -> crate::error::Result {
+    ) -> Result {
         object.format_specific.init_gc_states(object.object);
         if resources.symbol_db.args.should_gc_sections() {
             enqueue_wasm_gc_roots::<A>(object, resources, queue, scope)?;
@@ -6837,13 +6798,13 @@ impl platform::Platform for Wasm {
     }
 
     fn load_gc_unit<'data, 'scope, A: platform::Arch<Platform = Self>>(
-        object: &mut crate::layout::ObjectLayoutState<'data, Self>,
-        _common: &mut crate::layout::CommonGroupState<'data, Self>,
-        resources: &'scope crate::layout::GraphResources<'data, 'scope, Self>,
-        queue: &mut crate::layout::LocalWorkQueue<Self>,
+        object: &mut layout::ObjectLayoutState<'data, Self>,
+        _common: &mut layout::CommonGroupState<'data, Self>,
+        resources: &'scope layout::GraphResources<'data, 'scope, Self>,
+        queue: &mut layout::LocalWorkQueue<Self>,
         unit: Self::GcUnit,
         scope: &rayon::Scope<'scope>,
-    ) -> crate::error::Result {
+    ) -> Result {
         if !object.format_specific.mark_live(unit) {
             return Ok(());
         }
@@ -6863,7 +6824,7 @@ impl platform::Platform for Wasm {
     fn program_segment_should_include_section(
         segment_def: Self::ProgramSegmentDef,
         _section_info: &crate::output_section_id::SectionOutputInfo<Self>,
-        section_id: crate::output_section_id::OutputSectionId,
+        section_id: OutputSectionId,
         _rosegment: bool,
     ) -> bool {
         let section_segment_type = if section_id == crate::output_section_id::FILE_HEADER {
@@ -6879,7 +6840,7 @@ impl platform::Platform for Wasm {
 
     fn create_linker_defined_symbols(
         symbols: &mut crate::parsing::InternalSymbolsBuilder<Self>,
-        _output_kind: crate::output_kind::OutputKind,
+        _output_kind: OutputKind,
         args: &Self::Args,
         _should_emit_linker_symbols: bool,
         _linker_scripts: &[crate::parsing::ProcessedLinkerScript<Self>],
@@ -6888,7 +6849,7 @@ impl platform::Platform for Wasm {
         // entry).
         symbols
             .add_symbol(crate::parsing::InternalSymDefInfo::new(
-                crate::parsing::SymbolPlacement::Undefined,
+                SymbolPlacement::Undefined,
                 b"",
             ))
             .hide();
@@ -6926,8 +6887,8 @@ impl platform::Platform for Wasm {
     }
 
     fn new_resolved_object_ext<'data>(
-        symbol_id_range: crate::symbol_db::SymbolIdRange,
-        file_id: crate::input_data::FileId,
+        symbol_id_range: SymbolIdRange,
+        file_id: FileId,
     ) -> Self::ResolvedObjectExt<'data> {
         WasmObjectLayout {
             symbol_id_range,
@@ -6945,8 +6906,8 @@ impl platform::Platform for Wasm {
     fn create_finalise_sizes_ext<'data, 'states, 'files, A: platform::Arch<Platform = Self>>(
         _args: &Self::Args,
         groups: &'files mut [layout::GroupState<'data, Self>],
-        symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
-    ) -> crate::error::Result<Self::FinaliseSizesExt<'data>>
+        symbol_db: &SymbolDb<'data, Self>,
+    ) -> Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,
         'data: 'states,
@@ -6963,18 +6924,18 @@ impl platform::Platform for Wasm {
 
     fn new_epilogue_layout<'data>(
         _args: &Self::Args,
-        _output_kind: crate::output_kind::OutputKind,
-        _dynamic_symbol_definitions: &mut [crate::layout::DynamicSymbolDefinition<'data, Self>],
+        _output_kind: OutputKind,
+        _dynamic_symbol_definitions: &mut [layout::DynamicSymbolDefinition<'data, Self>],
         _group_states: &[layout::GroupState<'data, Self>],
     ) -> Self::EpilogueLayoutExt {
     }
 
     fn finalise_sizes_epilogue<'data>(
         _state: &mut Self::EpilogueLayoutExt,
-        mem_sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
-        _dynamic_symbol_definitions: &[crate::layout::DynamicSymbolDefinition<'data, Self>],
+        mem_sizes: &mut OutputSectionPartMap<u64>,
+        _dynamic_symbol_definitions: &[layout::DynamicSymbolDefinition<'data, Self>],
         properties: &Self::LayoutExt<'data>,
-        _symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        _symbol_db: &SymbolDb<'data, Self>,
     ) -> Result<()> {
         properties.add_section_sizes_to(mem_sizes);
         Ok(())
@@ -6982,12 +6943,12 @@ impl platform::Platform for Wasm {
 
     fn finalise_layout_epilogue<'data>(
         _epilogue_state: &mut Self::EpilogueLayoutExt,
-        memory_offsets: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
-        _symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        memory_offsets: &mut OutputSectionPartMap<u64>,
+        _symbol_db: &SymbolDb<'data, Self>,
         common_state: &Self::LayoutExt<'data>,
         _dynsym_start_index: u32,
-        _dynamic_symbol_defs: &[crate::layout::DynamicSymbolDefinition<Self>],
-    ) -> crate::error::Result {
+        _dynamic_symbol_defs: &[layout::DynamicSymbolDefinition<Self>],
+    ) -> Result {
         common_state.add_section_sizes_to(memory_offsets);
         Ok(())
     }
@@ -6996,7 +6957,7 @@ impl platform::Platform for Wasm {
         _object: &Self::File<'data>,
         _args: &Self::Args,
         _sym: &Self::SymtabEntry,
-        _output_kind: crate::output_kind::OutputKind,
+        _output_kind: OutputKind,
         _export_list: Option<&crate::export_list::ExportList>,
         _lib_name: &[u8],
         _archive_semantics: bool,
@@ -7007,9 +6968,9 @@ impl platform::Platform for Wasm {
     }
 
     fn allocate_header_sizes<'data>(
-        _prelude: &mut crate::layout::PreludeLayoutState<'data, Self>,
-        sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
-        _header_info: &crate::layout::HeaderInfo,
+        _prelude: &mut layout::PreludeLayoutState<'data, Self>,
+        sizes: &mut OutputSectionPartMap<u64>,
+        _header_info: &layout::HeaderInfo,
         _program_segments: &crate::program_segments::ProgramSegments<Self::ProgramSegmentDef>,
         _output_sections: &crate::output_section_id::OutputSections<Self>,
         _resources: &layout::FinaliseSizesResources<'data, '_, Self>,
@@ -7022,12 +6983,12 @@ impl platform::Platform for Wasm {
         flags: crate::value_flags::ValueFlags,
         raw_value: u64,
         dynamic_symbol_index: Option<std::num::NonZeroU32>,
-        _memory_offsets: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
-        _args: &<Self as crate::platform::Platform>::Args,
-        _output_kind: crate::OutputKind,
+        _memory_offsets: &mut OutputSectionPartMap<u64>,
+        _args: &Self::Args,
+        _output_kind: OutputKind,
         _is_linker_script_symbol: bool,
-    ) -> crate::layout::Resolution<Self> {
-        crate::layout::Resolution {
+    ) -> layout::Resolution<Self> {
+        layout::Resolution {
             raw_value,
             dynamic_symbol_index,
             flags,
@@ -7049,11 +7010,9 @@ impl platform::Platform for Wasm {
 
     fn build_output_order_and_program_segments<'data>(
         _custom: &crate::output_section_id::CustomSectionIds,
-        output_kind: crate::output_kind::OutputKind,
+        output_kind: OutputKind,
         output_sections: &crate::output_section_id::OutputSections<'data, Self>,
-        secondary: &crate::output_section_map::OutputSectionMap<
-            Vec<crate::output_section_id::OutputSectionId>,
-        >,
+        secondary: &crate::output_section_map::OutputSectionMap<Vec<OutputSectionId>>,
         _location_counters: &[crate::layout_rules::LocationCounter<'data>],
     ) -> (
         crate::output_section_id::OutputOrder<'data>,
@@ -7288,9 +7247,9 @@ fn section_entry_count(
 }
 
 fn mark_all_wasm_units_live_and_scan_relocs<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &mut crate::layout::ObjectLayoutState<'data, Wasm>,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    object: &mut layout::ObjectLayoutState<'data, Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) -> Result {
     object.format_specific.mark_all_units_live();
@@ -7311,10 +7270,10 @@ fn mark_all_wasm_units_live_and_scan_relocs<'data, 'scope, A: platform::Arch<Pla
 }
 
 fn enqueue_wasm_gc_unit<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
     unit: WasmGcUnit,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) {
     if object.format_specific.state(unit) == Some(false) {
@@ -7326,9 +7285,9 @@ fn enqueue_wasm_gc_unit<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 /// `--export-dynamic`.
 /// Entry arrives via `LoadGlobalSymbol` from the prelude path.
 fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) -> Result {
     let file = object.object;
@@ -7419,9 +7378,9 @@ fn is_dynamic_export_candidate(
 }
 
 fn enqueue_wasm_force_export_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) {
     for name in resources.symbol_db.args.force_export_symbol_names() {
@@ -7439,10 +7398,10 @@ fn enqueue_wasm_force_export_roots<'data, 'scope, A: platform::Arch<Platform = W
 }
 
 fn walk_wasm_gc_unit_edges<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
     unit: WasmGcUnit,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) -> Result {
     let state = &object.format_specific;
@@ -7501,10 +7460,10 @@ fn walk_wasm_gc_unit_edges<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 }
 
 fn note_wasm_reloc_edge<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
     reloc: &wasm::Relocation,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) -> Result {
     if reloc.r_type == wasm::R_WASM_TYPE_INDEX_LEB {
@@ -7534,10 +7493,10 @@ fn note_wasm_reloc_edge<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 }
 
 fn send_wasm_definition_request<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
-    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
+    object: &layout::ObjectLayoutState<'data, Wasm>,
     local_symbol_offset: usize,
-    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
-    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
+    resources: &'scope layout::GraphResources<'data, 'scope, Wasm>,
+    queue: &mut layout::LocalWorkQueue<Wasm>,
     scope: &rayon::Scope<'scope>,
 ) {
     let local_symbol_id = object.symbol_id_range.offset_to_id(local_symbol_offset);
@@ -7688,7 +7647,7 @@ mod tests {
         names
             .iter()
             .map(|&name| WasmInputTargetFeature {
-                file_id: crate::input_data::FileId::new(0, file),
+                file_id: FileId::new(0, file),
                 feature: wasm::TargetFeature { prefix, name },
             })
             .collect()
@@ -7936,7 +7895,7 @@ mod tests {
     #[test]
     fn data_type_index_leb_keeps_type_unused_elsewhere() {
         let void_ty = FuncType::new([], []);
-        let data_only_ty = FuncType::new([wasmparser::ValType::I32], [wasmparser::ValType::I32]);
+        let data_only_ty = FuncType::new([ValType::I32], [ValType::I32]);
 
         let without_data_reloc = merge_types_for_input(input_with_types(
             vec![void_ty.clone(), data_only_ty.clone()],
