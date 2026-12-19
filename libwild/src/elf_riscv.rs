@@ -244,7 +244,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
     #[inline(always)]
     fn new_relaxation(
         relocation_kind: object::elf::RelocationType,
-        section_bytes: &[u8],
+        _section_bytes: &[u8],
         offset_in_section: u64,
         flags: crate::value_flags::ValueFlags,
         output_kind: crate::output_kind::OutputKind,
@@ -311,15 +311,6 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
             object::elf::R_RISCV_HI20 => {
                 if let Some(deltas) = relax_deltas {
                     let input_offset = deltas.output_to_input_offset(offset_in_section);
-                    if deltas.has_delta_at(input_offset) {
-                        // The entire lui was deleted. Emit R_RISCV_NONE and skip the following
-                        // R_RISCV_RELAX.
-                        return Some(Relaxation {
-                            kind: RelaxationKind::Hi20Delete,
-                            rel_info: rel_info_from_type!(object::elf::R_RISCV_NONE),
-                            mandatory: false,
-                        });
-                    }
                     if deltas.has_delta_at(input_offset + 2) {
                         return Some(Relaxation {
                             kind: RelaxationKind::Hi20ToCLui,
@@ -332,21 +323,12 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
             object::elf::R_RISCV_LO12_I | object::elf::R_RISCV_LO12_S => {
                 if let Some(deltas) = relax_deltas {
                     let input_offset = deltas.output_to_input_offset(offset_in_section);
-                    if input_offset >= 4 && deltas.delta_bytes_at(input_offset - 4) == 4 {
-                        let off = offset_in_section as usize;
-                        if off + 4 <= section_bytes.len() {
-                            let word =
-                                u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
-                            let rd = (word >> 7) & 0x1f;
-                            let rs1 = (word >> 15) & 0x1f;
-                            if rd == rs1 {
-                                return Some(Relaxation {
-                                    kind: RelaxationKind::Lo12Rs1ToZero,
-                                    rel_info: Self::relocation_from_raw(relocation_kind).unwrap(),
-                                    mandatory: false,
-                                });
-                            }
-                        }
+                    if deltas.has_delta_at(input_offset) {
+                        return Some(Relaxation {
+                            kind: RelaxationKind::Lo12Rs1ToZero,
+                            rel_info: relocation,
+                            mandatory: false,
+                        });
                     }
                 }
             }
@@ -485,6 +467,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
     let mut min_unrelaxed_margin: Option<u64> = None;
     let mut prev_call: Option<(u64, object::SymbolIndex)> = None;
     let mut prev_hi20: Option<(u64, object::SymbolIndex, i64)> = None;
+    let mut prev_lo12: Option<(u64, object::SymbolIndex, i64)> = None;
     let mut new_cumulative_delta: u64 = 0;
 
     // We need to find deletions in offset order. Each R_RISCV_RELAX stays after the relocation that
@@ -497,6 +480,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                 if addend == 0 || existing_deltas.is_some_and(|d| d.has_delta_at(input_offset)) {
                     prev_call = None;
                     prev_hi20 = None;
+                    prev_lo12 = None;
                     continue;
                 }
 
@@ -531,16 +515,26 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
 
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             object::elf::R_RISCV_CALL | object::elf::R_RISCV_CALL_PLT => {
                 prev_call = rel.symbol().map(|sym_idx| (rel.offset(), sym_idx));
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             object::elf::R_RISCV_HI20 => {
                 prev_hi20 = rel
                     .symbol()
                     .map(|sym_idx| (rel.offset(), sym_idx, rel.addend()));
                 prev_call = None;
+                prev_lo12 = None;
+            }
+            object::elf::R_RISCV_LO12_I | object::elf::R_RISCV_LO12_S => {
+                prev_lo12 = rel
+                    .symbol()
+                    .map(|sym_idx| (rel.offset(), sym_idx, rel.addend()));
+                prev_call = None;
+                prev_hi20 = None;
             }
             object::elf::R_RISCV_RELAX => {
                 if let Some((call_offset, sym_idx)) = prev_call
@@ -606,7 +600,7 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                             u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
                         let rd = (lui_word >> 7) & 0x1f;
                         let value = (output_address as i64 + addend) as u64;
-                        if !emit_relocs && RelaxationKind::hi20_is_zero(value) {
+                        if !emit_relocs && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
                         } else if rvc && !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
@@ -631,13 +625,29 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                             }
                         }
                     }
+                } else if let Some((lo12_offset, sym_idx, addend)) = prev_lo12
+                    && rel.offset() == lo12_offset
+                    && !emit_relocs
+                    && !existing_deltas.is_some_and(|d| d.has_delta_at(lo12_offset))
+                    && lo12_offset as usize + 4 <= section_bytes.len()
+                    && let Some(info) = resolve_symbol(sym_idx)
+                    && !info.is_interposable
+                    && !info.is_ifunc
+                    && RelaxationKind::hi20_is_zero(
+                        (info.output_address as i64 + addend) as u64,
+                        C::ADDRESS_SIZE,
+                    )
+                {
+                    raw_deltas.push((lo12_offset, 0));
                 }
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             _ => {
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
         }
     }
@@ -653,20 +663,29 @@ fn collect_relaxation_referenced_symbols<C: ElfClass, R: Relocation<Platform = E
     let mut symbols = Vec::new();
     let mut prev_call: Option<(u64, object::SymbolIndex)> = None;
     let mut prev_hi20: Option<(u64, object::SymbolIndex)> = None;
+    let mut prev_lo12: Option<(u64, object::SymbolIndex)> = None;
 
     for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             object::elf::R_RISCV_CALL | object::elf::R_RISCV_CALL_PLT => {
                 prev_call = rel.symbol().map(|sym_idx| (rel.offset(), sym_idx));
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             object::elf::R_RISCV_HI20 => {
                 prev_hi20 = rel.symbol().map(|sym_idx| (rel.offset(), sym_idx));
                 prev_call = None;
+                prev_lo12 = None;
+            }
+            object::elf::R_RISCV_LO12_I | object::elf::R_RISCV_LO12_S => {
+                prev_lo12 = rel.symbol().map(|sym_idx| (rel.offset(), sym_idx));
+                prev_call = None;
+                prev_hi20 = None;
             }
             object::elf::R_RISCV_RELAX => {
                 if let Some((call_offset, sym_idx)) = prev_call
@@ -683,13 +702,20 @@ fn collect_relaxation_referenced_symbols<C: ElfClass, R: Relocation<Platform = E
                     })
                 {
                     symbols.push(sym_idx);
+                } else if let Some((lo12_offset, sym_idx)) = prev_lo12
+                    && rel.offset() == lo12_offset
+                    && !existing_deltas.is_some_and(|d| d.has_delta_at(lo12_offset))
+                {
+                    symbols.push(sym_idx);
                 }
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
             _ => {
                 prev_call = None;
                 prev_hi20 = None;
+                prev_lo12 = None;
             }
         }
     }
