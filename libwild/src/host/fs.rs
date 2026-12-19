@@ -3,6 +3,7 @@
 
 pub(crate) use super::imp::fs::InputBytes;
 pub(crate) use super::imp::fs::advise_huge_pages;
+pub(crate) use super::imp::fs::available_space;
 pub(crate) use super::imp::fs::create_symlink;
 pub(crate) use super::imp::fs::filesystem_kind;
 pub(crate) use super::imp::fs::invalidate_mapped_output;
