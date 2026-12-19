@@ -4672,6 +4672,12 @@ fn apply_relocation<
             A::rel_type_to_string(r_type)
         );
     }
+    if addend != 0 && A::requires_zero_addend(r_type) {
+        bail!(
+            "relocation {} with non-zero addend {addend} is not supported",
+            A::rel_type_to_string(r_type)
+        );
+    }
     let mut next_modifier = RelocationModifier::Normal;
     let rel_info;
     let output_kind = layout.symbol_db.output_kind;
