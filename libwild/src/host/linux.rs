@@ -40,6 +40,13 @@ pub(crate) mod fs {
         }
     }
 
+    /// Returns the number of bytes that can be added to the filesystem that `file` is on.
+    pub(crate) fn available_space(file: &File) -> Option<u64> {
+        let stat = nix::sys::statvfs::fstatvfs(file).ok()?;
+        // Blocks are counted in units of the fragment size, which isn't always the block size.
+        (stat.blocks_available() as u64).checked_mul(stat.fragment_size() as u64)
+    }
+
     pub(crate) fn filesystem_kind(file: &File) -> Option<FilesystemKind> {
         use nix::sys::statfs;
 

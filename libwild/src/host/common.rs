@@ -54,6 +54,11 @@ pub(crate) fn advise_huge_pages_unsupported(_mmap: &memmap2::MmapMut) -> Result 
 /// `invalidate_mapped_output` for hosts with nothing to invalidate.
 pub(crate) fn invalidate_mapped_output_noop(_mmap: &mut memmap2::MmapMut, _len: usize) {}
 
+/// `available_space` for hosts where we don't check how much space is free.
+pub(crate) fn available_space_unknown(_file: &File) -> Option<u64> {
+    None
+}
+
 /// `filesystem_kind` for hosts where detection wouldn't change the output defaults.
 pub(crate) fn filesystem_kind_unknown(_file: &File) -> Option<FilesystemKind> {
     None

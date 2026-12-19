@@ -2,6 +2,7 @@
 
 pub(crate) mod fs {
     pub(crate) use crate::host::common::advise_huge_pages_unsupported as advise_huge_pages;
+    pub(crate) use crate::host::common::available_space_unknown as available_space;
     pub(crate) use crate::host::common::filesystem_kind_unknown as filesystem_kind;
     pub(crate) use crate::host::common::preallocate_unsupported as preallocate;
     pub(crate) use crate::host::unix::fs::InputBytes;
