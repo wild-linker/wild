@@ -30,6 +30,11 @@
 //#CompSoArgs:-fPIE
 //#LinkArgs:-no-pie
 
+// The missing dependency could also satisfy a reference to a hidden executable symbol.
+//#Config:hidden-incomplete:disallow-incomplete
+//#CompArgs:-fvisibility=hidden
+//#NoDynSym:def1
+
 // Disallow linking against shared object with undefined symbols. In this variant, the shared object
 // (2) that we depend on has all of its dependencies (3) also loaded.
 //#Config:disallow-complete:default
