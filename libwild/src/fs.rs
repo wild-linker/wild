@@ -782,10 +782,11 @@ fn advise_huge_pages_if_requested(mmap: &memmap2::MmapMut, requested: bool) -> R
 struct OutputFileDefaults {
     write_mode: FileWriteMode,
     fallocate: bool,
-    /// Whether to fallocate only if the filesystem is short of space. Fallocate on some filesystems
-    /// is slow, since it allocates and clears all the pages on one thread, whereas writing through
-    /// the mapping does that on many. We only need it to turn running out of space into an error
-    /// rather than SIGBUS, so there's no point in paying for it when there's plenty of space.
+    /// Whether to fallocate only if the filesystem is short of space. Fallocate on some
+    /// filesystems is slow, since it allocates and clears all the pages on one thread, whereas
+    /// writing through the mapping does that on many. We only need it to turn running out of space
+    /// into an error rather than SIGBUS, so there's no point in paying for it when there's plenty
+    /// of space.
     fallocate_if_low_on_space: bool,
     madvise_huge_pages: bool,
 }
