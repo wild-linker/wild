@@ -5938,8 +5938,8 @@ where
         timing_phase!("Merge Wasm object layouts");
         let n_objects = object_index_maps.len();
         layout.object_index_maps = object_index_maps;
-        layout.per_object_symbols.reserve(n_objects);
-        layout.per_object_data.reserve(n_objects);
+        layout.per_object_symbols = layout_inputs.iter().map(|input| input.symbols).collect();
+        layout.per_object_data = layout_inputs.iter().map(|input| input.data).collect();
         layout.object_code_relocations.reserve(n_objects);
         layout.object_data_relocations.reserve(n_objects);
 
@@ -6002,12 +6002,6 @@ where
                 symbol_db,
                 &file_id_to_index,
             );
-        }
-        {
-            for input in &layout_inputs {
-                layout.per_object_symbols.push(input.symbols);
-                layout.per_object_data.push(input.data);
-            }
         }
         {
             timing_phase!("Layout Wasm data segments");
