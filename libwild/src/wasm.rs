@@ -5280,16 +5280,10 @@ fn linker_output_memory_type(inputs: &[WasmObjectLayoutInput<'_>], shared: bool)
 }
 
 fn export_indirect_function_table<'data>(exports: &mut Vec<OutputExport<'data>>) -> Result {
-    if let Some(existing) = exports
-        .iter()
-        .find(|export| export.name == INDIRECT_FUNCTION_TABLE_NAME)
-    {
-        ensure!(
-            matches!(existing.kind, ExternalKind::Table) && existing.index == 0,
-            "duplicate export name: {INDIRECT_FUNCTION_TABLE_NAME}"
-        );
-        return Ok(());
-    }
+    ensure!(
+        !export_name_exists(exports, INDIRECT_FUNCTION_TABLE_NAME),
+        "duplicate export name: {INDIRECT_FUNCTION_TABLE_NAME}"
+    );
     exports.push(OutputExport {
         name: INDIRECT_FUNCTION_TABLE_NAME,
         kind: ExternalKind::Table,
@@ -6314,6 +6308,10 @@ where
             symbol_db.args.growable_table,
             symbol_db.args.import_table,
         )?;
+        // Only `--export-table` exports a table, whatever the inputs export.
+        layout
+            .exports
+            .retain(|export| !matches!(export.kind, ExternalKind::Table));
         if symbol_db.args.export_table {
             ensure!(
                 layout.tables.len() == 1,
