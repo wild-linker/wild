@@ -742,8 +742,9 @@ pub(crate) enum RelocationList<'data, C: ElfClass> {
 }
 
 impl<C: ElfClass> RelocationList<'_, C> {
-    pub(crate) fn for_each(
+    pub(crate) fn for_each<A: Arch<Platform = Elf<C>>>(
         self,
+        section_bytes: &[u8],
         mut process: impl FnMut(ElfCrel<C>) -> Result<RelocationModifier>,
     ) -> Result {
         let mut modifier = RelocationModifier::Normal;
@@ -767,9 +768,13 @@ impl<C: ElfClass> RelocationList<'_, C> {
             Self::Crel(mut relocations) => {
                 relocations.try_for_each(|raw| visit(ElfCrel::new(raw?)))
             }
-            Self::Rel(relocations) => relocations
-                .iter()
-                .try_for_each(|raw| visit(ElfCrel::new(Crel::from_rel(raw, LittleEndian)))),
+            Self::Rel(relocations) => relocations.iter().try_for_each(|raw| {
+                let mut crel = Crel::from_rel(raw, LittleEndian);
+                let rel_info = A::relocation_from_raw(crel.r_type)?;
+                crel.r_addend =
+                    read_implicit_addend(section_bytes, crel.r_offset as usize, rel_info.size)?;
+                visit(ElfCrel::new(crel))
+            }),
         }
     }
 }
@@ -8410,9 +8415,10 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
         state.section_part_id(section_index, &resources.symbol_db.section_part_ids);
     let is_sframe = section_part_id.output_section_id::<Elf<C>>() == output_section_id::SFRAME;
 
+    let section_bytes = state.object.raw_section_data(section_header)?;
     state
         .relocations(section_index)?
-        .for_each({
+        .for_each::<A>(section_bytes, {
             #[inline(always)]
             |rel| {
                 if is_sframe

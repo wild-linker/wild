@@ -2979,8 +2979,8 @@ fn insert_rel_partial_link_addends<'data, C: ElfClass, A: Arch<Platform = elf::E
         let Some(sym) = rel.symbol() else {
             continue;
         };
-        let RelocationSize::ByteSize(rel_size) = A::relocation_from_raw(rel.raw_type())?.size
-        else {
+        let rel_info = A::relocation_from_raw(rel.raw_type())?;
+        let RelocationSize::ByteSize(rel_size) = rel_info.size else {
             continue;
         };
         let rel_size = usize::from(rel_size);
@@ -2995,15 +2995,8 @@ fn insert_rel_partial_link_addends<'data, C: ElfClass, A: Arch<Platform = elf::E
         if let Some(new_addend) = adjusted_section_symbol_addend(object, layout, sym, addend)?
             && new_addend != addend
         {
-            let fits = match rel_size {
-                1 => i8::try_from(new_addend).is_ok(),
-                2 => i16::try_from(new_addend).is_ok(),
-                4 => i32::try_from(new_addend).is_ok(),
-                8 => true,
-                _ => bail!("Unsupported REL relocation size {rel_size}"),
-            };
             ensure!(
-                fits,
+                rel_info.range.contains(new_addend),
                 "Relocation addend {new_addend} does not fit in {rel_size} bytes"
             );
             out[offset..offset + rel_size].copy_from_slice(&new_addend.to_le_bytes()[..rel_size]);

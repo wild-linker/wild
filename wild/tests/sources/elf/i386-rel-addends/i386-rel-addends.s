@@ -8,6 +8,13 @@
 //#Object:absolute32.s
 //#ExpectSectionBytes:.data=0xffffffff00000080
 
+//#Config:partial32:default
+//#LinkArgs:-r
+//#Object:partial32.s
+//#ExpectReloc:.data offset=0,target=.text,type=1
+//#ExpectSectionBytes:.data=0x03000080
+//#DiffIgnore:section-diff-failed..text
+
 //#Config:ctors:default
 // LLD keeps .ctors instead of reversing it into .init_array.
 //#ReferenceLinkers:bfd

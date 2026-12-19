@@ -540,9 +540,13 @@ fn collect_relaxation_deltas<
                 prev_lo12 = None;
             }
             object::elf::R_RISCV_LO12_I | object::elf::R_RISCV_LO12_S => {
-                prev_lo12 = rel
-                    .symbol()
-                    .map(|sym_idx| (rel.offset(), sym_idx, rel.addend()));
+                prev_lo12 = rel.symbol().map(|sym_idx| {
+                    (
+                        rel.offset(),
+                        sym_idx,
+                        rel.addend::<A>(section_bytes).unwrap_or(0),
+                    )
+                });
                 prev_call = None;
                 prev_hi20 = None;
             }

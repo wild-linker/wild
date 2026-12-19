@@ -2003,20 +2003,21 @@ impl<'data> RetainedRelocations<'data> {
         self,
         mut process: impl FnMut(ElfCrel<Class64>) -> Result<RelocationModifier>,
     ) -> Result {
-        self.relocations.for_each(|relocation| {
-            if let Some(ranges) = &self.frame_ranges {
-                let position = ranges.partition_point(|range| range.end <= relocation.offset());
+        self.relocations
+            .for_each::<crate::elf_x86_64::ElfX86_64>(&[], |relocation| {
+                if let Some(ranges) = &self.frame_ranges {
+                    let position = ranges.partition_point(|range| range.end <= relocation.offset());
 
-                if !ranges
-                    .get(position)
-                    .is_some_and(|range| range.contains(&relocation.offset()))
-                {
-                    return Ok(RelocationModifier::Normal);
+                    if !ranges
+                        .get(position)
+                        .is_some_and(|range| range.contains(&relocation.offset()))
+                    {
+                        return Ok(RelocationModifier::Normal);
+                    }
                 }
-            }
 
-            process(relocation)
-        })
+                process(relocation)
+            })
     }
 }
 

@@ -257,10 +257,11 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
         let section_data = obj.object.raw_section_data(header)?;
         visit(KeyPart::Bytes(section_data), None);
 
-        obj.relocations(section_index)?.for_each(|rel| {
-            self.visit_relocation::<A>(obj, &rel, section_data, 0, visit)?;
-            Ok(RelocationModifier::Normal)
-        })?;
+        obj.relocations(section_index)?
+            .for_each::<A>(section_data, |rel| {
+                self.visit_relocation::<A>(obj, &rel, section_data, 0, visit)?;
+                Ok(RelocationModifier::Normal)
+            })?;
 
         match &obj.format_specific.exception_frames {
             ExceptionFrames::Rela(entries) => {
