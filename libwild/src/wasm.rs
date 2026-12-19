@@ -2340,7 +2340,7 @@ fn wasm_gc_unit_for_symbol(file: &File<'_>, symbol: &WasmSymbol) -> Option<WasmG
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct WasmObjectLayoutInput<'data> {
     /// Input module bytes.
     data: &'data [u8],
@@ -7709,56 +7709,16 @@ mod tests {
         assert_eq!(demangle_symbol_name(name, true), "<test>");
     }
 
-    fn layout_input_with_features<'data>(
-        file: u32,
-        features: &'data [object::wasm::TargetFeature<'data>],
-    ) -> WasmObjectLayoutInput<'data> {
-        WasmObjectLayoutInput {
-            data: &[],
-            types: Vec::new(),
-            function_imports: Vec::new(),
-            global_imports: Vec::new(),
-            tag_imports: Vec::new(),
-            live_function_imports: Vec::new(),
-            live_global_imports: Vec::new(),
-            memory_imports: Vec::new(),
-            table_imports: Vec::new(),
-            module_functions: Vec::new(),
-            globals: Vec::new(),
-            tags: Vec::new(),
-            exports: Vec::new(),
-            function_bodies: Vec::new(),
-            memories: Vec::new(),
-            unsupported_output: Vec::new(),
-            code_relocations: Vec::new(),
-            data_segments: Vec::new(),
-            data_segment_original_indices: Vec::new(),
-            segment_infos: &[],
-            data_relocations: Vec::new(),
-            symbols: &[],
-            tag_symbol_indices: Vec::new(),
-            init_funcs: &[],
-            target_features: features,
-            producers: Vec::new(),
-            symbol_id_range: crate::symbol_db::SymbolIdRange::empty(),
-            file_id: crate::input_data::FileId::new(0, file),
-            defined_function_live_ordinal: Vec::new(),
-            defined_global_live_ordinal: Vec::new(),
-            custom_sections: Vec::new(),
-            debug_sections: Vec::new(),
-        }
-    }
-
     fn target_feature_records<'a>(
         file: u32,
-        features: &'a [object::wasm::TargetFeature<'a>],
+        prefix: u8,
+        names: &[&'a str],
     ) -> Vec<WasmInputTargetFeature<'a>> {
-        features
+        names
             .iter()
-            .copied()
-            .map(|feature| WasmInputTargetFeature {
+            .map(|&name| WasmInputTargetFeature {
                 file_id: crate::input_data::FileId::new(0, file),
-                feature,
+                feature: object::wasm::TargetFeature { prefix, name },
             })
             .collect()
     }
@@ -7808,26 +7768,9 @@ mod tests {
     #[test]
     fn target_features_deduplicates_used_features_across_objects() {
         // Both objects use sign-ext. Only the first also uses bulk-memory.
-        let features_a = [
-            object::wasm::TargetFeature {
-                prefix: object::wasm::FEATURE_PREFIX_USED,
-                name: "sign-ext",
-            },
-            object::wasm::TargetFeature {
-                prefix: object::wasm::FEATURE_PREFIX_USED,
-                name: "bulk-memory",
-            },
-            object::wasm::TargetFeature {
-                prefix: object::wasm::FEATURE_PREFIX_USED,
-                name: "sign-ext",
-            },
-        ];
-        let features_b = [object::wasm::TargetFeature {
-            prefix: object::wasm::FEATURE_PREFIX_USED,
-            name: "sign-ext",
-        }];
-        let mut records = target_feature_records(1, &features_a);
-        records.extend(target_feature_records(2, &features_b));
+        let used = object::wasm::FEATURE_PREFIX_USED;
+        let mut records = target_feature_records(1, used, &["sign-ext", "bulk-memory", "sign-ext"]);
+        records.extend(target_feature_records(2, used, &["sign-ext"]));
         let section = crate::wasm_writer::build_target_features_section(&records, &[], None, true)
             .unwrap()
             .expect("expected target_features section");
@@ -7836,16 +7779,10 @@ mod tests {
 
     #[test]
     fn target_features_errors_when_used_and_disallowed_conflict() {
-        let used = [object::wasm::TargetFeature {
-            prefix: object::wasm::FEATURE_PREFIX_USED,
-            name: "atomics",
-        }];
-        let disallowed = [object::wasm::TargetFeature {
-            prefix: object::wasm::FEATURE_PREFIX_DISALLOWED,
-            name: "atomics",
-        }];
-        let mut records = target_feature_records(1, &used);
-        records.extend(target_feature_records(2, &disallowed));
+        let used = object::wasm::FEATURE_PREFIX_USED;
+        let disallowed = object::wasm::FEATURE_PREFIX_DISALLOWED;
+        let mut records = target_feature_records(1, used, &["atomics"]);
+        records.extend(target_feature_records(2, disallowed, &["atomics"]));
         let err = crate::wasm_writer::build_target_features_section(&records, &[], None, true)
             .unwrap_err();
         let msg = format!("{err:?}");
@@ -7891,43 +7828,21 @@ mod tests {
             heap_end: Some(heap_end),
             stack_first: false,
         };
-        let de = WasmLinkerSymbol::DataEnd
-            .data_address(&memory)
-            .unwrap()
-            .expect("__data_end");
-        assert_eq!(de, data_end);
+        let addr = |sym: WasmLinkerSymbol| sym.data_address(&memory).unwrap();
+        assert_eq!(addr(WasmLinkerSymbol::DataEnd), Some(data_end));
+        assert_eq!(addr(WasmLinkerSymbol::GlobalBase), Some(data_start));
+        assert_eq!(addr(WasmLinkerSymbol::DsoHandle), Some(data_start));
 
-        let gb = WasmLinkerSymbol::GlobalBase
-            .data_address(&memory)
-            .unwrap()
-            .expect("__global_base");
-        assert_eq!(gb, data_start);
-
-        let dso = WasmLinkerSymbol::DsoHandle
-            .data_address(&memory)
-            .unwrap()
-            .expect("__dso_handle");
-        assert_eq!(dso, data_start);
-
-        let hb = WasmLinkerSymbol::HeapBase
-            .data_address(&memory)
-            .unwrap()
-            .expect("__heap_base");
+        let hb = addr(WasmLinkerSymbol::HeapBase).unwrap();
         assert_eq!(
             hb,
             stack_high_after_data(data_end, DEFAULT_STACK_SIZE).unwrap()
         );
 
-        let page_end = WasmLinkerSymbol::WasmFirstPageEnd
-            .data_address(&memory)
-            .unwrap()
-            .expect("__wasm_first_page_end");
+        let page_end = addr(WasmLinkerSymbol::WasmFirstPageEnd).unwrap();
         assert_eq!(u64::from(page_end), page);
 
-        let he = WasmLinkerSymbol::HeapEnd
-            .data_address(&memory)
-            .unwrap()
-            .expect("__heap_end");
+        let he = addr(WasmLinkerSymbol::HeapEnd).unwrap();
         assert_eq!(he, heap_end);
         assert!(he >= hb);
         assert_eq!(u64::from(he) % page, 0);
@@ -7937,18 +7852,9 @@ mod tests {
             heap_end: None,
             ..memory
         };
-        assert!(
-            WasmLinkerSymbol::HeapEnd
-                .data_address(&memory)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            WasmLinkerSymbol::WasmFirstPageEnd
-                .data_address(&memory)
-                .unwrap()
-                .is_some()
-        );
+        let addr = |sym: WasmLinkerSymbol| sym.data_address(&memory).unwrap();
+        assert_eq!(addr(WasmLinkerSymbol::HeapEnd), None);
+        assert!(addr(WasmLinkerSymbol::WasmFirstPageEnd).is_some());
     }
 
     #[test]
@@ -7963,22 +7869,12 @@ mod tests {
             heap_end: Some(2 * 65_536),
             stack_first: true,
         };
-        let hb = WasmLinkerSymbol::HeapBase
-            .data_address(&memory)
-            .unwrap()
-            .expect("__heap_base");
+        let addr = |sym: WasmLinkerSymbol| sym.data_address(&memory).unwrap();
+        let hb = addr(WasmLinkerSymbol::HeapBase).unwrap();
         assert_eq!(hb, heap_base_after_data(data_end).unwrap());
         assert!(hb - data_end < 16);
-        let gb = WasmLinkerSymbol::GlobalBase
-            .data_address(&memory)
-            .unwrap()
-            .expect("__global_base");
-        assert_eq!(gb, data_start);
-        let dso = WasmLinkerSymbol::DsoHandle
-            .data_address(&memory)
-            .unwrap()
-            .expect("__dso_handle");
-        assert_eq!(dso, data_start);
+        assert_eq!(addr(WasmLinkerSymbol::GlobalBase), Some(data_start));
+        assert_eq!(addr(WasmLinkerSymbol::DsoHandle), Some(data_start));
         // Without stack-first, heap would be roughly data_end + stack_size.
         let post_data = stack_high_after_data(data_end, stack_size).unwrap();
         assert!(post_data > hb + stack_size / 2);
@@ -8058,11 +7954,12 @@ mod tests {
         types: Vec<FuncType>,
         data_relocations: Vec<object::wasm::Relocation>,
     ) -> WasmObjectLayoutInput<'static> {
-        let mut input = layout_input_with_features(1, &[]);
-        input.types = types;
-        input.module_functions = vec![0];
-        input.data_relocations = data_relocations;
-        input
+        WasmObjectLayoutInput {
+            types,
+            module_functions: vec![0],
+            data_relocations,
+            ..Default::default()
+        }
     }
 
     #[test]
