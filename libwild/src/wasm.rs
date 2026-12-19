@@ -335,6 +335,12 @@ impl WasmSymbol {
     }
 }
 
+#[derive(Debug, Copy, Clone)]
+struct WasmTableImport {
+    ty: wasmparser::TableType,
+    is_indirect_function_table: bool,
+}
+
 /// A single imported function. `module` / `name` borrow into the source bytes.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct WasmFunctionImport<'data> {
@@ -2406,7 +2412,7 @@ struct WasmObjectLayoutInput<'data> {
     live_function_imports: Vec<bool>,
     live_global_imports: Vec<bool>,
     memory_imports: Vec<MemoryType>,
-    table_imports: Vec<wasmparser::TableType>,
+    table_imports: Vec<WasmTableImport>,
     module_functions: Vec<u32>,
     globals: Vec<OutputGlobal<'data>>,
     tags: Vec<wasmparser::TagType>,
@@ -2494,7 +2500,10 @@ impl<'data> WasmObjectLayoutInput<'data> {
                         });
                     }
                     TypeRef::Table(ty) => {
-                        table_imports.push(ty);
+                        table_imports.push(WasmTableImport {
+                            ty,
+                            is_indirect_function_table: true,
+                        });
                     }
                     TypeRef::Memory(memory) => {
                         memory_imports.push(memory);
@@ -2505,6 +2514,17 @@ impl<'data> WasmObjectLayoutInput<'data> {
                         ty,
                     }),
                 }
+            }
+        }
+
+        // Objects without table symbols only import the indirect function table.
+        for sym in &file.symbols {
+            if sym.kind == object::wasm::SYM_TYPE_TABLE
+                && sym.is_undefined()
+                && wasm_symbol_name_str(file.data, sym) != Some(INDIRECT_FUNCTION_TABLE_NAME)
+                && let Some(import) = table_imports.get_mut(sym.index as usize)
+            {
+                import.is_indirect_function_table = false;
             }
         }
 
@@ -2735,7 +2755,17 @@ impl<'data> WasmObjectLayoutInput<'data> {
             tag_indices: Vec::new(),
             // Imported and defined memories are merged into a single output memory.
             memory_indices: vec![0; self.memory_imports.len() + self.memories.len()],
-            table_indices: vec![0; self.table_imports.len()],
+            table_indices: self
+                .table_imports
+                .iter()
+                .map(|import| {
+                    if import.is_indirect_function_table {
+                        0
+                    } else {
+                        WASM_DEAD_INDEX
+                    }
+                })
+                .collect(),
             ..Default::default()
         };
 
@@ -2883,6 +2913,15 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 import.type_index, import.module, import.name
             )
         })
+    }
+
+    fn is_other_table_import(&self, sym: &WasmSymbol) -> bool {
+        sym.kind == object::wasm::SYM_TYPE_TABLE
+            && sym.is_undefined()
+            && self
+                .table_imports
+                .get(sym.index as usize)
+                .is_some_and(|import| !import.is_indirect_function_table)
     }
 
     /// Position of a defined function or global among the live ones of this object, or `None` if
@@ -3882,7 +3921,7 @@ fn resolve_got_mem_def(
     )
 }
 
-fn note_undefined_data_from_reloc(
+fn note_undefined_symbol_from_reloc(
     input: &WasmObjectLayoutInput<'_>,
     symbol_db: &SymbolDb<'_, Wasm>,
     reloc: &object::wasm::Relocation,
@@ -3895,7 +3934,9 @@ fn note_undefined_data_from_reloc(
     let Some(sym) = input.symbols.get(reloc.r_index as usize) else {
         return Ok(());
     };
-    if sym.kind != object::wasm::SYM_TYPE_DATA || !sym.requires_definition() {
+    if !sym.requires_definition()
+        || !(sym.kind == object::wasm::SYM_TYPE_DATA || input.is_other_table_import(sym))
+    {
         return Ok(());
     }
     let symbol_id = input.symbol_id_range.offset_to_id(reloc.r_index as usize);
@@ -3924,13 +3965,15 @@ struct ObjectRelocScan {
     needs_memory_base: bool,
     needs_table_base: bool,
     needs_table: bool,
-    undefined_data_errors: Vec<(String, String)>,
+    undefined_symbol_errors: Vec<(String, String)>,
+    /// Symbol offset of a referenced table other than the indirect function table.
+    unsupported_table: Option<usize>,
 }
 
 fn scan_object_layout_relocations(
     input: &WasmObjectLayoutInput<'_>,
     symbol_db: &SymbolDb<'_, Wasm>,
-    check_undefined_data: bool,
+    check_undefined: bool,
 ) -> Result<ObjectRelocScan> {
     verbose_timing_phase!("Scan Wasm object layout relocations");
 
@@ -3940,22 +3983,26 @@ fn scan_object_layout_relocations(
     let mut table_sym_seen = HashSet::new();
     let mut needs_memory_base = false;
     let mut needs_table_base = false;
-    let mut needs_table = !input.table_imports.is_empty();
-    let mut undefined_data_errors = Vec::new();
-    let mut seen_undefined_data = HashSet::new();
+    let mut needs_table = input
+        .table_imports
+        .iter()
+        .any(|import| import.is_indirect_function_table);
+    let mut undefined_symbol_errors = Vec::new();
+    let mut seen_undefined = HashSet::new();
+    let mut unsupported_table = None;
 
     for reloc in input
         .code_relocations
         .iter()
         .chain(input.data_relocations.iter())
     {
-        if check_undefined_data {
-            note_undefined_data_from_reloc(
+        if check_undefined {
+            note_undefined_symbol_from_reloc(
                 input,
                 symbol_db,
                 reloc,
-                &mut seen_undefined_data,
-                &mut undefined_data_errors,
+                &mut seen_undefined,
+                &mut undefined_symbol_errors,
             )?;
         }
         match reloc.r_type {
@@ -3963,7 +4010,16 @@ fn scan_object_layout_relocations(
                 needs_memory_base = true;
             }
             object::wasm::R_WASM_TABLE_NUMBER_LEB => {
-                needs_table = true;
+                let sym_idx = reloc.r_index as usize;
+                if input
+                    .symbols
+                    .get(sym_idx)
+                    .is_some_and(|sym| input.is_other_table_import(sym))
+                {
+                    unsupported_table.get_or_insert(sym_idx);
+                } else {
+                    needs_table = true;
+                }
             }
             object::wasm::R_WASM_TABLE_INDEX_SLEB
             | object::wasm::R_WASM_TABLE_INDEX_I32
@@ -4024,7 +4080,8 @@ fn scan_object_layout_relocations(
         needs_memory_base,
         needs_table_base,
         needs_table,
-        undefined_data_errors,
+        undefined_symbol_errors,
+        unsupported_table,
     })
 }
 
@@ -4035,10 +4092,10 @@ fn scan_layout_relocations(
 ) -> Result<LayoutRelocScan> {
     timing_phase!("Scan Wasm layout relocations");
 
-    let check_undefined_data = symbol_db.args.unresolved_symbols != UnresolvedSymbols::Ignore;
+    let check_undefined = symbol_db.args.unresolved_symbols != UnresolvedSymbols::Ignore;
     let object_scans: Vec<Result<ObjectRelocScan>> = layout_inputs
         .par_iter()
-        .map(|input| scan_object_layout_relocations(input, symbol_db, check_undefined_data))
+        .map(|input| scan_object_layout_relocations(input, symbol_db, check_undefined))
         .collect();
 
     let mut got_mem = GotMem::new(layout_inputs.len());
@@ -4049,19 +4106,23 @@ fn scan_layout_relocations(
     let mut needs_table_base = false;
     let mut needs_table = false;
     let mut table_index_symbol_indices = vec![Vec::new(); layout_inputs.len()];
-    let mut undefined_data_errors: Vec<String> = Vec::new();
-    let mut seen_undefined_data: HashSet<(String, String)> = HashSet::new();
+    let mut undefined_symbol_errors: Vec<String> = Vec::new();
+    let mut seen_undefined: HashSet<(String, String)> = HashSet::new();
+    let mut unsupported_table = None;
 
     for (obj_idx, scan) in object_scans.into_iter().enumerate() {
         let scan = scan?;
         needs_memory_base |= scan.needs_memory_base;
         needs_table_base |= scan.needs_table_base;
         needs_table |= scan.needs_table;
-        for key in scan.undefined_data_errors {
-            if seen_undefined_data.insert(key.clone()) {
+        for key in scan.undefined_symbol_errors {
+            if seen_undefined.insert(key.clone()) {
                 let name = demangle_symbol_name(&key.1, symbol_db.args.common().demangle);
-                undefined_data_errors.push(format!("{}: undefined symbol: {name}", key.0));
+                undefined_symbol_errors.push(format!("{}: undefined symbol: {name}", key.0));
             }
+        }
+        if unsupported_table.is_none() {
+            unsupported_table = scan.unsupported_table.map(|sym_idx| (obj_idx, sym_idx));
         }
         table_index_symbol_indices[obj_idx] = scan.table_syms;
 
@@ -4091,7 +4152,16 @@ fn scan_layout_relocations(
         )?;
     }
 
-    emit_unresolved_symbol_diagnostics(undefined_data_errors, symbol_db)?;
+    emit_unresolved_symbol_diagnostics(undefined_symbol_errors, symbol_db)?;
+
+    if let Some((obj_idx, sym_idx)) = unsupported_table {
+        let input = &layout_inputs[obj_idx];
+        bail!(
+            "{}: reference to Wasm table `{}` is not supported yet",
+            symbol_db.file(input.file_id),
+            wasm_symbol_name_str(input.data, &input.symbols[sym_idx]).unwrap_or_default()
+        );
+    }
 
     Ok(LayoutRelocScan {
         got_mem,
@@ -6403,11 +6473,14 @@ fn finalize_indirect_function_table(
         .context("Wasm indirect function table size overflow")?;
     for input in layout_inputs {
         for imp in &input.table_imports {
-            initial = initial.max(imp.initial);
+            if !imp.is_indirect_function_table {
+                continue;
+            }
+            initial = initial.max(imp.ty.initial);
             ensure!(
-                imp.element_type.is_func_ref(),
+                imp.ty.element_type.is_func_ref(),
                 "only funcref table imports are supported (got {:?})",
-                imp.element_type
+                imp.ty.element_type
             );
         }
     }
@@ -7767,11 +7840,7 @@ fn wasm_symbol_from_object(
         ..WasmSymbol::default()
     };
 
-    let skip_name = kind == object::wasm::SYM_TYPE_SECTION
-        || (kind == object::wasm::SYM_TYPE_TABLE
-            && flags.contains(object::wasm::SYM_UNDEFINED)
-            && !flags.contains(object::wasm::SYM_EXPLICIT_NAME));
-    if !skip_name {
+    if kind != object::wasm::SYM_TYPE_SECTION {
         let name = symbol
             .name()
             .map_err(|err| crate::error!("invalid Wasm symbol name: {err}"))?;
