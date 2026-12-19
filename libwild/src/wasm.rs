@@ -4977,6 +4977,13 @@ struct TlsGotFixup {
     offset: i32,
 }
 
+const I32_MEMARG: wasm_encoder::MemArg = wasm_encoder::MemArg {
+    offset: 0,
+    align: 2,
+    target: wasm_encoder::MemArgTarget::Memory(0),
+    ordering: None,
+};
+
 fn encode_init_tls_body(
     tls_base_global: u32,
     tls_size: u32,
@@ -4984,12 +4991,6 @@ fn encode_init_tls_body(
     fixups: &[TlsPointerFixup],
     got_fixups: &[TlsGotFixup],
 ) -> Result<Vec<u8>> {
-    let memarg = wasm_encoder::MemArg {
-        offset: 0,
-        align: 2,
-        target: wasm_encoder::MemArgTarget::Memory(0),
-        ordering: None,
-    };
     let mut func = wasm_encoder::Function::new([]);
     let mut ins = func.instructions();
     ins.local_get(0);
@@ -5023,7 +5024,7 @@ fn encode_init_tls_body(
         ins.global_get(tls_base_global);
         ins.i32_const(fixup.offset);
         ins.i32_add();
-        ins.i32_store(memarg);
+        ins.i32_store(I32_MEMARG);
     }
     for got in got_fixups {
         ins.global_get(tls_base_global);
@@ -5048,12 +5049,6 @@ fn encode_init_memory_body(
     main_tls: Option<MainThreadTls>,
 ) -> Result<Vec<u8>> {
     let flag = i32::try_from(flag).context("Wasm init-memory flag out of range")?;
-    let memarg = wasm_encoder::MemArg {
-        offset: 0,
-        align: 2,
-        target: wasm_encoder::MemArgTarget::Memory(0),
-        ordering: None,
-    };
     let mut func = wasm_encoder::Function::new([]);
     let mut ins = func.instructions();
     // (block $drop
@@ -5067,7 +5062,7 @@ fn encode_init_memory_body(
     ins.i32_const(flag);
     ins.i32_const(0);
     ins.i32_const(1);
-    ins.i32_atomic_rmw_cmpxchg(memarg);
+    ins.i32_atomic_rmw_cmpxchg(I32_MEMARG);
     ins.br_table([0, 1], 2);
     ins.end();
 
@@ -5099,10 +5094,10 @@ fn encode_init_memory_body(
 
     ins.i32_const(flag);
     ins.i32_const(2);
-    ins.i32_atomic_store(memarg);
+    ins.i32_atomic_store(I32_MEMARG);
     ins.i32_const(flag);
     ins.i32_const(-1);
-    ins.memory_atomic_notify(memarg);
+    ins.memory_atomic_notify(I32_MEMARG);
     ins.drop();
     // Skip the wait and join $drop. From here, 0 is $wait and 1 is $drop.
     ins.br(1);
@@ -5111,7 +5106,7 @@ fn encode_init_memory_body(
     ins.i32_const(flag);
     ins.i32_const(1);
     ins.i64_const(-1);
-    ins.memory_atomic_wait32(memarg);
+    ins.memory_atomic_wait32(I32_MEMARG);
     ins.drop();
     ins.end();
 
