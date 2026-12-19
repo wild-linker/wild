@@ -259,6 +259,13 @@ impl SectionHeader {
         self.payload_range.start as usize..self.payload_range.end as usize
     }
 
+    fn name<'data>(&self, data: &'data [u8]) -> Option<&'data [u8]> {
+        match &self.name_range {
+            Some(range) => data.get(range.start as usize..range.end as usize),
+            None => standard_section_name(self.id),
+        }
+    }
+
     /// For a custom section, its name and the payload that follows the name.
     fn custom_name_and_data<'data>(&self, data: &'data [u8]) -> Option<(&'data [u8], &'data [u8])> {
         let name_range = self.name_range.as_ref()?;
@@ -818,15 +825,7 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         self.sections
             .iter()
             .enumerate()
-            .find(|(_, header)| {
-                if let Some(name_range) = &header.name_range {
-                    self.data
-                        .get(name_range.start as usize..name_range.end as usize)
-                        == Some(needle)
-                } else {
-                    standard_section_name(header.id) == Some(needle)
-                }
-            })
+            .find(|(_, header)| header.name(self.data) == Some(needle))
             .map(|(i, header)| (object::SectionIndex(i), header))
     }
 
@@ -843,12 +842,9 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
             .sections
             .get(index.0)
             .with_context(|| format!("wasm section index {} out of range", index.0))?;
-        if let Some(name_range) = &header.name_range {
-            Ok(&self.data[name_range.start as usize..name_range.end as usize])
-        } else {
-            standard_section_name(header.id)
-                .with_context(|| format!("unknown wasm section id {}", header.id))
-        }
+        header
+            .name(self.data)
+            .with_context(|| format!("unknown wasm section id {}", header.id))
     }
 
     fn raw_section_data(
@@ -2481,11 +2477,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 if target == code_section_index || target == data_section_index {
                     return false;
                 }
-                !section
-                    .name_range
-                    .as_ref()
-                    .and_then(|r| file.data.get(r.start as usize..r.end as usize))
-                    .is_some_and(is_debug_section_name)
+                !section.name(file.data).is_some_and(is_debug_section_name)
             });
 
         let mut unsupported_output = Vec::new();
