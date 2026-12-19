@@ -6165,6 +6165,9 @@ fn write_gnu_property_notes<C: ElfClass>(
         let entry = rest.split_off_mut(..entry_size).unwrap();
 
         match note.data {
+            elf::GnuPropertyData::Empty => {
+                entry.copy_from_slice([note.ptype.0, 0].as_bytes());
+            }
             elf::GnuPropertyData::U32(data) => {
                 let (property_bytes, padding) = entry.split_at_mut(size_of::<NoteProperty>());
                 let property = NoteProperty::mut_from_bytes(property_bytes).unwrap();
