@@ -1206,22 +1206,13 @@ pub(crate) struct WasmNameInputs<'data> {
     // `--soname` when set, otherwise the output filename.
     pub(crate) module_name: String,
     pub(crate) demangle: bool,
-    pub(crate) memory_base_global: Option<u32>,
-    pub(crate) table_base_global: Option<u32>,
-    pub(crate) stack_pointer_global: Option<u32>,
-    pub(crate) tls_base_global: Option<u32>,
-    pub(crate) tls_size_global: Option<u32>,
-    pub(crate) tls_align_global: Option<u32>,
-    pub(crate) call_ctors_func: Option<u32>,
-    pub(crate) init_tls_func: Option<u32>,
-    pub(crate) init_memory_func: Option<u32>,
-    pub(crate) data_address_globals: Vec<(WasmLinkerSymbol, u32)>,
+    // `(index, name)` of each linker-defined function and global.
+    pub(crate) linker_functions: Vec<(u32, &'static str)>,
+    pub(crate) linker_globals: Vec<(u32, &'static str)>,
     pub(crate) got_mem_global_base: Option<u32>,
     pub(crate) got_func_global_base: Option<u32>,
     pub(crate) got_mem: Vec<WasmGotMemSource<'data>>,
     pub(crate) got_func_names: Vec<Option<&'data str>>,
-    /// Output function indices of `undefined_stub` bodies.
-    pub(crate) undefined_stub_funcs: Vec<u32>,
 }
 
 /// One `target_features` entry together with the input file that declared it.
@@ -5592,6 +5583,10 @@ fn wasm_name_inputs<'data>(
     demangle: bool,
     module_name: String,
 ) -> WasmNameInputs<'data> {
+    let symbol_name = |object_index: usize, symbol_offset: usize| {
+        let input = layout_inputs.get(object_index)?;
+        wasm_symbol_name_str(input.data, input.symbols.get(symbol_offset)?)
+    };
     let got_mem_sources = got_mem
         .entries
         .iter()
@@ -5599,53 +5594,37 @@ fn wasm_name_inputs<'data>(
             GotMemDef::Object {
                 object_index,
                 symbol_offset,
-            } => {
-                let name = layout_inputs.get(object_index).and_then(|input| {
-                    input
-                        .symbols
-                        .get(symbol_offset)
-                        .and_then(|sym| wasm_symbol_name_str(input.data, sym))
-                });
-                WasmGotMemSource::Symbol(name)
-            }
+            } => WasmGotMemSource::Symbol(symbol_name(object_index, symbol_offset)),
             GotMemDef::LinkerDefined(known) => WasmGotMemSource::LinkerDefined(known),
         })
         .collect();
     let got_func_names = got_func
         .entries
         .iter()
-        .map(|entry| {
-            layout_inputs.get(entry.object_index).and_then(|input| {
-                input
-                    .symbols
-                    .get(entry.symbol_offset)
-                    .and_then(|sym| wasm_symbol_name_str(input.data, sym))
-            })
-        })
+        .map(|entry| symbol_name(entry.object_index, entry.symbol_offset))
         .collect();
+
+    let mut linker_functions = Vec::new();
+    let mut linker_globals = Vec::new();
+    for sym in <WasmLinkerSymbol as strum::IntoEnumIterator>::iter() {
+        let name = <&str>::from(sym);
+        linker_functions.extend(indices.function_index(sym).map(|index| (index, name)));
+        linker_globals.extend(indices.global_index(sym).map(|index| (index, name)));
+    }
+    let init_memory = indices.init_memory_func;
+    linker_functions.extend(init_memory.map(|index| (index, "__wasm_init_memory")));
+    let stubs = indices.weak_undef_stubs.iter();
+    linker_functions.extend(stubs.filter_map(|stub| Some((stub.function_index, stub.name?))));
+
     WasmNameInputs {
         module_name,
         demangle,
-        memory_base_global: indices.memory_base_global,
-        table_base_global: indices.table_base_global,
-        stack_pointer_global: indices.stack_pointer_global,
-        tls_base_global: indices.tls_base_global,
-        tls_size_global: indices.tls_size_global,
-        tls_align_global: indices.tls_align_global,
-        call_ctors_func: indices.call_ctors_func,
-        init_tls_func: indices.init_tls_func,
-        init_memory_func: indices.init_memory_func,
-        data_address_globals: indices.data_address_globals.clone(),
+        linker_functions,
+        linker_globals,
         got_mem_global_base: indices.got_mem_global_base,
         got_func_global_base: indices.got_func_global_base,
         got_mem: got_mem_sources,
         got_func_names,
-        undefined_stub_funcs: indices
-            .weak_undef_stubs
-            .iter()
-            .filter(|stub| stub.name.is_some())
-            .map(|stub| stub.function_index)
-            .collect(),
     }
 }
 
