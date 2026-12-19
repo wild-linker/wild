@@ -2552,9 +2552,6 @@ impl<'data> WasmObjectLayoutInput<'data> {
         if file.standard_section_index[object::wasm::SEC_TABLE.0 as usize].is_some() {
             unsupported_output.push("table definition");
         }
-        if file.standard_section_index[object::wasm::SEC_START.0 as usize].is_some() {
-            unsupported_output.push("start");
-        }
         let all_module_functions = file.module_functions()?;
         ensure!(
             all_module_functions.len() == all_function_bodies.len(),
