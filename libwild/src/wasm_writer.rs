@@ -2107,9 +2107,7 @@ pub(crate) fn build_target_features_section<'a>(
 ) -> Result<Option<wasm_encoder::CustomSection<'static>>> {
     // `--no-check-features` with `--features` keeps only the explicit names.
     let (mut used, disallowed) = if explicit_features.is_none() || check_features {
-        crate::wasm::collect_target_feature_sets(
-            features.iter().map(|entry| (entry.file_id, entry.feature)),
-        )?
+        crate::wasm::collect_target_feature_sets(features)?
     } else {
         (HashSet::new(), Default::default())
     };

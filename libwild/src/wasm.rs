@@ -1264,14 +1264,9 @@ pub(crate) fn wasm_symbol_name_str<'data>(
     core::str::from_utf8(bytes).ok()
 }
 
-/// Collect used / disallowed `target_features` entries from an iterator of `(FileId, feature)`.
+/// Collect used / disallowed `target_features` entries.
 pub(crate) fn collect_target_feature_sets<'data>(
-    entries: impl IntoIterator<
-        Item = (
-            crate::input_data::FileId,
-            object::wasm::TargetFeature<'data>,
-        ),
-    >,
+    entries: &[WasmInputTargetFeature<'data>],
 ) -> Result<(
     HashSet<&'data str>,
     HashMap<&'data str, crate::input_data::FileId>,
@@ -1280,7 +1275,7 @@ pub(crate) fn collect_target_feature_sets<'data>(
     // First file that disallowed each feature.
     let mut disallowed: HashMap<&'data str, crate::input_data::FileId> = HashMap::new();
 
-    for (file_id, feature) in entries {
+    for &WasmInputTargetFeature { file_id, feature } in entries {
         match feature.prefix {
             object::wasm::FEATURE_PREFIX_USED => {
                 used.insert(feature.name);
@@ -1300,23 +1295,6 @@ pub(crate) fn collect_target_feature_sets<'data>(
     Ok((used, disallowed))
 }
 
-fn layout_input_target_features<'a, 'data>(
-    layout_inputs: &'a [WasmObjectLayoutInput<'data>],
-) -> impl Iterator<
-    Item = (
-        crate::input_data::FileId,
-        object::wasm::TargetFeature<'data>,
-    ),
-> + 'a {
-    layout_inputs.iter().flat_map(|input| {
-        input
-            .target_features
-            .iter()
-            .copied()
-            .map(move |feature| (input.file_id, feature))
-    })
-}
-
 pub(crate) fn apply_explicit_features<'a>(
     used: &mut HashSet<&'a str>,
     extra_features: &'a [String],
@@ -1331,14 +1309,13 @@ pub(crate) fn apply_explicit_features<'a>(
 
 /// Shared memory requires `atomics` and `bulk-memory`.
 fn validate_shared_memory_features(
-    layout_inputs: &[WasmObjectLayoutInput<'_>],
+    target_features: &[WasmInputTargetFeature<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
 ) -> Result {
     if !symbol_db.args.check_features {
         return Ok(());
     }
-    let (mut used, disallowed) =
-        collect_target_feature_sets(layout_input_target_features(layout_inputs))?;
+    let (mut used, disallowed) = collect_target_feature_sets(target_features)?;
     if let Some(&file_id) = disallowed.get("shared-mem") {
         bail!(
             "--shared-memory is disallowed by {} because it was not compiled with 'atomics' or 'bulk-memory' features.",
@@ -5641,6 +5618,7 @@ struct DynamicExports<'data> {
 /// Collect symbols to export for `--export-dynamic`, in input order.
 fn collect_dynamic_exports<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
+    target_features: &[WasmInputTargetFeature<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
 ) -> Result<DynamicExports<'data>> {
     let mut exports = DynamicExports::default();
@@ -5648,7 +5626,7 @@ fn collect_dynamic_exports<'data>(
         return Ok(exports);
     }
     let mut used_features = if symbol_db.args.features.is_none() {
-        collect_target_feature_sets(layout_input_target_features(layout_inputs))?.0
+        collect_target_feature_sets(target_features)?.0
     } else {
         HashSet::new()
     };
@@ -5834,8 +5812,21 @@ where
             .collect::<Result<Vec<_>>>()?
     };
 
+    let target_features: Vec<_> = layout_inputs
+        .iter()
+        .flat_map(|input| {
+            input
+                .target_features
+                .iter()
+                .copied()
+                .map(|feature| WasmInputTargetFeature {
+                    file_id: input.file_id,
+                    feature,
+                })
+        })
+        .collect();
     if symbol_db.args.shared_memory {
-        validate_shared_memory_features(&layout_inputs, symbol_db)?;
+        validate_shared_memory_features(&target_features, symbol_db)?;
     }
 
     let file_id_to_index: HashMap<crate::input_data::FileId, usize> = layout_inputs
@@ -5848,7 +5839,7 @@ where
     let has_init_funcs = layout_inputs
         .iter()
         .any(|input| !input.init_funcs.is_empty());
-    let dynamic_exports = collect_dynamic_exports(&layout_inputs, symbol_db)?;
+    let dynamic_exports = collect_dynamic_exports(&layout_inputs, &target_features, symbol_db)?;
     let force_data_exports = collect_force_data_exports(
         &layout_inputs,
         symbol_db,
@@ -6219,19 +6210,7 @@ where
             symbol_db.args.module_name(),
         );
     }
-    layout.target_feature_inputs = layout_inputs
-        .iter()
-        .flat_map(|input| {
-            input
-                .target_features
-                .iter()
-                .copied()
-                .map(|feature| WasmInputTargetFeature {
-                    file_id: input.file_id,
-                    feature,
-                })
-        })
-        .collect();
+    layout.target_feature_inputs = target_features;
     layout.extra_features = &symbol_db.args.extra_features;
     layout.features = symbol_db.args.features.as_deref();
     if symbol_db.args.emit_stripped_section(PRODUCERS_SECTION_NAME) {
