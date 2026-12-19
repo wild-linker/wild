@@ -1,0 +1,93 @@
+//#AbstractConfig:base
+//#Mode:dynamic
+//#Object:runtime.c
+//#CompArgs:-fPIE
+//#CompSoArgs:-fPIC
+//#LinkArgs:-no-pie
+//#Shared:shlib-non-exported-lib.c
+//#DiffIgnore:.dynamic.DT_NEEDED
+//#DiffIgnore:.dynamic.DT_RELA
+//#DiffIgnore:.dynamic.DT_RELAENT
+
+//#Config:exported:base
+//#ExpectDynSym:need
+
+//#Config:hidden:base
+//#CompArgs:-DHIDDEN
+//#ExpectError:need
+//#ExpectErrorWild:non-exported symbol .*need.* referenced by DSO
+
+//#Config:visibility-flag:base
+//#CompArgs:-fvisibility=hidden
+//#ExpectError:need
+
+//#Config:version-script:base
+//#LinkArgs:--version-script=./local.map
+//#ExpectError:need
+
+//#AbstractConfig:permitted:base
+//#CompArgs:-DHIDDEN
+//#RunEnabled:false
+//#NoDynSym:need
+
+//#Config:allow:permitted
+//#ReferenceLinkers:lld
+//#LinkArgs:--allow-shlib-undefined
+
+//#Config:warn:permitted
+//#ReferenceLinkers:
+//#LinkArgs:--warn-unresolved-symbols
+//#ExpectWarningWild:non-exported symbol .*need.* referenced by DSO
+
+//#Config:ignore:permitted
+//#ReferenceLinkers:
+//#LinkArgs:--unresolved-symbols=ignore-in-shared-libs
+
+//#Config:weak:base
+//#CompArgs:-DHIDDEN
+//#CompSoArgs:-DWEAK
+//#NoDynSym:need
+
+// An overridden DSO definition is not an undefined reference.
+//#Config:defined:base
+//#CompArgs:-DHIDDEN
+//#CompSoArgs:-DDEFINED
+//#NoDynSym:need
+
+// BFD can accept this case with the GCC LTO plugin.
+//#Config:gcc-lto:hidden
+//#Compiler:gcc
+//#LinkerDriver:gcc
+//#RequiresLinkerPlugin:true
+//#ReferenceLinkers:
+//#CompArgs:-flto -O2
+//#LinkArgs:-flto -nostdlib
+
+//#AbstractConfig:llvm:hidden
+//#Compiler:clang
+//#LinkerDriver:clang
+//#RequiresLlvmLto:true
+//#ReferenceLinkers:lld
+//#LinkArgs:-nostdlib
+
+//#Config:llvm-lto:llvm
+//#CompArgs:-flto -O2
+
+//#Config:llvm-thin-lto:llvm
+//#CompArgs:-flto=thin -O2
+
+#include "../common/runtime.h"
+
+#ifdef HIDDEN
+__attribute__((visibility("hidden")))
+#endif
+int need(void) {
+  return 42;
+}
+
+int library_call(void);
+
+void _start(void) {
+  runtime_init();
+  exit_syscall(library_call());
+}
