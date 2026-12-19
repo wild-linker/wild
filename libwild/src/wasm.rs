@@ -17,6 +17,7 @@ use crate::output_section_id::SectionName;
 use crate::part_id::PartId;
 use crate::platform;
 use crate::platform::Args as _;
+use crate::platform::Symbol as _;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
@@ -301,32 +302,12 @@ pub(crate) struct WasmSymbol {
 }
 
 impl WasmSymbol {
-    pub(crate) fn is_undefined(&self) -> bool {
-        self.flags.contains(object::wasm::SYM_UNDEFINED)
-    }
-
-    pub(crate) fn is_weak(&self) -> bool {
-        self.flags.binding() == object::wasm::SYM_BINDING_WEAK
-    }
-
-    pub(crate) fn is_local(&self) -> bool {
-        self.flags.binding() == object::wasm::SYM_BINDING_LOCAL
-    }
-
-    pub(crate) fn is_hidden(&self) -> bool {
-        self.flags.visibility() == object::wasm::SYM_VISIBILITY_HIDDEN
-    }
-
     pub(crate) fn is_explicit_name(&self) -> bool {
         self.flags.contains(object::wasm::SYM_EXPLICIT_NAME)
     }
 
     fn requires_definition(&self) -> bool {
         self.is_undefined() && !self.is_weak() && !self.is_explicit_name()
-    }
-
-    fn has_name(&self) -> bool {
-        self.name_len != 0
     }
 
     fn name_range(&self) -> Range<usize> {
@@ -951,11 +932,11 @@ impl platform::SectionFlags for SectionFlags {
 
 impl platform::Symbol for WasmSymbol {
     fn is_undefined(&self) -> bool {
-        WasmSymbol::is_undefined(self)
+        self.flags.contains(object::wasm::SYM_UNDEFINED)
     }
 
     fn is_local(&self) -> bool {
-        WasmSymbol::is_local(self)
+        self.flags.binding() == object::wasm::SYM_BINDING_LOCAL
     }
 
     fn is_absolute(&self) -> bool {
@@ -963,7 +944,7 @@ impl platform::Symbol for WasmSymbol {
     }
 
     fn is_weak(&self) -> bool {
-        WasmSymbol::is_weak(self)
+        self.flags.binding() == object::wasm::SYM_BINDING_WEAK
     }
 
     fn visibility(&self) -> crate::symbol_db::Visibility {
@@ -986,7 +967,7 @@ impl platform::Symbol for WasmSymbol {
     }
 
     fn has_name(&self) -> bool {
-        WasmSymbol::has_name(self)
+        self.name_len != 0
     }
 
     fn debug_string(&self) -> String {
@@ -1002,7 +983,7 @@ impl platform::Symbol for WasmSymbol {
     }
 
     fn is_hidden(&self) -> bool {
-        WasmSymbol::is_hidden(self)
+        self.flags.visibility() == object::wasm::SYM_VISIBILITY_HIDDEN
     }
 
     fn with_hidden(mut self, hidden: bool) -> Self {

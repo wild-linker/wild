@@ -8,6 +8,7 @@ use crate::file_writer::SizedOutput;
 use crate::file_writer::split_output_into_sections;
 use crate::layout::Layout;
 use crate::platform::Arch;
+use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
