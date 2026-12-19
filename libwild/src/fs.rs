@@ -572,7 +572,9 @@ impl FileSystem for OsFileSystem {
         let path = &output.path;
         let defaults = OutputFileDefaults::for_file(file);
 
-        let fallocate = options.fallocate.unwrap_or(defaults.fallocate);
+        let fallocate = options
+            .fallocate
+            .unwrap_or_else(|| defaults.should_fallocate(file, options.size));
         let huge_pages_required = options.madvise_huge_pages == Some(true);
         let madvise_huge_pages = options
             .madvise_huge_pages
@@ -586,9 +588,17 @@ impl FileSystem for OsFileSystem {
         output.cleanup_on_drop = true;
         let set_len_result = file.set_len(options.size);
 
+        // Extending the file with `set_len` doesn't reserve space for it, so if the filesystem is
+        // full, writing through the mapping would later fail with SIGBUS. Running out of space
+        // therefore has to be reported here, even if we weren't asked to preallocate. Other
+        // failures, e.g. because fallocate isn't supported, matter only if it was requested.
         if fallocate
             && let Err(error) = crate::host::fs::preallocate(file, options.size)
-            && options.fallocate.is_some()
+            && (options.fallocate.is_some()
+                || matches!(
+                    error.kind(),
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+                ))
         {
             return Err(error).with_context(|| format!("Failed to fallocate `{}`", path.display()));
         }
@@ -772,6 +782,12 @@ fn advise_huge_pages_if_requested(mmap: &memmap2::MmapMut, requested: bool) -> R
 struct OutputFileDefaults {
     write_mode: FileWriteMode,
     fallocate: bool,
+    /// Whether to fallocate only if the filesystem is short of space. Fallocate on some
+    /// filesystems is slow, since it allocates and clears all the pages on one thread, whereas
+    /// writing through the mapping does that on many. We only need it to turn running out of space
+    /// into an error rather than SIGBUS, so there's no point in paying for it when there's plenty
+    /// of space.
+    fallocate_if_low_on_space: bool,
     madvise_huge_pages: bool,
 }
 
@@ -784,6 +800,7 @@ impl OutputFileDefaults {
                 FileWriteMode::Mmap
             },
             fallocate: false,
+            fallocate_if_low_on_space: false,
             madvise_huge_pages: true,
         };
 
@@ -802,13 +819,27 @@ impl OutputFileDefaults {
             Some(FilesystemKind::Vfat) => {
                 defaults.write_mode = FileWriteMode::BufferThenWrite;
             }
+            // Fallocate reserves space up front, so that we get an error rather than SIGBUS if the
+            // filesystem fills up while we write through the mapping.
             Some(FilesystemKind::Ext4 | FilesystemKind::Xfs) => {
                 defaults.fallocate = true;
+            }
+            Some(FilesystemKind::Tmpfs) => {
+                defaults.fallocate_if_low_on_space = true;
             }
             Some(FilesystemKind::Btrfs | FilesystemKind::Other) | None => {}
         }
 
         defaults
+    }
+
+    fn should_fallocate(&self, file: &std::fs::File, output_size: u64) -> bool {
+        self.fallocate
+            || (self.fallocate_if_low_on_space
+                && crate::host::fs::available_space(file).is_some_and(|available| {
+                    // Allow for other things using space while we write.
+                    available < output_size.saturating_mul(2)
+                }))
     }
 }
 
