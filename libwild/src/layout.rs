@@ -6969,7 +6969,7 @@ fn compute_layout_sections<'data, P: Platform>(
                             );
                         }
                     }
-                    if !is_top_level {
+                    if !is_top_level && !headers_segment_active {
                         let merge_target = output_sections.primary_output_section(section_id);
                         let section_flags = output_sections.section_flags(merge_target);
                         if section_flags.is_alloc()
