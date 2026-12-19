@@ -155,6 +155,7 @@ use rayon::Scope;
 use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::num::NonZeroU32;
@@ -2844,12 +2845,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             .format_specific
             .copy_relocations
             .entry(address)
-            .or_insert_with(|| CopyRelocationInfo {
-                symbol_id,
-                is_weak: symbol.is_weak(),
-            });
+            .or_insert_with(|| CopyRelocationInfo::new(symbol_id, symbol.is_weak(), symbol.size()));
 
-        info.add_symbol(symbol_id, symbol.is_weak(), resources);
+        info.add_symbol(symbol_id, symbol.is_weak(), symbol.size(), resources);
 
         Ok(())
     }
@@ -7092,13 +7090,19 @@ impl platform::NonAddressableIndexes for NonAddressableIndexes {
 }
 
 struct CopyRelocationInfo {
-    /// The symbol ID for which we'll actually generate the copy relocation. Initially, this is
-    /// just the first symbol at a particular address for which we requested a copy relocation,
-    /// then later we may update it to point to a different symbol if that first symbol was
-    /// weak.
+    /// The symbol ID for which we'll actually generate the copy relocation. See
+    /// `CopyRelocationInfo::consider_symbol` for how we choose it.
     symbol_id: SymbolId,
 
     is_weak: bool,
+
+    /// The size of `symbol_id`, which is the largest of the symbols at this address that we've
+    /// seen so far.
+    size: u64,
+
+    /// The first non-weak symbol at this address that we were asked to copy-relocate, if any. We
+    /// track this separately from `symbol_id`, since that might be a weak symbol.
+    non_weak_request: Option<SymbolId>,
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -9246,8 +9250,8 @@ fn section_headers_size<C: ElfClass>(header_info: &layout::HeaderInfo) -> u64 {
 }
 
 /// Where we've decided that we need copy relocations, look for symbols with the same address as the
-/// symbols with copy relocations. If the other symbol is non-weak, then we do the copy relocation
-/// for that symbol instead. We also request dynamic symbol definitions for each copy relocation.
+/// symbols with copy relocations. We may do the copy relocation for one of those symbols instead.
+/// We also request dynamic symbol definitions for each copy relocation.
 /// For that reason, this needs to be done before we merge dynamic symbol definitions.
 fn finalise_copy_relocations<'data, C: ElfClass>(
     group_states: &mut [layout::GroupState<'data, Elf<C>>],
@@ -9278,9 +9282,9 @@ fn finalise_copy_relocations<'data, C: ElfClass>(
     })
 }
 
-/// Looks for any non-weak symbols at the same addresses as any of our copy relocations. If
-/// found, we'll generate the copy relocation for the strong symbol instead of weak symbol at
-/// the same address.
+/// Looks at all symbols at the same addresses as any of our copy relocations, so that each copy
+/// relocation is for the largest symbol at its address. Each of those symbols gets a dynamic
+/// symbol, so we also keep their versions.
 fn select_copy_relocation_alternatives<'data, C: ElfClass>(
     state: &mut layout::DynamicLayoutState<'data, Elf<C>>,
     per_symbol_flags: &AtomicPerSymbolFlags,
@@ -9305,12 +9309,9 @@ fn select_copy_relocation_alternatives<'data, C: ElfClass>(
             .get_atomic(symbol_id)
             .fetch_or(ValueFlags::COPY_RELOCATION);
 
-        if symbol.is_weak() || !info.is_weak || info.symbol_id == symbol_id {
-            continue;
-        }
+        info.consider_symbol(symbol_id, symbol.is_weak(), symbol.size());
 
-        info.symbol_id = symbol_id;
-        info.is_weak = false;
+        state.object.dynamic_symbol_used(i, state)?;
     }
 
     Ok(())
@@ -9377,26 +9378,50 @@ fn copy_relocation_storage<C: ElfClass>(
 }
 
 impl CopyRelocationInfo {
+    fn new(symbol_id: SymbolId, is_weak: bool, size: u64) -> Self {
+        Self {
+            symbol_id,
+            is_weak,
+            size,
+            non_weak_request: None,
+        }
+    }
+
     fn add_symbol<'data, P: Platform>(
         &mut self,
         symbol_id: SymbolId,
         is_weak: bool,
+        size: u64,
         resources: &layout::GraphResources<'data, '_, P>,
     ) {
-        if self.symbol_id == symbol_id || is_weak {
-            return;
+        if !is_weak {
+            match self.non_weak_request {
+                Some(other) if other != symbol_id => {
+                    resources.symbol_db.warning(format!(
+                        "Multiple non-weak symbols at the same address have copy relocations: {}, {}",
+                        resources.symbol_debug(other),
+                        resources.symbol_debug(symbol_id)
+                    ));
+                }
+                _ => self.non_weak_request = Some(symbol_id),
+            }
         }
 
-        if !self.is_weak {
-            resources.symbol_db.warning(format!(
-                "Multiple non-weak symbols at the same address have copy relocations: {}, {}",
-                resources.symbol_debug(self.symbol_id),
-                resources.symbol_debug(symbol_id)
-            ));
-        }
+        self.consider_symbol(symbol_id, is_weak, size);
+    }
 
-        self.symbol_id = symbol_id;
-        self.is_weak = false;
+    /// Requests arrive in an order that depends on thread scheduling, so the choice mustn't depend
+    /// on it. The dynamic loader copies only the size of the symbol named in the copy relocation,
+    /// so we pick the largest symbol, then non-weak, then the lowest symbol ID.
+    fn consider_symbol(&mut self, symbol_id: SymbolId, is_weak: bool, size: u64) {
+        let key =
+            |size: u64, is_weak: bool, symbol_id: SymbolId| (size, !is_weak, Reverse(symbol_id));
+
+        if key(size, is_weak, symbol_id) > key(self.size, self.is_weak, self.symbol_id) {
+            self.symbol_id = symbol_id;
+            self.is_weak = is_weak;
+            self.size = size;
+        }
     }
 }
 
