@@ -1291,8 +1291,11 @@ impl RelocationKindInfo {
             anyhow::bail!("Unexpected size for the addition/subtraction relocation");
         };
         let rel_size = usize::from(rel_size);
-        read_data[..rel_size]
-            .copy_from_slice(&content[offset_in_section..offset_in_section + rel_size]);
+        let field = offset_in_section
+            .checked_add(rel_size)
+            .and_then(|end| content.get(offset_in_section..end))
+            .context("Relocation outside of bounds of section")?;
+        read_data[..rel_size].copy_from_slice(field);
         let current_value = u64::from_le_bytes(read_data);
 
         match self.kind {
@@ -1352,6 +1355,62 @@ mod tests {
             &aarch64_rel_type_to_string(object::elf::RelocationType(64)),
             "Unknown aarch64 relocation type 0x40"
         );
+    }
+
+    #[test]
+    fn adjust_value_based_on_content_checks_bounds() {
+        let relocations = [
+            crate::riscv::relocation_type_from_raw(R_RISCV_ADD16),
+            crate::riscv::relocation_type_from_raw(R_RISCV_ADD32),
+            crate::riscv::relocation_type_from_raw(R_RISCV_ADD64),
+            crate::riscv::relocation_type_from_raw(R_RISCV_SUB16),
+            crate::riscv::relocation_type_from_raw(R_RISCV_SUB32),
+            crate::riscv::relocation_type_from_raw(R_RISCV_SUB64),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD16),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD24),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD32),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD64),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB16),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB24),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB32),
+            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB64),
+        ];
+
+        for info in relocations {
+            let info = info.unwrap();
+            let RelocationSize::ByteSize(size) = info.size else {
+                panic!("Expected a byte size for {info:?}");
+            };
+            let size = usize::from(size);
+
+            // A field that exactly fits.
+            let mut content = vec![0; size + 1];
+            content[1] = 1;
+            let expected = if info.kind == RelocationKind::AbsoluteAddition {
+                1 + 2
+            } else {
+                1u64.wrapping_sub(2)
+            };
+            assert_eq!(
+                info.adjust_value_based_on_content(2, &content, 1).unwrap(),
+                expected
+            );
+
+            // One byte short, a field that starts at the end, and an offset that overflows.
+            for (content, offset) in [
+                (&content[..size], 1),
+                (&content[..], size + 1),
+                (&content[..], usize::MAX),
+            ] {
+                let error = info
+                    .adjust_value_based_on_content(2, content, offset)
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("outside of bounds"),
+                    "{info:?}: {error}"
+                );
+            }
+        }
     }
 
     #[test]
