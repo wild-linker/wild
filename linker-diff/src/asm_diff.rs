@@ -2830,6 +2830,7 @@ impl<'data> RelaxationTester<'data> {
             | RelocationKind::None
             | RelocationKind::Alignment
             | RelocationKind::MachoAddition
+            | RelocationKind::GpRelative
             | RelocationKind::MachoSubtraction => 0,
         };
 
@@ -3029,6 +3030,7 @@ fn value_kind_for_relocation<A: Arch>(
         RelocationKind::Relative
         | RelocationKind::RelativeRiscVLow12
         | RelocationKind::RelativeLoongArchHigh
+        | RelocationKind::GpRelative
         | RelocationKind::SymRelGotBase => {
             return None;
         }
@@ -4219,6 +4221,7 @@ impl<'data> GotIndex<'data> {
                 | RelocationKind::PairSubtractionULEB128LoongArch
                 | RelocationKind::Alignment
                 | RelocationKind::MachoAddition
+                | RelocationKind::GpRelative
                 | RelocationKind::MachoSubtraction => Ok(Referent::Absolute(raw_value)),
                 RelocationKind::TlsGd
                 | RelocationKind::TlsGdGot

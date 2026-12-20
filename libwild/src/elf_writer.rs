@@ -5128,6 +5128,14 @@ fn apply_relocation<
             .wrapping_add(addend as u64)
             .wrapping_add(bias)
             .wrapping_sub(A::tp_offset_start(layout)),
+        RelocationKind::GpRelative => resolution
+            .value()
+            .wrapping_add(addend as u64)
+            .wrapping_add(bias)
+            .wrapping_sub(
+                A::gp_address(layout)
+                    .context("GP-relative relocation without __global_pointer$ symbol")?,
+            ),
         RelocationKind::TlsDesc => resolution
             .tls_descriptor_got_address()?
             .wrapping_add(addend as u64)

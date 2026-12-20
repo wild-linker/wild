@@ -53,12 +53,16 @@ pub enum RelaxationKind {
     /// Rewrite 4-byte `lui rd, imm` to 2-byte `c.lui rd, nzimm`.
     Hi20ToCLui,
 
-    /// Delete the `lui` instruction entirely when `%hi(value)` is zero.
+    /// Delete the `lui` instruction entirely when `%hi(value)` is zero, or when `gp` is close.
     Hi20Delete,
 
     /// Rewrite the `rs1` field of an I-type or S-type instruction from the deleted `lui`'s `rd` to
     /// `x0`.
     Lo12Rs1ToZero,
+
+    /// Rewrite the `rs1` field of an I-type or S-type instruction from the deleted `lui`'s `rd` to
+    /// the global pointer `gp`/`x3` register.
+    Lo12Rs1ToGp,
 }
 
 impl RelaxationKind {
@@ -91,6 +95,11 @@ impl RelaxationKind {
             RelaxationKind::Lo12Rs1ToZero => {
                 let word = u32_from_slice(&section_bytes[offset..]);
                 let word = word & !RS1_MASK;
+                section_bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            RelaxationKind::Lo12Rs1ToGp => {
+                let word = u32_from_slice(&section_bytes[offset..]);
+                let word = (word & !RS1_MASK) | (3 << 15);
                 section_bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
@@ -145,6 +154,22 @@ impl RelaxationKind {
             size: RelocationSize::bit_mask_riscv(0, 32, RiscVInstruction::CluiType),
             mask: None,
             range: AllowedRange::new(-(2i64.pow(31)), 2i64.pow(32)),
+            alignment: 1,
+            bias: None,
+            thunkable: false,
+            implicit_addend: false,
+        }
+    }
+
+    /// Returns the `RelocationKindInfo` to use when a LO12 relocation has been relaxed to use the
+    /// global pointer register (x3).
+    #[must_use]
+    pub fn gp_rel_info(instruction: RiscVInstruction) -> RelocationKindInfo {
+        RelocationKindInfo {
+            kind: RelocationKind::GpRelative,
+            size: RelocationSize::bit_mask_riscv(0, 32, instruction),
+            mask: None,
+            range: AllowedRange::new(*GP_RANGE.start(), *GP_RANGE.end() + 1),
             alignment: 1,
             bias: None,
             thunkable: false,

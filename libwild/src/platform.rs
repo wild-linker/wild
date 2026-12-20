@@ -173,6 +173,11 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// https://maskray.me/blog/2021-02-14-all-about-thread-local-storage#tls-variants
     fn tp_offset_start(layout: &Layout<Self::Platform>) -> u64;
 
+    /// Get position of the __global_pointer$ (gp).
+    fn gp_address(_layout: &Layout<Self::Platform>) -> Option<u64> {
+        None
+    }
+
     /// Address subtracted by a DTPREL relocation.
     ///
     /// Allocated relocations in a shared object pass `for_shared_object`. Debug relocations pass

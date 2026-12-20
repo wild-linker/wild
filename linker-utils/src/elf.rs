@@ -580,6 +580,9 @@ pub enum RelocationKind {
     /// A Mach-O specific relocation where the relocation holds a symbol's address that is
     /// subtracted from the subsequent relocation (ARM64_RELOC_UNSIGNED).
     MachoSubtraction,
+
+    /// The address of a symbol relative to the global pointer (S + A - GP).
+    GpRelative,
 }
 
 impl RelocationKind {

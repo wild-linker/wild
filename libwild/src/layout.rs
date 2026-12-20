@@ -3922,6 +3922,7 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::SymRelGotBase
         | RelocationKind::PairSubtractionULEB128RiscV
         | RelocationKind::PairSubtractionULEB128LoongArch
+        | RelocationKind::GpRelative
         | RelocationKind::MachoSubtraction => ValueFlags::DIRECT,
         RelocationKind::SymbolSize => ValueFlags::SYMBOL_SIZE,
         RelocationKind::None

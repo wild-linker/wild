@@ -16,6 +16,7 @@ use crate::platform::Platform;
 use crate::platform::PreviousRelocationInfo;
 use crate::platform::RelaxSymbolInfo;
 use crate::platform::Relocation;
+use crate::symbol::UnversionedSymbolName;
 use itertools::Itertools;
 use linker_utils::elf::DynamicRelocationKind;
 use linker_utils::elf::RISCV_TLS_DTV_OFFSET;
@@ -139,6 +140,15 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         layout.tls_start_address_aligned()
     }
 
+    fn gp_address(layout: &crate::layout::Layout<Self::Platform>) -> Option<u64> {
+        let name = Self::global_pointer_symbol_name()?;
+        let prehashed_name = UnversionedSymbolName::prehashed(name.as_bytes());
+        let id = layout.symbol_db.get_unversioned(&prehashed_name)?;
+        let resolution = layout.merged_symbol_resolution(id)?;
+
+        Some(resolution.value())
+    }
+
     fn get_property_class(_property_type: u32) -> Option<crate::elf::PropertyClass> {
         None
     }
@@ -254,7 +264,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         relax_deltas: Option<&SectionRelaxDeltas>,
         sym_addr: u64,
         _section_address: u64,
-        _rel_addend: i64,
+        rel_addend: i64,
         _previous_relocation: Option<PreviousRelocationInfo<object::elf::RelocationType>>,
     ) -> Option<Self::Relaxation>
     where
@@ -326,9 +336,25 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 if let Some(deltas) = relax_deltas {
                     let input_offset = deltas.output_to_input_offset(offset_in_section);
                     if deltas.has_delta_at(input_offset) {
+                        let value = sym_addr.wrapping_add(rel_addend as u64);
+
+                        if RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
+                            return Some(Relaxation {
+                                kind: RelaxationKind::Lo12Rs1ToZero,
+                                rel_info: relocation,
+                                mandatory: false,
+                            });
+                        }
+
+                        let instruction = if relocation_kind == object::elf::R_RISCV_LO12_I {
+                            RiscVInstruction::IType
+                        } else {
+                            RiscVInstruction::SType
+                        };
+
                         return Some(Relaxation {
-                            kind: RelaxationKind::Lo12Rs1ToZero,
-                            rel_info: relocation,
+                            kind: RelaxationKind::Lo12Rs1ToGp,
+                            rel_info: RelaxationKind::gp_rel_info(instruction),
                             mandatory: false,
                         });
                     }
@@ -651,11 +677,15 @@ fn collect_relaxation_deltas<C: ElfClass, R: Relocation<Platform = Elf<C>>>(
                     && let Some(info) = resolve_symbol(sym_idx)
                     && !info.is_interposable
                     && !info.is_ifunc
-                    && RelaxationKind::hi20_is_zero(
-                        (info.output_address as i64 + addend) as u64,
-                        C::ADDRESS_SIZE,
-                    )
+                    && {
+                        let value = (info.output_address as i64 + addend) as u64;
+                        RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE)
+                            || gp_address
+                                .is_some_and(|gp| distance_fits_gp(value as i64 - gp as i64))
+                    }
                 {
+                    // Mark the LO12 instruction for rewriting. Its lui was deleted, either because
+                    // %hi is zero or because the value is reachable from gp.
                     raw_deltas.push((lo12_offset, 0));
                 }
                 prev_call = None;
