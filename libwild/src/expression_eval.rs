@@ -285,6 +285,8 @@ fn arithmetic_binary_op(
         *kind = ExpressionValueKind::Address;
     };
 
+    let mut has_rel_and_loc = false;
+
     match (kind_l, kind_r) {
         (ExpressionValueKind::Relative(sec_l), ExpressionValueKind::Relative(sec_r)) => {
             if sec_l != sec_r || !is_in_section {
@@ -298,6 +300,9 @@ fn arithmetic_binary_op(
             | ExpressionValueKind::Address
             | ExpressionValueKind::Location(..),
         ) => {
+            if matches!(kind_r, ExpressionValueKind::Location(_)) {
+                has_rel_and_loc = true;
+            }
             normalize_rel(&mut val_l, &mut kind_l, sec_l);
         }
         (
@@ -306,6 +311,9 @@ fn arithmetic_binary_op(
             | ExpressionValueKind::Location(..),
             ExpressionValueKind::Relative(sec_r),
         ) => {
+            if matches!(kind_l, ExpressionValueKind::Location(_)) {
+                has_rel_and_loc = true;
+            }
             normalize_rel(&mut val_r, &mut kind_r, sec_r);
         }
         (ExpressionValueKind::Relative(sec_l), ExpressionValueKind::Number) if !is_in_section => {
@@ -339,24 +347,26 @@ fn arithmetic_binary_op(
         }
     } else if kind_l.is_number() && kind_r.is_number() {
         ExpressionValueKind::Number
-    } else if let Some(loc_sec) = match (kind_l, kind_r) {
-        (
-            ExpressionValueKind::Location(sec),
-            ExpressionValueKind::Number
-            | ExpressionValueKind::Absolute
-            | ExpressionValueKind::Address,
-        )
-        | (
-            ExpressionValueKind::Number
-            | ExpressionValueKind::Absolute
-            | ExpressionValueKind::Address,
-            ExpressionValueKind::Location(sec),
-        ) => Some(sec),
-        (ExpressionValueKind::Location(s1), ExpressionValueKind::Location(s2)) if s1 == s2 => {
-            Some(s1)
+    } else if !has_rel_and_loc
+        && let Some(loc_sec) = match (kind_l, kind_r) {
+            (
+                ExpressionValueKind::Location(sec),
+                ExpressionValueKind::Number
+                | ExpressionValueKind::Absolute
+                | ExpressionValueKind::Address,
+            )
+            | (
+                ExpressionValueKind::Number
+                | ExpressionValueKind::Absolute
+                | ExpressionValueKind::Address,
+                ExpressionValueKind::Location(sec),
+            ) => Some(sec),
+            (ExpressionValueKind::Location(s1), ExpressionValueKind::Location(s2)) if s1 == s2 => {
+                Some(s1)
+            }
+            _ => None,
         }
-        _ => None,
-    } {
+    {
         ExpressionValueKind::Location(loc_sec)
     } else {
         ExpressionValueKind::Absolute
@@ -457,8 +467,7 @@ fn min_max_binary_op(
     }
 
     let is_in_section = current_section.is_some();
-    let value_kind = if l_kind.section_id().is_some() && l_kind.section_id() == r_kind.section_id()
-    {
+    let value_kind = if l_kind.section_id().is_some() && l_kind == r_kind {
         l_kind
     } else if l_kind.is_number() && r_kind.is_number() {
         ExpressionValueKind::Number

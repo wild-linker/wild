@@ -129,6 +129,8 @@
 //#ExpectSym:mid_align_num is_abs=true,address=0x30
 //#ExpectSym:mid_abs is_abs=true,address=0x20
 //#ExpectSym:mid_loc section=".data",address=0x20019
+//#ExpectSym:mid_min is_abs=true,address=0x20000
+//#ExpectSym:mid_max is_abs=true,address=0x20004
 //#ExpectSym:out_add is_abs=true,address=0x11000
 //#ExpectSym:out_sub is_abs=true,address=0xf000
 //#ExpectSym:out_sub_rev is_abs=true,address=0x20000

@@ -19,4 +19,6 @@ SECTIONS {
     mid_abs = 0x2222;
     . = ALIGN(0x10000);
     .data : { *(.data .data.*) } :data
+    .size_probe : { *(.size_probe) } :data
+    probe_size = . - ADDR(.size_probe);
 }
