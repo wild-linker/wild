@@ -227,6 +227,12 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns true if the given relocation type is only supported with a zero addend. Default is
+    /// false (allow any addend).
+    fn requires_zero_addend(_r_type: <Self::Platform as Platform>::RelocationInfo) -> bool {
+        false
+    }
+
     /// Returns the effective target address for an unresolved weak symbol
     /// when the architecture defines special PC-relative semantics.
     /// `None` means normal symbol resolution should be used.
