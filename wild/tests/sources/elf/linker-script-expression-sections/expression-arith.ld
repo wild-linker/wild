@@ -13,6 +13,8 @@ SECTIONS {
     mid_align_num = ALIGN(33, 16);
     mid_abs = 32;
     mid_loc = . + 21;
+    mid_min = MIN(., data_start);
+    mid_max = MAX(data_start, .);
     .text 0x10000 : {
         sec_start = .;
         in_sec_add = sec_start + 0x10;

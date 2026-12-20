@@ -29,4 +29,6 @@ SECTIONS {
     . = ALIGN(0x10000);
     .dynamic : { *(.dynamic) } :data :dynamic
     .data : { *(.data .data.*) } :data
+    .size_probe : { *(.size_probe) } :data
+    probe_size = . - ADDR(.size_probe);
 }

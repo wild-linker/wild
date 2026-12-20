@@ -7,6 +7,7 @@
 //#ExpectSym:seg_start_align is_abs=true,address=0x1000
 //#ExpectSym:pre_sec_abs is_abs=true,address=0x1111
 //#ExpectSym:mid_abs is_abs=true,address=0x2222
+//#ExpectSym:probe_size is_abs=true
 //#DiffIgnore:segment.INTERP.alignment
 //#DiffIgnore:.dynamic.DT_RELAENT
 //#DiffIgnore:.dynamic.DT_RELA
@@ -47,12 +48,14 @@ extern char seg_start_add;
 extern char seg_start_align;
 extern char pre_sec_abs;
 extern char mid_abs;
+extern char probe_size;
 char* volatile stored_pointer = &absolute_value;
 char* volatile stored_pointer_outside = &abs_outside;
 char* volatile stored_pointer_seg_add = &seg_start_add;
 char* volatile stored_pointer_seg_align = &seg_start_align;
 char* volatile stored_pointer_pre_abs = &pre_sec_abs;
 char* volatile stored_pointer_mid_abs = &mid_abs;
+__attribute__((section(".size_probe"))) char* volatile stored_size = &probe_size;
 
 void _start(void) {
   runtime_init();
@@ -73,6 +76,9 @@ void _start(void) {
   }
   if ((uintptr_t)stored_pointer_mid_abs != 0x2222) {
     exit_syscall(8);
+  }
+  if ((uintptr_t)stored_size != sizeof(stored_size)) {
+    exit_syscall(9);
   }
 #ifdef TEST_GOT
   uintptr_t got_value;
