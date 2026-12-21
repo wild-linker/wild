@@ -57,6 +57,12 @@ void exit_syscall(int exit_code) {
   register long r3 __asm__("r3") = exit_code;
   __asm__ __volatile__("sc" : "+r"(r3) : "r"(r0) : "memory");
 }
+#elif defined(__i386__)
+void exit_syscall(int exit_code) {
+  register int eax __asm__("eax") = 1;
+  register int ebx __asm__("ebx") = exit_code;
+  __asm__ __volatile__("int $0x80" : "+r"(eax) : "r"(ebx) : "memory");
+}
 #endif
 
 #if defined(__powerpc64__) || (defined(__riscv) && (__riscv_xlen == 32))

@@ -1154,12 +1154,12 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         }
         if let Some(plt_address) = res.format_specific.plt_address {
             // `.TOC.` is the start of the GOT.
-            let toc_base = layout.got_base();
+            let got_base = layout.got_base();
             let bti_enabled = layout.format_specific.has_aarch64_bti();
             self.write_plt_entry::<A>(
                 got_address,
                 plt_address.get(),
-                toc_base,
+                got_base,
                 bti_enabled,
                 elf::plt_entry_size(args.architecture()) as usize,
             )?;
@@ -1318,12 +1318,12 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         &mut self,
         got_address: u64,
         plt_address: u64,
-        toc_base: u64,
+        got_base: u64,
         bti_enabled: bool,
         entry_size: usize,
     ) -> Result {
         let plt_entry = self.take_plt_got_entry(entry_size)?;
-        A::write_plt_entry_with_bti(plt_entry, got_address, plt_address, toc_base, bti_enabled)
+        A::write_plt_entry_with_bti(plt_entry, got_address, plt_address, got_base, bti_enabled)
     }
 
     fn take_plt_got_entry(&mut self, entry_size: usize) -> Result<&'out mut [u8]> {
@@ -5007,7 +5007,7 @@ fn apply_relocation<
                 .write_to_buffer(value, &mut out[offset_in_section as usize..])?;
             return Ok(RelocationModifier::Normal);
         }
-        RelocationKind::Absolute | RelocationKind::TpOff => {
+        RelocationKind::Absolute | RelocationKind::TpOff | RelocationKind::TpOffNeg => {
             if layout.symbol_db.output_kind.is_shared_object()
                 && A::is_disallowed_in_shared_object(r_type)
             {
@@ -5033,7 +5033,10 @@ fn apply_relocation<
         flags,
     } = get_resolution(rel, object_layout, layout)?;
     let reject_dynamic_direct = layout.symbol_db.output_kind.is_position_independent()
-        || A::relocation_from_raw(r_type)?.kind == RelocationKind::TpOff;
+        || matches!(
+            A::relocation_from_raw(r_type)?.kind,
+            RelocationKind::TpOff | RelocationKind::TpOffNeg
+        );
     if reject_dynamic_direct
         && (flags.is_interposable() || flags.is_dynamic())
         && !flags.needs_copy_relocation()
@@ -5395,12 +5398,23 @@ fn apply_relocation<
                 .wrapping_add(addend as u64),
             place,
         ),
-        RelocationKind::GotRelGotBase => resolution
-            .got_address_for_relocation()?
-            .wrapping_add(addend as u64)
-            .wrapping_add(bias)
-            .bitand(mask.got_entry)
-            .wrapping_sub(layout.got_base().bitand(mask.got)),
+        RelocationKind::GotRelGotBase => {
+            let value = resolution
+                .got_address_for_relocation()?
+                .wrapping_add(addend as u64)
+                .wrapping_add(bias)
+                .bitand(mask.got_entry);
+            // On i386, R_386_GOT32 encodes both absolute GOT access and GOT-base-relative access.
+            // ModRM byte to distinguish the two.
+            let is_i386_abs_got = A::arch_identifier() == object::elf::EM_386
+                && offset_in_section > 0
+                && (out[offset_in_section as usize - 1] & 0xc7) == 0x5;
+            if is_i386_abs_got {
+                value
+            } else {
+                value.wrapping_sub(layout.got_base().bitand(mask.got))
+            }
+        }
         RelocationKind::Got => {
             // The LoongArch64 psABI does not provide a separate GOT Low part relocation for the
             // TLSGD relocation. So we need to distinguish between a classical GOT
@@ -5512,7 +5526,7 @@ fn apply_relocation<
             .wrapping_add(bias)
             .bitand(mask.got_entry)
             .wrapping_sub(layout.got_base().bitand(mask.got)),
-        RelocationKind::TpOff
+        RelocationKind::TpOff | RelocationKind::TpOffNeg
             if layout
                 .symbol_db
                 .is_undefined(layout.symbol_db.definition(local_symbol_id)) =>
@@ -5527,6 +5541,10 @@ fn apply_relocation<
             .wrapping_add(addend as u64)
             .wrapping_add(bias)
             .wrapping_sub(A::tp_offset_start(layout)),
+        RelocationKind::TpOffNeg => A::tp_offset_start(layout)
+            .wrapping_sub(resolution.value())
+            .wrapping_add(addend as u64)
+            .wrapping_add(bias),
         RelocationKind::TlsDesc => resolution
             .tls_descriptor_got_address()?
             .wrapping_add(addend as u64)
@@ -5722,7 +5740,7 @@ fn apply_debug_relocation<
     out: &mut [u8],
     relocation_cache: &RelocationCache<R>,
 ) -> Result<()> {
-    let addend = rel.addend::<A>(out)?;
+    let addend = rel.addend_at_offset::<A>(out, offset_in_section)?;
     let r_type = rel.raw_type();
     let rel_info = A::relocation_from_raw(r_type)?;
 
@@ -5805,6 +5823,9 @@ fn apply_debug_relocation<
                 .value()
                 .wrapping_add(addend as u64)
                 .wrapping_sub(A::tp_offset_start(layout)),
+            RelocationKind::TpOffNeg => A::tp_offset_start(layout)
+                .wrapping_sub(resolution.value())
+                .wrapping_add(addend as u64),
             kind @ (RelocationKind::PairSubtractionULEB128RiscV
             | RelocationKind::PairSubtractionULEB128LoongArch) => {
                 let expected_r_type = match kind {

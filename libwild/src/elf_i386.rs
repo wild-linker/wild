@@ -57,12 +57,21 @@ impl crate::platform::Arch for ElfI386 {
         relocation.i386_r_type()
     }
 
-    fn write_plt_entry(plt_entry: &mut [u8], got_address: u64, _plt_address: u64) -> Result {
+    fn write_plt_entry(_plt_entry: &mut [u8], _got_address: u64, _plt_address: u64) -> Result {
+        unreachable!("i386 uses write_plt_entry_with_got_base")
+    }
+
+    fn write_plt_entry_with_got_base(
+        plt_entry: &mut [u8],
+        got_address: u64,
+        _plt_address: u64,
+        got_base: u64,
+    ) -> Result {
         plt_entry.copy_from_slice(PLT_ENTRY_TEMPLATE);
-        let addr: u32 = got_address
+        let offset: i32 = (got_address as i64 - got_base as i64)
             .try_into()
             .context("GOT entry address does not fit in 32 bits")?;
-        plt_entry[6..10].copy_from_slice(&addr.to_le_bytes());
+        plt_entry[6..10].copy_from_slice(&offset.to_le_bytes());
         Ok(())
     }
 

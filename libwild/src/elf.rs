@@ -8908,7 +8908,9 @@ pub(crate) fn relocation_requirements<
     } else if rel_kind.is_tls() {
         // A local-exec access is an offset from the thread pointer into the executable's TLS
         // block. A shared object's TLS block is placed at runtime, so that offset can't be known.
-        if rel_kind == RelocationKind::TpOff && output_kind.is_shared_object() {
+        if matches!(rel_kind, RelocationKind::TpOff | RelocationKind::TpOffNeg)
+            && output_kind.is_shared_object()
+        {
             bail!(
                 "relocation {} against symbol `{}` cannot be used when making a shared object; \
                 recompile with -fPIC",

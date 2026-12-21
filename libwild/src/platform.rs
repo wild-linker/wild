@@ -136,13 +136,13 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// Write PLT entry for the architecture.
     fn write_plt_entry(plt_entry: &mut [u8], got_address: u64, plt_address: u64) -> Result;
 
-    /// Writes a PLT entry. `toc_base` is the value of `r2` / `.TOC.` on ppc64. Architectures whose
-    /// stubs are PC-relative ignore it.
-    fn write_plt_entry_with_toc(
+    /// Writes a PLT entry. `got_base` is the base address of the GOT (`_GLOBAL_OFFSET_TABLE_` on
+    /// i386, `r2` / `.TOC.` on ppc64). Architectures whose stubs are PC-relative ignore it.
+    fn write_plt_entry_with_got_base(
         plt_entry: &mut [u8],
         got_address: u64,
         plt_address: u64,
-        _toc_base: u64,
+        _got_base: u64,
     ) -> Result {
         Self::write_plt_entry(plt_entry, got_address, plt_address)
     }
@@ -152,10 +152,10 @@ pub(crate) trait Arch: Send + Sync + 'static {
         plt_entry: &mut [u8],
         got_address: u64,
         plt_address: u64,
-        toc_base: u64,
+        got_base: u64,
         _bti_enabled: bool,
     ) -> Result {
-        Self::write_plt_entry_with_toc(plt_entry, got_address, plt_address, toc_base)
+        Self::write_plt_entry_with_got_base(plt_entry, got_address, plt_address, got_base)
     }
 
     /// Patches the instruction after a call that goes through a PLT stub. ppc64 replaces the

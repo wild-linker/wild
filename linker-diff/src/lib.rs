@@ -207,6 +207,7 @@ impl Config {
                 "rel.missing-got-plt-got",
                 // We do support this. TODO: Should definitely look into why we're seeing this
                 // missing in our output.
+                "section.rel.plt",
                 "section.rela.plt",
                 // We currently write 10 byte PLT entries in some cases where GNU ld writes 8 byte
                 // ones.

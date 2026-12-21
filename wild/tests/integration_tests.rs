@@ -2152,6 +2152,10 @@ fn get_host_architecture() -> Architecture {
     {
         Architecture::RiscV32
     }
+    #[cfg(target_arch = "x86")]
+    {
+        Architecture::I386
+    }
 }
 
 fn is_host_debian_based() -> bool {

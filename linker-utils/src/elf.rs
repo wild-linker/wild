@@ -552,6 +552,10 @@ pub enum RelocationKind {
     /// The offset of a TLS variable within the executable's TLS storage.
     TpOff,
 
+    /// The negated offset of a TLS variable within the executable's TLS storage (i386
+    /// R_386_TLS_LE_32).
+    TpOffNeg,
+
     /// The address of a TLS descriptor structure, relative to the place of the relocation.
     TlsDesc,
 
@@ -608,6 +612,7 @@ impl RelocationKind {
                 | Self::TlsLdGot
                 | Self::TlsLdGotBase
                 | Self::TpOff
+                | Self::TpOffNeg
         )
     }
 }
@@ -620,6 +625,7 @@ pub enum DynamicRelocationKind {
     DtpOff,
     TlsDesc,
     TpOff,
+    TpOffNeg,
     Relative,
     Absolute,
     GotEntry,
@@ -654,6 +660,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_X86_64_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_X86_64_DTPOFF64,
             DynamicRelocationKind::TpOff => object::elf::R_X86_64_TPOFF64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_X86_64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_X86_64_64,
             DynamicRelocationKind::GotEntry => object::elf::R_X86_64_GLOB_DAT,
@@ -689,6 +696,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_AARCH64_TLS_DTPMOD,
             DynamicRelocationKind::DtpOff => object::elf::R_AARCH64_TLS_DTPREL,
             DynamicRelocationKind::TpOff => object::elf::R_AARCH64_TLS_TPREL,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_AARCH64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_AARCH64_ABS64,
             DynamicRelocationKind::GotEntry => object::elf::R_AARCH64_GLOB_DAT,
@@ -728,6 +736,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_RISCV_TLS_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_RISCV_TLS_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_RISCV_TLS_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_RISCV_64,
             DynamicRelocationKind::GotEntry => object::elf::R_RISCV_64,
@@ -744,6 +753,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_RISCV_TLS_DTPMOD32,
             DynamicRelocationKind::DtpOff => object::elf::R_RISCV_TLS_DTPREL32,
             DynamicRelocationKind::TpOff => object::elf::R_RISCV_TLS_TPREL32,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_RISCV_32,
             DynamicRelocationKind::GotEntry => object::elf::R_RISCV_32,
@@ -777,6 +787,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_LARCH_TLS_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_LARCH_TLS_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_LARCH_TLS_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_LARCH_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_LARCH_64,
             DynamicRelocationKind::GotEntry => object::elf::R_LARCH_64,
@@ -793,6 +804,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_PPC64_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_PPC64_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_PPC64_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_PPC64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_PPC64_ADDR64,
             DynamicRelocationKind::GotEntry => object::elf::R_PPC64_GLOB_DAT,
@@ -822,7 +834,17 @@ impl DynamicRelocationKind {
     #[must_use]
     pub fn from_i386_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
         let kind = match r_type {
+            object::elf::R_386_COPY => DynamicRelocationKind::Copy,
+            object::elf::R_386_IRELATIVE => DynamicRelocationKind::Irelative,
+            object::elf::R_386_TLS_DTPMOD32 => DynamicRelocationKind::DtpMod,
+            object::elf::R_386_TLS_DTPOFF32 => DynamicRelocationKind::DtpOff,
+            object::elf::R_386_TLS_TPOFF => DynamicRelocationKind::TpOff,
+            object::elf::R_386_TLS_TPOFF32 => DynamicRelocationKind::TpOffNeg,
             object::elf::R_386_RELATIVE => DynamicRelocationKind::Relative,
+            object::elf::R_386_GLOB_DAT => DynamicRelocationKind::GotEntry,
+            object::elf::R_386_32 => DynamicRelocationKind::Absolute,
+            object::elf::R_386_TLS_DESC => DynamicRelocationKind::TlsDesc,
+            object::elf::R_386_JMP_SLOT => DynamicRelocationKind::JumpSlot,
             _ => return None,
         };
 
@@ -832,8 +854,17 @@ impl DynamicRelocationKind {
     #[must_use]
     pub fn i386_r_type(self) -> object::elf::RelocationType {
         match self {
+            DynamicRelocationKind::Copy => object::elf::R_386_COPY,
+            DynamicRelocationKind::Irelative => object::elf::R_386_IRELATIVE,
+            DynamicRelocationKind::DtpMod => object::elf::R_386_TLS_DTPMOD32,
+            DynamicRelocationKind::DtpOff => object::elf::R_386_TLS_DTPOFF32,
+            DynamicRelocationKind::TpOff => object::elf::R_386_TLS_TPOFF,
+            DynamicRelocationKind::TpOffNeg => object::elf::R_386_TLS_TPOFF32,
             DynamicRelocationKind::Relative => object::elf::R_386_RELATIVE,
-            _ => todo!(),
+            DynamicRelocationKind::Absolute => object::elf::R_386_32,
+            DynamicRelocationKind::GotEntry => object::elf::R_386_GLOB_DAT,
+            DynamicRelocationKind::TlsDesc => object::elf::R_386_TLS_DESC,
+            DynamicRelocationKind::JumpSlot => object::elf::R_386_JMP_SLOT,
         }
     }
 }

@@ -3950,6 +3950,7 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::RelativeLoongArchHigh
         | RelocationKind::DtpOff
         | RelocationKind::TpOff
+        | RelocationKind::TpOffNeg
         | RelocationKind::SymRelGotBase
         | RelocationKind::PairSubtractionULEB128RiscV
         | RelocationKind::PairSubtractionULEB128LoongArch

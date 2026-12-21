@@ -311,7 +311,7 @@ impl crate::platform::Arch for ElfAArch64 {
         plt_entry: &mut [u8],
         got_address: u64,
         plt_address: u64,
-        _toc_base: u64,
+        _got_base: u64,
         bti_enabled: bool,
     ) -> crate::error::Result {
         if !bti_enabled {

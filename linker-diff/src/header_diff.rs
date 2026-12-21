@@ -606,6 +606,7 @@ fn read_elf_dynamic_fields<File: FileHeader<Endian = Endianness>>(
     // The following relies on the BFD order of the tags, but seems the easiest way how to catch
     // a situation where it emits RELA=0x, RELASZ=0, RELAENT=X.
     let mut rela_is_null = false;
+    let mut rel_is_null = false;
 
     for entry in entries {
         let value: u64 = entry.d_val(e).into();
@@ -664,9 +665,23 @@ fn read_elf_dynamic_fields<File: FileHeader<Endian = Endianness>>(
             DT_SONAME => (Cow::Borrowed("DT_SONAME"), Converter::DynStrOffset),
             DT_RPATH => (Cow::Borrowed("DT_RPATH"), Converter::None),
             DT_SYMBOLIC => (Cow::Borrowed("DT_SYMBOLIC"), Converter::None),
-            DT_REL => (Cow::Borrowed("DT_REL"), Converter::SectionAddress),
-            DT_RELSZ => (Cow::Borrowed("DT_RELSZ"), Converter::None),
-            DT_RELENT => (Cow::Borrowed("DT_RELENT"), Converter::None),
+            DT_REL => {
+                if value == 0 {
+                    rel_is_null = true;
+                    continue;
+                }
+                (Cow::Borrowed("DT_REL"), Converter::SectionAddress)
+            }
+            DT_RELSZ => {
+                // Ignore sizes for now.
+                continue;
+            }
+            DT_RELENT => {
+                if rel_is_null {
+                    continue;
+                }
+                (Cow::Borrowed("DT_RELENT"), Converter::None)
+            }
             DT_PLTREL => (Cow::Borrowed("DT_PLTREL"), Converter::None),
             DT_DEBUG => (Cow::Borrowed("DT_DEBUG"), Converter::None),
             DT_TEXTREL => (Cow::Borrowed("DT_TEXTREL"), Converter::SectionAddress),
@@ -760,7 +775,10 @@ fn read_elf_dynamic_fields<File: FileHeader<Endian = Endianness>>(
             DT_PLTPAD => (Cow::Borrowed("DT_PLTPAD"), Converter::None),
             DT_MOVETAB => (Cow::Borrowed("DT_MOVETAB"), Converter::None),
             DT_SYMINFO => (Cow::Borrowed("DT_SYMINFO"), Converter::None),
-            DT_RELCOUNT => (Cow::Borrowed("DT_RELCOUNT"), Converter::None),
+            DT_RELCOUNT => {
+                // Ignore sizes for now.
+                continue;
+            }
             DT_AUXILIARY => (Cow::Borrowed("DT_AUXILIARY"), Converter::DynStrOffset),
             linker_utils::x86_64::DT_X86_64_PLT
                 if obj.file.architecture() == object::Architecture::X86_64 =>
