@@ -7048,6 +7048,9 @@ fn compute_layout_sections<'data, P: Platform>(
         output_order.has_custom_layout() || !output_sections.has_custom_base_address();
     let mut current_load_segment_delta: Option<u64> = None;
     let mut current_load_segment_alignment: Option<Alignment> = None;
+    // The file offset as it was when the current load segment started, before any alignment. Only
+    // set until we reach the first section that will actually be part of that segment.
+    let mut current_load_segment_unaligned_file_offset: Option<usize> = None;
     let mut current_region: Option<&'data [u8]> = None;
 
     for event in output_order {
@@ -7110,6 +7113,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         .copied()
                         .unwrap_or_else(|| args.loadable_segment_alignment());
                     current_load_segment_alignment = Some(segment_alignment);
+                    let unaligned_file_offset = file_offset;
                     if let Some(addr) = pending_location {
                         // The OrderEvent::SetLocation is ELF-specific only.
                         mem_offset = addr;
@@ -7133,6 +7137,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     current_load_segment_delta =
                         Some(mem_offset.saturating_sub(file_offset as u64));
+                    current_load_segment_unaligned_file_offset = Some(unaligned_file_offset);
                 }
             }
             OrderEvent::SegmentEnd(segment_id) => {
@@ -7140,6 +7145,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     current_load_segment_alignment = None;
                     current_load_segment_delta = None;
                     headers_segment_active = false;
+                    current_load_segment_unaligned_file_offset = None;
                 }
             }
             OrderEvent::Section(section_id) => {
@@ -7157,6 +7163,12 @@ fn compute_layout_sections<'data, P: Platform>(
 
                 let section_info = output_sections.output_info(section_id);
                 let section_offset = pending_location.take();
+                // Whether this section takes up address space in a load segment. TLS sections with
+                // no data only take up space in the TLS segment.
+                let occupies_load_segment = is_alloc
+                    && !section_info
+                        .section_attributes
+                        .occupies_only_tls_address_space();
 
                 if section_info
                     .section_attributes
@@ -7219,6 +7231,20 @@ fn compute_layout_sections<'data, P: Platform>(
                             })?;
                             file_offset += new_offset as usize;
                         }
+                    } else if occupies_load_segment
+                        && let Some(segment_alignment) = current_load_segment_alignment
+                        && let Some(unaligned) = current_load_segment_unaligned_file_offset
+                    {
+                        // No section has been placed in this load segment yet, so if we emit
+                        // this section, its address is where the segment starts. When the segment
+                        // started, we made the file offset and the location counter congruent
+                        // modulo the page size, but the linker script has since moved the location
+                        // counter, e.g. `. = ALIGN(0x10000); .text 0x404000 : {...}`. Redo it for
+                        // the address we're actually using.
+                        file_offset =
+                            align_file_offset_to_mem(segment_alignment, offset, unaligned);
+                        current_load_segment_delta =
+                            Some(offset.saturating_sub(file_offset as u64));
                     }
                     mem_offset = offset;
                 } else if let Some(region) = region {
@@ -7238,6 +7264,18 @@ fn compute_layout_sections<'data, P: Platform>(
                     headers_segment_active = false;
                 }
                 current_region = section_info.region_name;
+                // This mirrors how `compute_segment_layout` decides which sections a load segment
+                // covers. An empty section that we emit, e.g. because the linker script defines a
+                // symbol in it, determines where its segment starts. One that we don't emit
+                // doesn't.
+                if occupies_load_segment
+                    && (section_has_data
+                        || output_sections
+                            .output_index_of_section(merge_target)
+                            .is_some())
+                {
+                    current_load_segment_unaligned_file_offset = None;
+                }
 
                 let mut is_first_part = true;
 
