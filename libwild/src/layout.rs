@@ -1658,15 +1658,26 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
                     gc_unit,
                 )));
         } else if let Some(common_symbol) = local_symbol.as_common() {
-            let common_symbol = resources
-                .symbol_db
-                .merged_common_symbol(symbol_id, common_symbol);
-            // The size comes from the input file, can't be trusted.
-            common
-                .allocated(common_symbol.part_id)
-                .checked_add(common_symbol.size)
-                .context("The combined size of COMMON symbols is too large")?;
-            common.allocate(common_symbol.part_id, common_symbol.size);
+            // A relocation that needs nothing from the symbol (e.g. one that's been relaxed to a
+            // no-op) still requests it, so we can get here before the symbol has a resolution, or
+            // more than once. Space is only assigned to COMMON symbols that have a resolution, so
+            // that's when we allocate, and we do so only once.
+            if resources
+                .per_symbol_flags
+                .flags_for_symbol(symbol_id)
+                .has_resolution()
+                && self.allocated_common_symbols.insert(symbol_id)
+            {
+                let common_symbol = resources
+                    .symbol_db
+                    .merged_common_symbol(symbol_id, common_symbol);
+                // The size comes from the input file, can't be trusted.
+                common
+                    .allocated(common_symbol.part_id)
+                    .checked_add(common_symbol.size)
+                    .context("The combined size of COMMON symbols is too large")?;
+                common.allocate(common_symbol.part_id, common_symbol.size);
+            }
         }
 
         Ok(())
@@ -2014,6 +2025,9 @@ pub(crate) struct ObjectLayoutState<'data, P: Platform> {
 
     // Sections with erratum sequences are rare, so use a sparse map.
     pub(crate) erratum_sections: HashMap<usize, ErratumSectionInfo>,
+
+    /// COMMON symbols that we've allocated space for. These are rare, so use a sparse set.
+    allocated_common_symbols: HashSet<SymbolId>,
 }
 
 #[derive(Debug, Default)]
@@ -4992,6 +5006,7 @@ fn new_object_layout_state<P: Platform>(
         owns_thunk_block: false,
         post_gc_primary_bytes: 0,
         erratum_sections: HashMap::new(),
+        allocated_common_symbols: HashSet::new(),
     })
 }
 
