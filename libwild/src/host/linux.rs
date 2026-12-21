@@ -2,6 +2,7 @@
 
 pub(crate) mod fs {
     pub(crate) use crate::host::common::invalidate_mapped_output_noop as invalidate_mapped_output;
+    use crate::host::fs::FilesystemInfo;
     use crate::host::fs::FilesystemKind;
     pub(crate) use crate::host::unix::fs::InputBytes;
     pub(crate) use crate::host::unix::fs::create_symlink;
@@ -40,19 +41,12 @@ pub(crate) mod fs {
         }
     }
 
-    /// Returns the number of bytes that can be added to the filesystem that `file` is on.
-    pub(crate) fn available_space(file: &File) -> Option<u64> {
-        let stat = nix::sys::statvfs::fstatvfs(file).ok()?;
-        // Blocks are counted in units of the fragment size, which isn't always the block size.
-        (stat.blocks_available() as u64).checked_mul(stat.fragment_size() as u64)
-    }
-
-    pub(crate) fn filesystem_kind(file: &File) -> Option<FilesystemKind> {
+    pub(crate) fn filesystem_info(file: &File) -> Option<FilesystemInfo> {
         use nix::sys::statfs;
 
-        let fs_type = statfs::fstatfs(file).ok()?.filesystem_type();
+        let stat = statfs::fstatfs(file).ok()?;
 
-        Some(match fs_type {
+        let kind = match stat.filesystem_type() {
             statfs::BTRFS_SUPER_MAGIC => FilesystemKind::Btrfs,
             statfs::MSDOS_SUPER_MAGIC => FilesystemKind::Vfat,
             statfs::TMPFS_MAGIC => FilesystemKind::Tmpfs,
@@ -63,6 +57,15 @@ pub(crate) mod fs {
             #[cfg(not(target_env = "musl"))]
             statfs::XFS_SUPER_MAGIC => FilesystemKind::Xfs,
             _ => FilesystemKind::Other,
+        };
+
+        // Without a size limit, all block counts are zero, which doesn't mean it's full.
+        let available_space = (stat.blocks() != 0)
+            .then(|| (stat.blocks_available() as u64).saturating_mul(stat.block_size() as u64));
+
+        Some(FilesystemInfo {
+            kind,
+            available_space,
         })
     }
 }

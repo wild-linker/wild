@@ -570,11 +570,9 @@ impl FileSystem for OsFileSystem {
 
         let file = &output.file;
         let path = &output.path;
-        let defaults = OutputFileDefaults::for_file(file);
+        let defaults = OutputFileDefaults::for_file(file, options.size);
 
-        let fallocate = options
-            .fallocate
-            .unwrap_or_else(|| defaults.should_fallocate(file, options.size));
+        let fallocate = options.fallocate.unwrap_or(defaults.fallocate);
         let huge_pages_required = options.madvise_huge_pages == Some(true);
         let madvise_huge_pages = options
             .madvise_huge_pages
@@ -782,17 +780,11 @@ fn advise_huge_pages_if_requested(mmap: &memmap2::MmapMut, requested: bool) -> R
 struct OutputFileDefaults {
     write_mode: FileWriteMode,
     fallocate: bool,
-    /// Whether to fallocate only if the filesystem is short of space. Fallocate on some
-    /// filesystems is slow, since it allocates and clears all the pages on one thread, whereas
-    /// writing through the mapping does that on many. We only need it to turn running out of space
-    /// into an error rather than SIGBUS, so there's no point in paying for it when there's plenty
-    /// of space.
-    fallocate_if_low_on_space: bool,
     madvise_huge_pages: bool,
 }
 
 impl OutputFileDefaults {
-    fn for_file(file: &std::fs::File) -> Self {
+    fn for_file(file: &std::fs::File, output_size: u64) -> Self {
         let mut defaults = Self {
             write_mode: if crate::host::os::IS_MACOS {
                 FileWriteMode::BufferThenWrite
@@ -800,11 +792,12 @@ impl OutputFileDefaults {
                 FileWriteMode::Mmap
             },
             fallocate: false,
-            fallocate_if_low_on_space: false,
             madvise_huge_pages: true,
         };
 
-        match crate::host::fs::filesystem_kind(file) {
+        let info = crate::host::fs::filesystem_info(file);
+
+        match info.map(|info| info.kind) {
             // Multi-threaded write performance with BTRFS is terrible without huge pages and when
             // using huge pages with Linux < 7.2. It's substantially faster to just buffer it all in
             // memory then write it afterwards.
@@ -824,22 +817,18 @@ impl OutputFileDefaults {
             Some(FilesystemKind::Ext4 | FilesystemKind::Xfs) => {
                 defaults.fallocate = true;
             }
+            // On tmpfs, fallocate is slow, since it allocates and clears all the pages on one
+            // thread, whereas writing through the mapping does that on many. So only pay for it if
+            // space is short, allowing for other things using space while we write.
             Some(FilesystemKind::Tmpfs) => {
-                defaults.fallocate_if_low_on_space = true;
+                defaults.fallocate = info
+                    .and_then(|info| info.available_space)
+                    .is_some_and(|available| available < output_size.saturating_mul(2));
             }
             Some(FilesystemKind::Btrfs | FilesystemKind::Other) | None => {}
         }
 
         defaults
-    }
-
-    fn should_fallocate(&self, file: &std::fs::File, output_size: u64) -> bool {
-        self.fallocate
-            || (self.fallocate_if_low_on_space
-                && crate::host::fs::available_space(file).is_some_and(|available| {
-                    // Allow for other things using space while we write.
-                    available < output_size.saturating_mul(2)
-                }))
     }
 }
 

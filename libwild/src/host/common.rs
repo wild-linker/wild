@@ -6,7 +6,7 @@ use crate::args::CounterKind;
 use crate::bail;
 use crate::error::Context as _;
 use crate::error::Result;
-use crate::host::fs::FilesystemKind;
+use crate::host::fs::FilesystemInfo;
 use crate::host::process::LinkerFork;
 use std::fs::File;
 use std::path::Path;
@@ -54,13 +54,8 @@ pub(crate) fn advise_huge_pages_unsupported(_mmap: &memmap2::MmapMut) -> Result 
 /// `invalidate_mapped_output` for hosts with nothing to invalidate.
 pub(crate) fn invalidate_mapped_output_noop(_mmap: &mut memmap2::MmapMut, _len: usize) {}
 
-/// `available_space` for hosts where we don't check how much space is free.
-pub(crate) fn available_space_unknown(_file: &File) -> Option<u64> {
-    None
-}
-
-/// `filesystem_kind` for hosts where detection wouldn't change the output defaults.
-pub(crate) fn filesystem_kind_unknown(_file: &File) -> Option<FilesystemKind> {
+/// `filesystem_info` for hosts where detection wouldn't change the output defaults.
+pub(crate) fn filesystem_info_unknown(_file: &File) -> Option<FilesystemInfo> {
     None
 }
 
