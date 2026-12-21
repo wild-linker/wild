@@ -1667,7 +1667,10 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
                     self.file_id,
                     gc_unit,
                 )));
-        } else if let Some(common_symbol) = local_symbol.as_common() {
+        } else if let Some(common_symbol) = local_symbol.as_common()
+            // A relocatable object keeps its COMMON symbols as COMMON, so they don't get any space.
+            && !resources.symbol_db.args.should_output_partial_object()
+        {
             // A relocation that needs nothing from the symbol (e.g. one that's been relaxed to a
             // no-op) still requests it, so we can get here before the symbol has a resolution, or
             // more than once. Space is only assigned to COMMON symbols that have a resolution, so
@@ -5769,6 +5772,12 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             &self.section_relax_deltas,
         )? {
             ObjectSymbolValue::Value(value) => value,
+            ObjectSymbolValue::Common(_)
+                if resources.symbol_db.args.should_output_partial_object() =>
+            {
+                // A COMMON symbol has no address.
+                0
+            }
             ObjectSymbolValue::Common(common) => {
                 let common = resources.symbol_db.merged_common_symbol(symbol_id, common);
                 let offset = memory_offsets.get_mut(common.part_id);
@@ -5963,7 +5972,12 @@ impl<'data> SymbolCopyInfo<'data> {
             return None;
         }
 
-        if sym.as_common().is_some() && !symbol_state.has_resolution() {
+        // An unreferenced COMMON symbol is only kept by a partial link that doesn't GC.
+        if sym.as_common().is_some()
+            && !symbol_state.has_resolution()
+            && (!symbol_db.args.should_output_partial_object()
+                || symbol_db.args.should_gc_sections())
+        {
             return None;
         }
 

@@ -463,13 +463,17 @@
 //! is_abs: Type: bool. Asserts whether the symbol is absolute. `is_abs=true` cannot be used with
 //! `section`.
 //!
+//! is_common: Type: bool. Asserts whether the symbol is a COMMON symbol. `is_common=true` cannot be
+//! used with `section`.
+//!
 //! segment="segment-name": Type: string. Asserts the name of the segment containing the symbol's
 //! section. Requires that section is also specified.
 //!
 //! offset-in-section=N: Type: Integer. Asserts the offset of the symbol within the section.
 //! Requires that section is also specified.
 //!
-//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N.
+//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N. For a COMMON
+//! symbol, which doesn't have an address, asserts that its alignment is N.
 //!
 //! address=N: Type: Integer. Asserts the absolute address of the symbol in the binary.
 //! For Wasm global exports, asserts the `i32.const` initializer.
@@ -3037,6 +3041,8 @@ struct SymtabAssertions {
 
     is_abs: Option<bool>,
 
+    is_common: Option<bool>,
+
     #[serde(rename = "segment")]
     segment_name: Option<String>,
 
@@ -3080,6 +3086,10 @@ impl ExpectedSymtabEntry {
         ensure!(
             assertions.is_abs != Some(true) || assertions.section_name.is_none(),
             "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
+        );
+        ensure!(
+            assertions.is_common != Some(true) || assertions.section_name.is_none(),
+            "`is_common=true` and `section` are mutually exclusive for symbol `{name}`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -9915,14 +9925,37 @@ where
             );
         }
 
+        if let Some(expected_is_common) = exp.assertions.is_common {
+            let section = sym.section();
+            let is_common = section == object::SymbolSection::Common;
+
+            ensure!(
+                is_common == expected_is_common,
+                "Expected symbol `{}` to have is_common={expected_is_common}, \
+                 but it was {section:?}",
+                exp.name
+            );
+        }
+
         if let Some(expected_alignment) = exp.assertions.alignment {
-            let addr = address;
-            if !addr.is_multiple_of(expected_alignment) {
-                bail!(
-                    "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
-                     but its address was {addr:#x}",
-                    exp.name
-                );
+            if sym.section() == object::SymbolSection::Common {
+                let actual_alignment = common_symbol_alignment(obj, &sym)?;
+                if actual_alignment != expected_alignment {
+                    bail!(
+                        "Expected COMMON symbol `{}` to have alignment {expected_alignment:#x}, \
+                         but its alignment was {actual_alignment:#x}",
+                        exp.name
+                    );
+                }
+            } else {
+                let addr = address;
+                if !addr.is_multiple_of(expected_alignment) {
+                    bail!(
+                        "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
+                         but its address was {addr:#x}",
+                        exp.name
+                    );
+                }
             }
         }
 
@@ -10048,6 +10081,27 @@ fn symbol_address<'data>(
                 .get(LittleEndian),
         ),
         _ => sym.address(),
+    })
+}
+
+/// ELF stores a COMMON symbol's alignment as its value, which `object` doesn't expose.
+fn common_symbol_alignment<'data>(
+    obj: &object::File,
+    sym: &impl object::ObjectSymbol<'data>,
+) -> Result<u64> {
+    use object::read::elf::Sym as _;
+
+    Ok(match obj {
+        object::File::Elf32(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian())
+            .into(),
+        object::File::Elf64(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian()),
+        _ => bail!("Checking the alignment of a COMMON symbol is only supported for ELF"),
     })
 }
 
