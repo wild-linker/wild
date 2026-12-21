@@ -1737,13 +1737,33 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
                 section_index,
             )?
         } else if sym.is_common(e) {
-            let section_id = if sym.st_type() == STT_TLS {
-                output_section_id::TBSS
-            } else {
-                output_section_id::BSS
-            };
+            if layout.args().should_output_partial_object() {
+                // A COMMON symbol's value is its alignment, the strictest of all its declarations.
+                let alignment = match platform::Symbol::as_common(sym) {
+                    Some(common) => layout
+                        .symbol_db
+                        .merged_common_symbol(symbol_id, common)
+                        .alignment
+                        .value(),
+                    None => sym.st_value(e).into(),
+                };
 
-            Some(self.copy_symbol(sym, name, section_id, value, flags)?)
+                Some(self.copy_symbol_to_section(
+                    sym,
+                    name,
+                    object::elf::SHN_COMMON.into(),
+                    alignment,
+                    flags,
+                )?)
+            } else {
+                let section_id = if sym.st_type() == STT_TLS {
+                    output_section_id::TBSS
+                } else {
+                    output_section_id::BSS
+                };
+
+                Some(self.copy_symbol(sym, name, section_id, value, flags)?)
+            }
         } else if sym.is_absolute(e) {
             self.copy_absolute_symbol(sym, name, flags)
                 .with_context(|| {
@@ -1862,16 +1882,22 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         value: u64,
         flags: ValueFlags,
     ) -> Result<&mut elf::SymtabEntry<C>> {
+        self.copy_symbol_to_section(sym, name, SymbolSection::Index(shndx), value, flags)
+    }
+
+    #[inline(always)]
+    fn copy_symbol_to_section(
+        &mut self,
+        sym: &elf::SymtabEntry<C>,
+        name: &[u8],
+        section: SymbolSection,
+        value: u64,
+        flags: ValueFlags,
+    ) -> Result<&mut elf::SymtabEntry<C>> {
         let e = LittleEndian;
         let is_local = flags.is_symtab_local(sym);
         let size = sym.st_size(e).into();
-        let entry = self.define_symbol(
-            is_local,
-            SymbolSection::Index(shndx),
-            value,
-            size,
-            Some(name),
-        )?;
+        let entry = self.define_symbol(is_local, section, value, size, Some(name))?;
         entry.set_info(sym.st_info());
         entry.set_other(sym.st_other());
         // Fix binding if symbol was downgraded to local by version script
@@ -1894,31 +1920,8 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         name: &[u8],
         flags: ValueFlags,
     ) -> Result<&mut elf::SymtabEntry<C>> {
-        let e = LittleEndian;
-        let is_local = flags.is_symtab_local(sym);
-        let value = sym.st_value(e).into();
-        let size = sym.st_size(e).into();
-        let entry = self.define_symbol(
-            is_local,
-            object::elf::SHN_ABS.into(),
-            value,
-            size,
-            Some(name),
-        )?;
-        entry.set_info(sym.st_info());
-        entry.set_other(sym.st_other());
-        // Fix binding if symbol was downgraded to local by version script
-        if flags.is_downgraded_to_local() {
-            entry.set_binding_and_type(object::elf::STB_LOCAL, sym.st_type());
-        }
-        if flags.contains(ValueFlags::HIDDEN) {
-            // Replace only the visibility, the low two bits. Some architectures use the others.
-            let hidden: object::elf::SymbolOther = object::elf::STV_HIDDEN.into();
-            entry.set_other(object::elf::SymbolOther(
-                (sym.st_other().0 & !0x3) | hidden.0,
-            ));
-        }
-        Ok(entry)
+        let value = sym.st_value(LittleEndian).into();
+        self.copy_symbol_to_section(sym, name, object::elf::SHN_ABS.into(), value, flags)
     }
 
     #[inline(always)]
