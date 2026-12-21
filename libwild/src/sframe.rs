@@ -146,7 +146,6 @@ pub(crate) fn sort_sframe_section(
     let mut output_cfa_fixed_fp_offset = 0;
     let mut output_cfa_fixed_ra_offset = 0;
     let mut output_aux_len = 0;
-    let mut total_num_fres = 0;
     let mut first_section = true;
 
     for range in section_ranges {
@@ -184,8 +183,6 @@ pub(crate) fn sort_sframe_section(
                 output_flags |= FLAG_AARCH64_PAUTH;
             }
         }
-
-        total_num_fres += header.num_fres as usize;
 
         let header_end_offset = HEADER_SIZE
             .checked_add(aux_len)
@@ -233,6 +230,12 @@ pub(crate) fn sort_sframe_section(
                 section_base + start_value
             };
 
+            // The writer puts a function start of zero in FDEs of functions that we discarded, so
+            // they point into this section. Leave them and their FREs out.
+            if (section_base..section_base + section.len() as i128).contains(&func_addr) {
+                continue;
+            }
+
             let curr_fre_offset = read_u32(&bytes, 8);
 
             // Find the length of the FRE data for this function.
@@ -263,11 +266,17 @@ pub(crate) fn sort_sframe_section(
         }
     }
 
-    if entries.is_empty() {
+    // If we dropped every FDE, we still need to write a header without them.
+    if first_section {
         return Ok(());
     }
 
     entries.sort_by_key(|a| a.func_addr);
+    entries.dedup_by_key(|a| a.func_addr);
+    let total_num_fres: usize = entries
+        .iter()
+        .map(|e| read_u32(&e.bytes, 12) as usize)
+        .sum();
 
     let num_fdes = entries.len();
     let header_end_offset = HEADER_SIZE + output_aux_len;

@@ -842,6 +842,7 @@ pub(crate) fn evaluate_early_expression<'data, P: Platform>(
         let def_info = match file {
             Some(FileLayoutState::Object(obj)) => {
                 return layout::resolve_early_object_symbol(
+                    group_states,
                     canonical_id,
                     obj,
                     section_positions.get_or_init(|| {

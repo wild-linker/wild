@@ -41,6 +41,7 @@ mod diagnostics;
 mod eh_frame_diff;
 mod gnu_hash;
 mod header_diff;
+mod i386;
 mod init_order;
 mod loongarch64;
 mod ppc64;
@@ -54,6 +55,7 @@ mod sysv_hash;
 mod trace;
 mod utils;
 mod version_diff;
+mod wasm;
 mod x86_64;
 
 type Result<T = (), E = anyhow::Error> = core::result::Result<T, E>;
@@ -358,6 +360,7 @@ impl Config {
                 .into_iter()
                 .map(ToOwned::to_owned),
             ),
+            ArchKind::I386 => {}
         }
 
         self.equiv.push((
@@ -373,6 +376,43 @@ impl Config {
             PLT_SECTION_NAME_STR.to_owned(),
             PLT_SEC_SECTION_NAME_STR.to_owned(),
         ));
+    }
+
+    fn apply_wild_defaults_wasm(&mut self) {
+        self.ignore.extend(
+            [
+                // `--stack-first` defaults to true in Wild (LLVM 22+), unlike older wasm-ld.
+                "wasm.memory.0.initial",
+                // Wild exports `__stack_pointer` under `--export-dynamic` (LLVM 22+).
+                "wasm.export.extra.__stack_pointer",
+                // Wild automatically exports shared-memory TLS symbols.
+                "wasm.export.extra.__tls_size",
+                "wasm.export.extra.__tls_align",
+                "wasm.export.extra.__wasm_init_tls",
+                "wasm.name.function.extra.__wasm_init_tls",
+                // LLVM (wasm-ld) 23.1 can garbage collect __stack_pointer if unused - leading to
+                // missing 'Global' section in many test-cases.
+                "wasm.section.Global",
+                // Wild names the globals that back exported data symbols, which wasm-ld leaves
+                // unnamed. The globals behind the extra exports above are named too.
+                "wasm.name.global.extra.*",
+                // wasm-ld defines `__tls_base` whenever memory is shared, Wild only when something
+                // uses it.
+                "wasm.name.global.missing.__tls_base",
+                // PIC objects read `__memory_base` and `__table_base` through globals. Wild names
+                // them after the symbol, wasm-ld `GOT.data.internal.{symbol}`.
+                "wasm.name.global.missing.GOT.data.internal.__memory_base",
+                "wasm.name.global.missing.GOT.data.internal.__table_base",
+                // Wild only creates `__wasm_call_ctors` when something references it. wasm-ld also
+                // keeps it under `--no-gc-sections` and `--export-all`.
+                "wasm.name.function.missing.__wasm_call_ctors",
+                // TODO
+                "wasm.name.global.missing.__memory_base",
+                "wasm.name.global.missing.__table_base",
+            ]
+            .into_iter()
+            .map(ToOwned::to_owned),
+        );
     }
 
     #[must_use]
@@ -618,6 +658,34 @@ impl Report {
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
 
+        if file_bytes.len() < 2 {
+            bail!("At least two files must be provided for comparison");
+        }
+
+        if file_bytes.iter().any(|bytes| wasm::is_wasm(bytes)) {
+            if !file_bytes.iter().all(|bytes| wasm::is_wasm(bytes)) {
+                bail!("Cannot compare Wasm and non-Wasm files");
+            }
+            if config.wild_defaults {
+                config.apply_wild_defaults_wasm();
+            }
+            let wasm_binaries = config
+                .filenames()
+                .zip(&file_bytes)
+                .map(|(path, bytes)| wasm::WasmBinary::parse(path, bytes))
+                .collect_vec();
+            let paths = config.filenames().cloned().collect();
+            let mut report = Report {
+                names: display_names,
+                paths,
+                diffs: Default::default(),
+                coverage: None,
+                config,
+            };
+            wasm::report_diffs(&mut report, &wasm_binaries);
+            return Ok(report);
+        }
+
         let files = file_bytes
             .iter()
             .map(|bytes| -> Result<object::File> { Ok(object::File::parse(bytes.as_slice())?) })
@@ -637,10 +705,6 @@ impl Report {
                 Binary::new(file, name, path.clone(), layout.as_ref())
             })
             .collect::<Result<Vec<_>>>()?;
-
-        if objects.len() < 2 {
-            bail!("At least two files must be provided for comparison");
-        }
 
         let arch = ArchKind::from_objects(&objects)?;
 
@@ -696,8 +760,8 @@ impl Report {
                 self.report_arch_specific_diffs::<crate::aarch64::AArch64>(objects);
             }
 
-            ArchKind::RiscV64 | ArchKind::RiscV32 => {
-                self.report_arch_specific_diffs::<crate::riscv::RiscV>(objects);
+            ArchKind::RiscV64 => {
+                self.report_arch_specific_diffs::<crate::riscv::RiscV64>(objects);
                 riscv_attributes::report_diffs(self, objects);
             }
             ArchKind::LoongArch64 => {
@@ -705,6 +769,14 @@ impl Report {
             }
             ArchKind::Ppc64 => {
                 self.report_arch_specific_diffs::<crate::ppc64::Ppc64>(objects);
+            }
+            ArchKind::RiscV32 => {
+                self.report_arch_specific_diffs::<crate::riscv::RiscV32>(objects);
+                riscv_attributes::report_diffs(self, objects);
+            }
+
+            ArchKind::I386 => {
+                self.report_arch_specific_diffs::<crate::i386::I386>(objects);
             }
         }
     }
@@ -777,7 +849,7 @@ impl Display for Report {
         }
 
         for diff in &self.diffs {
-            writeln!(f, "{}", diff.key)?;
+            writeln!(f, "{}", self.config.colour.blue(&diff.key))?;
 
             match &diff.values {
                 DiffValues::PerObject(values) => {
@@ -875,7 +947,15 @@ fn short_file_display_names(config: &Config) -> Result<Vec<String>> {
     if names.len() > 1 {
         // We'll stop when we get to the length of the first name. This check is here to avoid
         // infinitely looping if all the names are equal.
-        let first_len = names.first().map_or(0, |n| n.len());
+        let first_len = names.first().map_or(0, |n| {
+            // Distinguish linker names properly given there are typically the last component of a
+            // name. Eg. 'wasm32/foo.c.wild' and 'wasm32/foo.c.wasm-ld'.
+            if let Some((prefix, _)) = n.rsplit_once('.') {
+                prefix.len() + 1
+            } else {
+                n.len()
+            }
+        });
 
         // This is not quite right, since we might split in the middle of a multibyte character.
         // But this is a dev tool, so we'll punt on that for now.

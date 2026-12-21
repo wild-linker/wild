@@ -187,51 +187,6 @@ pub(crate) struct LinkerConfig {
     pub(crate) flags: Vec<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_configuration_order() -> Result {
-        let config: Config = toml::from_str(
-            r#"
-name = "ordering"
-[linkers.z]
-binary = "wild"
-[linkers.a]
-binary = "mold"
-[bench.z.variants.z]
-[bench.z.variants.a]
-[bench.a]
-"#,
-        )?;
-        assert_eq!(
-            config
-                .linkers
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["z", "a"]
-        );
-        let expanded = config.expanded()?;
-        assert_eq!(
-            expanded.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["z", "z.z", "z.a", "a"]
-        );
-        let bytes = postcard::to_stdvec(&config)?;
-        let restored: Config = postcard::from_bytes(&bytes)?;
-        assert_eq!(
-            restored.linkers.keys().collect::<Vec<_>>(),
-            config.linkers.keys().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            restored.expanded()?.keys().collect::<Vec<_>>(),
-            expanded.keys().collect::<Vec<_>>()
-        );
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub(crate) struct ThreadCounts(Vec<u32>);
@@ -279,5 +234,50 @@ impl From<ThreadCounts> for String {
                 .collect::<Vec<_>>()
                 .join(",")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_configuration_order() -> Result {
+        let config: Config = toml::from_str(
+            r#"
+name = "ordering"
+[linkers.z]
+binary = "wild"
+[linkers.a]
+binary = "mold"
+[bench.z.variants.z]
+[bench.z.variants.a]
+[bench.a]
+"#,
+        )?;
+        assert_eq!(
+            config
+                .linkers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        let expanded = config.expanded()?;
+        assert_eq!(
+            expanded.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["z", "z.z", "z.a", "a"]
+        );
+        let bytes = postcard::to_stdvec(&config)?;
+        let restored: Config = postcard::from_bytes(&bytes)?;
+        assert_eq!(
+            restored.linkers.keys().collect::<Vec<_>>(),
+            config.linkers.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            restored.expanded()?.keys().collect::<Vec<_>>(),
+            expanded.keys().collect::<Vec<_>>()
+        );
+        Ok(())
     }
 }

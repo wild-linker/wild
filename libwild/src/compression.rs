@@ -88,6 +88,11 @@ pub(crate) fn maybe_compress_debug_sections_elf<C: ElfClass, A: Arch<Platform = 
             && name.bytes().starts_with(b".debug_")
             && layout.section_layouts.get(section_id).file_size > 0
             && !layout.output_sections.section_flags(section_id).is_alloc()
+            // Sorted input sections aren't written until the epilogue.
+            && !layout
+                .script_sorted_sections
+                .iter()
+                .any(|sec| sec.part_id.output_section_id::<elf::Elf<C>>() == section_id)
         {
             debug_sections.push(section_id);
         }
@@ -401,6 +406,15 @@ fn build_regular_debug_section<C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
 
                                 let relocations = object_layout.relocations(section_index)?;
                                 match relocations {
+                                    elf::RelocationList::Rel(rel) => {
+                                        apply_debug_relocations::<C, A, elf::ElfRel<C>, _>(
+                                            object_layout,
+                                            &mut group_buf[offset..end],
+                                            section_index,
+                                            rel.iter().map(|r| Ok(elf::ElfRel::<C>::new(*r))),
+                                            layout,
+                                        )?;
+                                    }
                                     elf::RelocationList::Rela(rela) => {
                                         apply_debug_relocations::<C, A, elf::ElfRela<C>, _>(
                                             object_layout,
@@ -440,7 +454,7 @@ fn update_allocation_sizes<P: Platform>(layout: &mut Layout<P>) {
         };
 
         let compressed_size: usize = compressed_data.total_compressed_size;
-        let compressed_part_id = section_id.part_id_with_alignment::<P>(crate::alignment::MIN);
+        let compressed_part_id = section_id.regular_part_id::<P>(crate::alignment::MIN);
 
         for part_id in section_id.parts::<P>() {
             let part_layout = layout.section_part_layouts.get_mut(part_id);

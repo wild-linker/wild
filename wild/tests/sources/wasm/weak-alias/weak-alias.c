@@ -1,5 +1,7 @@
 //#Object:weak-alias2.c
 //#Object:weak-alias3.c
+// Wild keeps `dummy` even though both of its aliases are overridden.
+//#DiffIgnore:wasm.name.function.extra.dummy
 
 static int dummy(void) { __builtin_trap(); }
 

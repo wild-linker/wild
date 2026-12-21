@@ -163,7 +163,7 @@ mod tests {
                     std::any::type_name::<P>()
                 );
                 assert_eq!(
-                    section_id.part_id_with_alignment::<P>(alignment),
+                    section_id.regular_part_id::<P>(alignment),
                     part_id,
                     "regular-part alignment conversion failed for {}",
                     std::any::type_name::<P>()

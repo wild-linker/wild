@@ -77,14 +77,23 @@ pub struct WasmArgs {
     // Export all defined, non-hidden symbols (`--export-dynamic`).
     pub(crate) export_dynamic: bool,
     pub(crate) gc_sections: bool,
+    pub(crate) merge_data_segments: bool,
     pub(crate) import_undefined: bool,
     pub(crate) unresolved_symbols: UnresolvedSymbols,
+    /// Last explicit `--unresolved-symbols` policy, before `--allow-undefined` is applied.
+    unresolved_symbols_option: UnresolvedSymbolsOption,
+    /// Severity for `--unresolved-symbols=report-all`. True means errors (the default).
+    error_unresolved_symbols: bool,
+    /// `--allow-undefined` is applied after all arguments are parsed, matching wasm-ld.
+    allow_undefined: bool,
     pub(crate) allow_multiple_definition: bool,
     pub(crate) strip_debug: bool,
     pub(crate) strip_all: bool,
     /// Section names passed to `--keep-section`.
     pub(crate) keep_sections: Vec<String>,
     pub(crate) soname: Option<String>,
+    /// LTO settings in the `--plugin-opt` spelling that the LLVM backend parses, e.g. `O2`.
+    pub(crate) lto_options: Vec<String>,
 }
 
 impl WasmArgs {
@@ -101,13 +110,39 @@ impl WasmArgs {
             .unwrap_or(DEFAULT_MEMORY_EXPORT_NAME)
     }
 
+    fn apply_unresolved_symbols_policy(&mut self) {
+        if self.allow_undefined {
+            self.import_undefined = true;
+            self.unresolved_symbols = UnresolvedSymbols::Ignore;
+            return;
+        }
+
+        self.unresolved_symbols = match self.unresolved_symbols_option {
+            UnresolvedSymbolsOption::ReportAll => {
+                if self.error_unresolved_symbols {
+                    UnresolvedSymbols::Error
+                } else {
+                    UnresolvedSymbols::Warn
+                }
+            }
+            UnresolvedSymbolsOption::IgnoreAll => UnresolvedSymbols::Ignore,
+            UnresolvedSymbolsOption::ImportDynamic => {
+                // Wasm-ld imports unresolved functions under this policy. Wild doesn't support
+                // Wasm dynamic linking, so unresolved data/globals still fail like other
+                // non-imported symbols.
+                self.import_undefined = true;
+                UnresolvedSymbols::Error
+            }
+        };
+    }
+
     pub(crate) fn memory_import(&self) -> Option<(&str, &str)> {
         self.import_memory
             .as_ref()
             .map(|(module, name)| (module.as_str(), name.as_str()))
     }
 
-    /// `name` and `target_features` are omitted by `--strip-all` unless named here.
+    /// `name`, `producers` and `target_features` are omitted by `--strip-all` unless named here.
     /// `.debug_*` and other custom sections are not preserved by this list.
     pub(crate) fn emit_stripped_section(&self, name: &str) -> bool {
         !self.strip_all || self.keep_sections.iter().any(|kept| kept == name)
@@ -129,6 +164,14 @@ pub(crate) enum UnresolvedSymbols {
     Error,
     Warn,
     Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UnresolvedSymbolsOption {
+    #[default]
+    ReportAll,
+    IgnoreAll,
+    ImportDynamic,
 }
 
 impl Default for WasmArgs {
@@ -159,13 +202,18 @@ impl Default for WasmArgs {
             import_table: false,
             export_dynamic: false,
             gc_sections: true,
+            merge_data_segments: true,
             import_undefined: false,
             unresolved_symbols: UnresolvedSymbols::Error,
+            unresolved_symbols_option: UnresolvedSymbolsOption::default(),
+            error_unresolved_symbols: true,
+            allow_undefined: false,
             allow_multiple_definition: false,
             strip_debug: false,
             strip_all: false,
             keep_sections: Vec::new(),
             soname: None,
+            lto_options: Vec::new(),
         }
     }
 }
@@ -235,8 +283,7 @@ impl platform::Args for WasmArgs {
     }
 
     fn should_merge_sections(&self) -> bool {
-        // TODO
-        true
+        self.merge_data_segments
     }
 
     fn should_output_executable(&self) -> bool {
@@ -268,6 +315,7 @@ pub(crate) fn parse<S: AsRef<str>, I: Iterator<Item = S>>(
     }
 
     args.common.report_unrecognized()?;
+    args.apply_unresolved_symbols_policy();
 
     Ok(())
 }
@@ -314,14 +362,8 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
             // Prefer static archives. Wasm has no shared-object loading.
             let mut modifiers = *modifier_stack.last().unwrap();
             modifiers.allow_shared = false;
-            let spec = if let Some(stripped) = value.strip_prefix(':') {
-                InputSpec::Search(Box::from(stripped))
-            } else {
-                InputSpec::Lib(Box::from(value))
-            };
             args.common.inputs.push(Input {
-                spec,
-                search_first: None,
+                spec: InputSpec::from_library_arg(value),
                 modifiers,
             });
             Ok(())
@@ -505,6 +547,43 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
 
     parser
         .declare_with_param()
+        .long("lto-O")
+        .prefix("-lto-O")
+        .help("Set the LLVM LTO optimization level (0-3)")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("O{value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-jobs")
+        .help("Set the number of ThinLTO code generation jobs")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("jobs={value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-cache-dir")
+        .help("Set the ThinLTO cache directory")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("cache-dir={value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("thinlto-cache-policy")
+        .help("Set the ThinLTO cache pruning policy")
+        .execute(|args, _modifier_stack, value| {
+            args.lto_options.push(format!("cache-policy={value}"));
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
         .prefix("m")
         .help("Set target architecture")
         .sub_option("wasm32", "Wasm32 target", |_args, _| Ok(()))
@@ -610,8 +689,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("allow-undefined")
         .help("Allow undefined symbols in the output")
         .execute(|args, _modifier_stack| {
-            args.import_undefined = true;
-            args.unresolved_symbols = UnresolvedSymbols::Ignore;
+            args.allow_undefined = true;
             Ok(())
         });
 
@@ -629,9 +707,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("error-unresolved-symbols")
         .help("Report unresolved symbols as errors")
         .execute(|args, _modifier_stack| {
-            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
-                args.unresolved_symbols = UnresolvedSymbols::Error;
-            }
+            args.error_unresolved_symbols = true;
             Ok(())
         });
 
@@ -640,9 +716,21 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("warn-unresolved-symbols")
         .help("Report unresolved symbols as warnings")
         .execute(|args, _modifier_stack| {
-            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
-                args.unresolved_symbols = UnresolvedSymbols::Warn;
-            }
+            args.error_unresolved_symbols = false;
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("unresolved-symbols")
+        .help("Determine how to handle unresolved symbols")
+        .execute(|args, _modifier_stack, value| {
+            args.unresolved_symbols_option = match value {
+                "ignore-all" => UnresolvedSymbolsOption::IgnoreAll,
+                "report-all" => UnresolvedSymbolsOption::ReportAll,
+                "import-dynamic" => UnresolvedSymbolsOption::ImportDynamic,
+                _ => bail!("unknown --unresolved-symbols value: {value}"),
+            };
             Ok(())
         });
 
@@ -808,18 +896,20 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
     parser
         .declare()
         .long("merge-data-segments")
-        .help("Merge data segments")
+        .help("Merge data segments (default)")
         .execute(|args, _modifier_stack| {
-            // TODO: implement and make it default.
-            args.warn_unsupported("--merge-data-segments")?;
+            args.merge_data_segments = true;
             Ok(())
         });
 
     parser
         .declare()
         .long("no-merge-data-segments")
-        .help("Disable data segment merging (default)")
-        .execute(|_args, _modifier_stack| Ok(()));
+        .help("Disable data segment merging")
+        .execute(|args, _modifier_stack| {
+            args.merge_data_segments = false;
+            Ok(())
+        });
 
     super::declare_common_args(&mut parser);
 

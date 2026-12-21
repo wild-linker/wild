@@ -27,7 +27,8 @@
 //! should be whatever the linker driver expects. e.g. `-Wl,--strip-all` rather than `--strip-all`.
 //! `./<filename>` will be replaced with the path to the input file. `$OUT_DIR` will be replaced
 //! with the path to the test's build directory. `$WASI_SYSROOT` will be replaced with the wasi-libc
-//! sysroot (see RequiresWasiLibc). These arguments are passed before input objects.
+//! sysroot (see RequiresWasiLibc). `$DYNAMIC_LINKER` in LinkArgs and LinkSoArgs expands to the
+//! dynamic linker path for the target. These arguments are passed before input objects.
 //!
 //! Copy:{source}:{dest} Copies a file. Source path is relative to the test source directory.
 //! Both paths can use `$OUT_DIR`. After expansion, destinations must be relative to `$OUT_DIR`.
@@ -64,8 +65,9 @@
 //! ExpectSym:symbol-name [Symbol properties...] Checks that the specified symbol is defined in the
 //! output file. Can also assert some properties of that symbol. See Symbol properties below.
 //! For Wasm modules, this checks that the name is present in the export section. The `address`
-//! property, if set, is the `i32.const` initializer of a global export. Other properties are not
-//! supported for Wasm.
+//! property, if set, is the `i32.const` initializer of a global export. The `line` property, if
+//! set, reads the exported function's address from the code section and verifies it against the
+//! DWARF line program. Other properties are not supported for Wasm.
 //!
 //! ExpectDynSym:symbol-name As for ExpectSym, but for dynamic symbols. For Mach-O, checks the
 //! exports trie. `reexport=N` checks that the export forwards the same name to dylib ordinal N.
@@ -153,6 +155,23 @@
 //!
 //! ExpectModuleName:{name} (Wasm) Asserts the `name` section's module name. `$OUTPUT` is the
 //! output file's filename, which is used when `--soname` is omitted or empty.
+//!
+//! ExpectDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count} segments.
+//!
+//! ExpectTagCount:{count} (Wasm) Asserts the tag section defines exactly {count} tags.
+//!
+//! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
+//! {index} is {name}. May be repeated.
+//!
+//! ExpectDwarf:{name} [properties] (ELF, Wasm) Asserts a value in the output's DWARF debug info for
+//! the DIE named {name}. Also traverses all compilation units, line programs, address tables,
+//! debug frame records, and referenced range/location lists. Optional properties, at least one
+//! of which is required:
+//!   address=N: For a variable, asserts the address in its `DW_AT_location` expression
+//!   (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts `DW_AT_low_pc`. Dead code is
+//!   reported as `0xffffffff`.
+//!   address-symbol=NAME: Asserts that the address equals the named output symbol.
+//!   frame-base-global=N: For a subprogram, asserts the global index in `DW_AT_frame_base`.
 
 //! ExpectSection:{section_name} [properties] Checks that the specified section exists in the
 //! output binary. Optional properties:
@@ -271,9 +290,9 @@
 //! test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements are
 //! met and no tests are skipped.
 //!
-//! RequiresLinkerFlags:{flag} Checks if every enabled reference linker supports the flag(s) and
-//! skips the test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all
-//! requirements are met and no tests are skipped.
+//! RequiresLinkerFlags:{flag} Skips the test if any enabled reference linker rejects the flag(s)
+//! or emits a warning. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements
+//! are met and no tests are skipped.
 //!
 //! RequiresRustMusl:{bool} Defaults to false. Set to true to clarify that this test requires the
 //! musl Rust toolchain.
@@ -302,7 +321,18 @@
 //! that they're the same.
 //!
 //! TestHardLinks:{bool} Relink Wild's output after changing some bytes and creating a hard link.
-//! Verify that the hard linked alias isn't changed and the output is replaced.
+//! Verify that the hard linked alias isn't changed and the output is replaced. With Incremental
+//! directives, create a hard link before each update batch instead.
+//!
+//! TestOutputIsInput:{bool} Relink Wild's relocatable output with -r as both input and output.
+//! Checks that its inode is replaced, giving the same result as a separate output, and that
+//! --update-in-place is rejected without changing it. Requires a Unix host.
+//!
+//! TestRunningOutput:{bool} Relink Wild's output while its previous executable is running. The
+//! executable must wait for stdin EOF when argc > 1, then exit with code 42. Checks that
+//! --update-in-place fails without changing the output, and that normal relinking replaces the
+//! inode, preserving its old contents and the running process. Requires native ELF execution on
+//! Linux.
 //!
 //! TestOutputToDevNull:{bool} Output via a temporary symlink to /dev/null and verify that the
 //! symlink is preserved.
@@ -361,6 +391,23 @@
 //!
 //! Object:{source-filename}[:extra-compilation-args] Builds the specified filename as a regular
 //! object and adds it to the link.
+//!
+//! IncrementalBatch:{name} Starts a named update batch. Can be omitted if only one update batch is
+//! needed.
+//!
+//! Incremental:{source-filename}[:extra-compilation-args] Recompiles an existing direct object
+//! using its original flags plus these flags.
+//!
+//! IncrementalReserve:{percent}:{minimum-bytes} Configures the initial per-part reserve.
+//! Defaults to 10:256. Use 0:0 for tests that depend on the original allocations being full.
+//! Only affects the incremental Wild link.
+//!
+//! IncrementalExpectSym:{symbol} Checks a symbol after the current batch, using ExpectSym
+//! properties. IncrementalNoSym:{symbol} Checks that a symbol is absent after the current batch.
+//!
+//! IncrementalExpectExit:{code} Sets the current batch's expected exit code (default 42).
+//!
+//! IncrementalExpectError:{regex} Expects the current update to fail with a matching error.
 //!
 //! Relocatable:{source-filename}[:extra-compilation-args] Builds the specified filename as a
 //! relocatable object and adds it to the link.
@@ -436,7 +483,8 @@
 //! type=notype|object|func|section|file|common|tls|ifunc: Type: string. Asserts the ELF symbol
 //! type. This property is only supported for ELF symbols.
 //!
-//! line={num} Parses debug info to check that the symbol is on the line specified.
+//! line={num} Parses debug info to check that the symbol is on the line specified. For Wasm, this
+//! is supported for exported functions.
 //!
 //! ## Program Header properties
 //!
@@ -473,6 +521,7 @@ use gimli::Reader as _;
 use itertools::Itertools;
 use libloading::Library;
 use libtest_mimic::Trial;
+use libwild::OsFileSystem;
 use libwild::bail;
 use libwild::ensure;
 use libwild::error;
@@ -506,6 +555,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
@@ -700,6 +750,8 @@ struct WasmModuleInfo {
     memory_imports: Vec<(String, String, wasmparser::MemoryType)>,
     tables: Vec<wasmparser::TableType>,
     table_imports: Vec<(String, String, wasmparser::TableType)>,
+    data_segment_count: usize,
+    tag_count: usize,
 }
 
 fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
@@ -729,6 +781,8 @@ impl WasmModuleInfo {
         let mut memory_imports = Vec::new();
         let mut tables = Vec::new();
         let mut table_imports = Vec::new();
+        let mut data_segment_count = 0usize;
+        let mut tag_count = 0usize;
 
         for payload in Parser::new(0).parse_all(&bytes) {
             match payload? {
@@ -813,6 +867,10 @@ impl WasmModuleInfo {
                         defined_global_i32.push(i32_const_from_expr(&global.init_expr));
                     }
                 }
+                Payload::TagSection(section) => {
+                    section_names.insert("Tag".to_owned());
+                    tag_count += section.count() as usize;
+                }
                 Payload::ExportSection(section) => {
                     section_names.insert("Export".to_owned());
                     for export in section {
@@ -834,8 +892,9 @@ impl WasmModuleInfo {
                 Payload::CodeSectionStart { .. } => {
                     section_names.insert("Code".to_owned());
                 }
-                Payload::DataSection(_) => {
+                Payload::DataSection(section) => {
                     section_names.insert("Data".to_owned());
+                    data_segment_count += section.count() as usize;
                 }
                 Payload::DataCountSection { .. } => {
                     section_names.insert("DataCount".to_owned());
@@ -861,6 +920,8 @@ impl WasmModuleInfo {
             memory_imports,
             tables,
             table_imports,
+            data_segment_count,
+            tag_count,
         })
     }
 
@@ -940,11 +1001,13 @@ impl WasmModuleInfo {
         for exp in expected {
             let wasm_supported = SymtabAssertions {
                 absolute_address: exp.assertions.absolute_address,
+                line: exp.assertions.line,
                 ..Default::default()
             };
             ensure!(
                 exp.assertions == wasm_supported,
-                "Symbol property assertions other than `address` are not supported for Wasm (on `{}`)",
+                "Symbol property assertions other than `address` and `line` are not supported for \
+                 Wasm (on `{}`)",
                 exp.name
             );
         }
@@ -977,6 +1040,40 @@ impl WasmModuleInfo {
                 );
             }
         }
+
+        if expected.iter().any(|exp| exp.assertions.line.is_some()) {
+            let obj = object::File::parse(self.bytes.as_slice()).context("Failed to parse Wasm")?;
+            for exp in expected {
+                let Some(expected_line) = exp.assertions.line else {
+                    continue;
+                };
+                let sym = obj
+                    .symbols()
+                    .find(|sym| sym.name().ok() == Some(exp.name.as_str()))
+                    .with_context(|| {
+                        format!(
+                            "Failed to find symbol `{}` in Wasm debug info ({})",
+                            exp.name,
+                            self.path.display()
+                        )
+                    })?;
+                let address = sym.address();
+                let actual_line = lookup_line_for_wasm_symbol(&obj, address, sym.size())
+                    .with_context(|| {
+                        format!("Error reading line info for `{}` (0x{address:x})", exp.name)
+                    })?
+                    .with_context(|| {
+                        format!("Missing line info for `{}` (0x{address:x})", exp.name)
+                    })?;
+                ensure!(
+                    actual_line == expected_line,
+                    "Expected symbol `{}` to be on line {expected_line}, but it was on line \
+                     {actual_line}",
+                    exp.name
+                );
+            }
+        }
+
         for name in absent {
             ensure!(
                 !self.export_names.contains(name),
@@ -1256,6 +1353,273 @@ impl WasmModuleInfo {
             ),
         }
     }
+
+    fn ensure_tag_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        ensure!(
+            self.tag_count == expected,
+            "Expected {expected} tag(s) in {linker_name} output ({}), found {}",
+            self.path.display(),
+            self.tag_count
+        );
+        Ok(())
+    }
+
+    fn ensure_data_segment_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        ensure!(
+            self.data_segment_count == expected,
+            "Expected {expected} data segment(s) in {linker_name} output ({}), found {}",
+            self.path.display(),
+            self.data_segment_count
+        );
+        Ok(())
+    }
+
+    fn read_data_segment_names(&self) -> Result<HashMap<u32, String>> {
+        let mut names_map = HashMap::new();
+        for payload in wasmparser::Parser::new(0).parse_all(&self.bytes) {
+            let wasmparser::Payload::CustomSection(reader) =
+                payload.with_context(|| format!("Invalid Wasm module {}", self.path.display()))?
+            else {
+                continue;
+            };
+            if reader.name() != "name" {
+                continue;
+            }
+            let wasmparser::KnownCustom::Name(names) = reader.as_known() else {
+                bail!(
+                    "Custom section `name` in {} is not a name section",
+                    self.path.display()
+                );
+            };
+            for subsection in names {
+                let subsection = subsection
+                    .with_context(|| format!("Invalid name section in {}", self.path.display()))?;
+                if let wasmparser::Name::Data(map) = subsection {
+                    for entry in map {
+                        let entry = entry.with_context(|| {
+                            format!("Invalid data segment name entry in {}", self.path.display())
+                        })?;
+                        names_map.insert(entry.index, entry.name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(names_map)
+    }
+
+    fn ensure_data_segment_names(&self, expected: &[(u32, String)], linker_name: &str) -> Result {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let actual = self.read_data_segment_names()?;
+        for (index, expected_name) in expected {
+            match actual.get(index) {
+                Some(name) if name == expected_name => {}
+                Some(name) => bail!(
+                    "Expected data segment name `{expected_name}` at index {index} in \
+                     {linker_name} output ({}), found `{name}`",
+                    self.path.display()
+                ),
+                None => bail!(
+                    "Expected data segment name `{expected_name}` at index {index} in \
+                     {linker_name} output ({}), found none (all: {actual:?})",
+                    self.path.display()
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DwarfValues {
+    address: Option<u64>,
+    frame_base_global: Option<u64>,
+}
+
+fn lookup_dwarf_values<'expected>(
+    obj: &object::File,
+    expected: &'expected [ExpectedDwarfValue],
+) -> Result<HashMap<&'expected str, Option<DwarfValues>>> {
+    let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
+        match obj.section_by_name(id.name()) {
+            Some(section) => section
+                .uncompressed_data()
+                .map_err(|e| libwild::error::Error::from(format!("Failed to read section: {e}"))),
+            None => Ok(std::borrow::Cow::Borrowed(&[])),
+        }
+    };
+
+    let dwarf_sections = gimli::DwarfSections::load(&load_section)?;
+
+    let borrow_section: &dyn for<'a> Fn(
+        &'a std::borrow::Cow<[u8]>,
+    ) -> gimli::EndianSlice<'a, gimli::LittleEndian> =
+        &|section| gimli::EndianSlice::new(section, gimli::LittleEndian);
+
+    let dwarf = dwarf_sections.borrow(borrow_section);
+
+    let mut found: HashMap<_, _> = expected
+        .iter()
+        .map(|exp| (exp.name.as_str(), None))
+        .collect();
+    let mut iter = dwarf.units();
+    while let Some(header) = iter.next()? {
+        let unit = dwarf.unit(header)?;
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs()? {
+            if let Some(value) = entry.attr_value(gimli::DW_AT_ranges)
+                && let Some(mut ranges) = dwarf.attr_ranges(&unit, value)?
+            {
+                while ranges.next()?.is_some() {}
+            }
+
+            if let Some(value) = entry.attr_value(gimli::DW_AT_location)
+                && let Some(mut locations) = dwarf.attr_locations(&unit, value)?
+            {
+                while locations.next()?.is_some() {}
+            }
+
+            if entry.tag() != gimli::DW_TAG_subprogram && entry.tag() != gimli::DW_TAG_variable {
+                continue;
+            }
+            let Some(name_attr) = entry.attr_value(gimli::DW_AT_name) else {
+                continue;
+            };
+            let name = dwarf.attr_string(&unit, name_attr)?;
+            let name = name.to_string_lossy();
+            let Some(value) = found.get_mut(name.as_ref()) else {
+                continue;
+            };
+
+            if value.is_some() {
+                continue;
+            }
+
+            if matches!(
+                entry.attr_value(gimli::DW_AT_declaration),
+                Some(gimli::AttributeValue::Flag(true))
+            ) {
+                continue;
+            }
+
+            let mut values = DwarfValues::default();
+            if entry.tag() == gimli::DW_TAG_subprogram {
+                if let Some(low_pc) = entry.attr_value(gimli::DW_AT_low_pc) {
+                    values.address = dwarf.attr_address(&unit, low_pc)?;
+                }
+            } else if let Some(gimli::AttributeValue::Exprloc(expr)) =
+                entry.attr_value(gimli::DW_AT_location)
+            {
+                values.address = dwarf_expr_address(&dwarf, &unit, expr)?;
+            }
+            if let Some(gimli::AttributeValue::Exprloc(expr)) =
+                entry.attr_value(gimli::DW_AT_frame_base)
+            {
+                values.frame_base_global = dwarf_expr_frame_base_global(&unit, expr)?;
+            }
+            *value = Some(values);
+        }
+    }
+
+    validate_dwarf_tables(&dwarf, obj)?;
+    Ok(found)
+}
+
+fn validate_dwarf_tables(
+    dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::LittleEndian>>,
+    obj: &object::File,
+) -> Result {
+    use gimli::Reader as _;
+    use gimli::Section as _;
+    use gimli::UnwindSection as _;
+
+    let address_size = if obj.is_64() { 8 } else { 4 };
+    let mut offset = 0;
+
+    while offset < dwarf.debug_line.reader().len() {
+        let program =
+            dwarf
+                .debug_line
+                .program(gimli::DebugLineOffset(offset), address_size, None, None)?;
+        let header = program.header();
+        offset +=
+            header.unit_length() + usize::from(header.encoding().format.initial_length_size());
+        let mut rows = program.rows();
+
+        while rows.next_row()?.is_some() {}
+    }
+
+    let mut headers = dwarf.debug_addr.headers();
+
+    while let Some(header) = headers.next()? {
+        let mut entries = header.entries();
+
+        while entries.next()?.is_some() {}
+    }
+
+    if let Some(section) = obj.section_by_name(".debug_frame") {
+        let data = section.uncompressed_data()?;
+        let mut frame = gimli::DebugFrame::new(&data, gimli::LittleEndian);
+        frame.set_address_size(address_size);
+        let bases = gimli::BaseAddresses::default();
+        let mut entries = frame.entries(&bases);
+
+        while let Some(entry) = entries.next()? {
+            match entry {
+                gimli::CieOrFde::Cie(cie) => {
+                    let mut instructions = cie.instructions(&frame, &bases);
+
+                    while instructions.next()?.is_some() {}
+                }
+                gimli::CieOrFde::Fde(fde) => {
+                    let fde = fde.parse(gimli::DebugFrame::cie_from_offset)?;
+                    let mut instructions = fde.instructions(&frame, &bases);
+
+                    while instructions.next()?.is_some() {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn dwarf_expr_address<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+    expr: gimli::Expression<R>,
+) -> Result<Option<u64>> {
+    let mut ops = expr.operations(unit.encoding());
+    while let Some(op) = ops.next()? {
+        match op {
+            gimli::Operation::Address { address } => return Ok(Some(address)),
+            gimli::Operation::AddressIndex { index } => {
+                return Ok(Some(dwarf.address(unit, index)?));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn dwarf_expr_frame_base_global<R: gimli::Reader>(
+    unit: &gimli::Unit<R>,
+    expr: gimli::Expression<R>,
+) -> Result<Option<u64>> {
+    let mut ops = expr.operations(unit.encoding());
+    while let Some(op) = ops.next()? {
+        if let gimli::Operation::WasmGlobal { index } = op {
+            return Ok(Some(u64::from(index)));
+        }
+    }
+    Ok(None)
 }
 
 fn validate_wasm(wasm_file: &Path, linker_name: &str) -> Result {
@@ -1558,6 +1922,8 @@ enum Architecture {
     Ppc64,
     #[strum(serialize = "riscv32")]
     RiscV32,
+    #[strum(serialize = "i386")]
+    I386,
     #[strum(serialize = "wasm32")]
     Wasm32,
 }
@@ -1569,6 +1935,7 @@ const ALL_ARCHITECTURES: &[Architecture] = &[
     Architecture::LoongArch64,
     Architecture::Ppc64,
     Architecture::RiscV32,
+    Architecture::I386,
 ];
 
 impl Architecture {
@@ -1580,6 +1947,7 @@ impl Architecture {
             Architecture::LoongArch64 => "elf64loongarch",
             Architecture::Ppc64 => "elf64lppc",
             Architecture::RiscV32 => "elf32lriscv",
+            Architecture::I386 => "elf_i386",
             Architecture::Wasm32 => panic!("Wasm has no ELF emulation name"),
         }
     }
@@ -1592,11 +1960,12 @@ impl Architecture {
     }
 
     /// The architecture prefix used in target triples / cross-toolchain names. This differs from
-    /// the short name (`Display`) for ppc64le, whose triple prefix is `powerpc64le`.
+    /// the short name (`Display`) for ppc64le and i386, whose triple prefixes are `powerpc64le` and
+    /// `i686` respectively.
     fn triple_arch(self) -> String {
         match self {
             Architecture::Ppc64 => "powerpc64le".to_owned(),
-            Architecture::RiscV32 => "riscv64".to_owned(),
+            Architecture::I386 => "i686".to_owned(),
             _ => self.to_string(),
         }
     }
@@ -1671,6 +2040,18 @@ impl Architecture {
             .collect()
     }
 
+    fn requires_gcc_install_dir(self) -> Option<PathBuf> {
+        if self != Architecture::RiscV32 {
+            return None;
+        }
+        std::fs::read_dir(format!("/usr/lib/gcc/{}", self.cross_triplet()))
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .max()
+    }
+
     fn parse(name: &str) -> Result<Architecture> {
         Self::from_str(name).with_context(|| format!("Unknown arch '{name}'"))
     }
@@ -1685,20 +2066,22 @@ fn dynamic_linker_path(cross_arch: Option<Architecture>) -> &'static str {
         Some(Architecture::LoongArch64) => "/lib/ld-linux-loongarch-lp64d.so.1",
         Some(Architecture::Ppc64) => "/lib64/ld64.so.2",
         Some(Architecture::RiscV32) => "/lib/ld-linux-riscv32-ilp32d.so.1",
+        Some(Architecture::I386) => "/lib/ld-linux.so.2",
         Some(Architecture::Wasm32) => panic!("Wasm has no dynamic linker"),
     }
 }
 
 /// Returns the dynamic linker shared object that appears to be used on the host platform. This is
-/// determined by trying various binaries that are likely to be dynamically linked.
+/// determined by trying various binaries that are likely to be dynamically linked starting with our
+/// own binary.
 fn host_dynamic_linker_cached() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
     let value = VALUE.get_or_init(|| {
         [
+            "/proc/self/exe",
             "/bin/true",
             "/bin/ls",
             "/usr/bin/ls",
-            "/proc/self/exe",
             "/bin/less",
         ]
         .into_iter()
@@ -1797,6 +2180,8 @@ struct Config {
     section_equiv: Vec<(String, String)>,
     is_abstract: bool,
     build_steps: Vec<BuildStep>,
+    incremental_batches: Vec<IncrementalBatch>,
+    incremental_options: libwild::incremental::Options,
     compiler: String,
     should_diff: bool,
     diff_match_any: bool,
@@ -1826,6 +2211,8 @@ struct Config {
     requires_llvm_lto: Option<bool>,
     test_update_in_place: bool,
     test_hard_links: bool,
+    test_output_is_input: bool,
+    test_running_output: bool,
     test_output_to_dev_null: bool,
     test_relink_after_run: bool,
     test_only_keep_debug: bool,
@@ -2249,6 +2636,7 @@ impl Config {
     fn config_for_deps(&self) -> Config {
         let mut out = self.clone();
         out.build_steps = Vec::new();
+        out.incremental_batches.clear();
         out
     }
 
@@ -2258,6 +2646,7 @@ impl Config {
             && !self.should_error
             && !self.test_update_in_place
             && !self.test_hard_links
+            && !self.test_running_output
             && !self.test_output_to_dev_null
             && !self.test_only_keep_debug
             && self.expect_stderr.is_empty()
@@ -2404,6 +2793,14 @@ struct Assertions {
     expected_table_maximum: Option<ExpectedTableMaximum>,
     /// Wasm: required `name` section module name.
     expected_module_name: Option<ExpectedModuleName>,
+    /// Wasm: total number of segments in the data section.
+    expected_data_segment_count: Option<usize>,
+    /// Wasm: total number of tags defined in the tag section.
+    expected_tag_count: Option<usize>,
+    /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
+    expected_data_segment_names: Vec<(u32, String)>,
+    /// Wasm: DWARF values expected for named DIEs.
+    expected_dwarf_values: Vec<ExpectedDwarfValue>,
 
     relr_count: Option<u64>,
     expected_gdb_index_cu_count: Option<usize>,
@@ -2660,6 +3057,9 @@ struct SymtabAssertions {
     #[serde(rename = "type")]
     symbol_type: Option<String>,
 
+    #[serde(rename = "source-file")]
+    source_file: Option<String>,
+
     line: Option<u64>,
 }
 
@@ -2680,6 +3080,47 @@ impl ExpectedSymtabEntry {
         ensure!(
             assertions.is_abs != Some(true) || assertions.section_name.is_none(),
             "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
+        );
+        Ok(Self {
+            name: name.to_owned(),
+            assertions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedDwarfValue {
+    name: String,
+    assertions: DwarfAssertions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DwarfAssertions {
+    address: Option<u64>,
+
+    #[serde(rename = "address-symbol")]
+    address_symbol: Option<String>,
+
+    #[serde(rename = "frame-base-global")]
+    frame_base_global: Option<u64>,
+}
+
+impl ExpectedDwarfValue {
+    fn parse(s: &str) -> Result<Self> {
+        let Some((name, config_str)) = s.split_once(' ') else {
+            bail!("ExpectDwarf requires properties for `{s}`");
+        };
+        let assertions: DwarfAssertions = serde_keyvalue::from_key_values(config_str)?;
+        ensure!(
+            assertions.address.is_some()
+                || assertions.address_symbol.is_some()
+                || assertions.frame_base_global.is_some(),
+            "ExpectDwarf for `{name}` requires `address`, `address-symbol` or `frame-base-global`"
+        );
+        ensure!(
+            assertions.address.is_none() || assertions.address_symbol.is_none(),
+            "ExpectDwarf cannot combine `address` and `address-symbol`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -2776,15 +3217,8 @@ impl ArgumentSet {
         }
     }
 
-    fn default_for_compiling(platform: PlatformKind, arch: Architecture) -> Self {
-        match (platform, arch) {
-            // We use the riscv64 compiler to compile for riscv32 as well, so explicitly set the
-            // architecture/abi.
-            (PlatformKind::Elf, Architecture::RiscV32) => Self {
-                args: vec!["-march=rv32gc".to_owned(), "-mabi=ilp32d".to_owned()],
-            },
-            _ => Self { args: Vec::new() },
-        }
+    fn default_for_compiling() -> Self {
+        Self { args: Vec::new() }
     }
 
     fn empty() -> Self {
@@ -2814,8 +3248,8 @@ impl Config {
             linker_args: platform.default_args_for_linking(),
             post_linker_args: ArgumentSet::empty(),
             linker_so_args: ArgumentSet::empty(),
-            compiler_args: ArgumentSet::default_for_compiling(platform, arch),
-            compiler_so_args: ArgumentSet::default_for_compiling(platform, arch),
+            compiler_args: ArgumentSet::default_for_compiling(),
+            compiler_so_args: ArgumentSet::default_for_compiling(),
             wild_extra_linker_args: ArgumentSet::empty(),
             linker_env: Default::default(),
             linker_working_directory: None,
@@ -2825,6 +3259,8 @@ impl Config {
             section_equiv: Default::default(),
             is_abstract: false,
             build_steps: Default::default(),
+            incremental_batches: Vec::new(),
+            incremental_options: Default::default(),
             remove_sections: Vec::new(),
             compiler: platform.default_c_compiler().to_owned(),
             should_diff: platform.diff_supported(),
@@ -2855,6 +3291,8 @@ impl Config {
             requires_rust_musl: false,
             test_update_in_place: false,
             test_hard_links: false,
+            test_output_is_input: false,
+            test_running_output: false,
             test_output_to_dev_null: false,
             test_relink_after_run: false,
             test_only_keep_debug: false,
@@ -3060,6 +3498,7 @@ fn process_directive(
 ) -> Result {
     let (directive, arg) = rest.split_once(':').context("Missing arg")?;
     let arg = arg.trim();
+
     match directive {
         "Config" | "AbstractConfig" => {
             if config != default_config {
@@ -3089,6 +3528,26 @@ fn process_directive(
             }
             name.clone_into(&mut config.config_name);
         }
+        "IncrementalReserve" => {
+            let (percent, minimum) = arg
+                .split_once(':')
+                .context("IncrementalReserve requires percent:minimum-bytes")?;
+
+            config.incremental_options = libwild::incremental::Options {
+                reserve_percent: percent.parse()?,
+                reserve_minimum: minimum.parse()?,
+            };
+        }
+
+        directive @ ("Incremental"
+        | "IncrementalBatch"
+        | "IncrementalExpectSym"
+        | "IncrementalNoSym"
+        | "IncrementalExpectExit"
+        | "IncrementalExpectError") => {
+            parse_incremental_directive(&mut config.incremental_batches, directive, arg)?;
+        }
+
         "Variant" => {
             if config.variant_num.is_some() {
                 bail!("Variant can only be specified once per config");
@@ -3288,6 +3747,33 @@ fn process_directive(
                 ExpectedModuleName::Literal(name.to_owned())
             });
         }
+        "ExpectDataSegmentCount" => {
+            config.assertions.expected_data_segment_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectTagCount" => {
+            config.assertions.expected_tag_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectTagCount: `{arg}`"))?,
+            );
+        }
+        "ExpectDataSegmentName" => {
+            let (idx_str, name) = arg.trim().split_once('=').with_context(|| {
+                format!("ExpectDataSegmentName requires index=name, got `{arg}`")
+            })?;
+            let index: u32 = idx_str
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid ExpectDataSegmentName index: `{idx_str}`"))?;
+            config
+                .assertions
+                .expected_data_segment_names
+                .push((index, name.trim().to_owned()));
+        }
         "ExpectTableImport" => {
             // module/name [initial=<n>,max=<n>|none]
             let arg = arg.trim();
@@ -3407,6 +3893,12 @@ fn process_directive(
                     expected_bytes,
                     match_range,
                 });
+        }
+        "ExpectDwarf" => {
+            config
+                .assertions
+                .expected_dwarf_values
+                .push(ExpectedDwarfValue::parse(arg)?);
         }
         "ExpectDynamic" => {
             let mut parts = arg.split_whitespace();
@@ -3712,6 +4204,12 @@ fn process_directive(
         "TestHardLinks" => {
             config.test_hard_links = arg.parse()?;
         }
+        "TestOutputIsInput" => {
+            config.test_output_is_input = arg.parse()?;
+        }
+        "TestRunningOutput" => {
+            config.test_running_output = arg.parse()?;
+        }
         "TestOutputToDevNull" => {
             config.test_output_to_dev_null = arg.parse()?;
         }
@@ -3752,24 +4250,7 @@ impl ProgramInputs {
         config: &'a Config,
         cross_arch: Option<Architecture>,
     ) -> Result<Program<'a>> {
-        let primary = build_linker_input(
-            &Dep {
-                files: vec![FilenameArgumentPair::new(
-                    &self.source_file,
-                    ArgumentSet::empty(),
-                )],
-                input_type: InputType::Object,
-                template: None,
-                output_path: None,
-                auto_add: true,
-            },
-            config,
-            linker,
-            cross_arch,
-        );
-
-        let mut inputs = vec![primary?];
-        inputs.extend(build_inputs(config, linker, cross_arch)?);
+        let inputs = self.build_inputs(linker, config, cross_arch)?;
 
         if config.test_update_in_place && linker.is_wild() {
             let _ = std::fs::remove_file(linker.output_path(self.name(), config));
@@ -3802,6 +4283,16 @@ impl ProgramInputs {
             self.run_hard_links_test(&inputs, config, cross_arch, &link_output)?;
         }
 
+        #[cfg(unix)]
+        if config.test_output_is_input && linker.is_wild() {
+            run_output_is_input_test(&link_output, cross_arch)?;
+        }
+
+        #[cfg(target_os = "linux")]
+        if config.test_running_output && linker.is_wild() {
+            self.run_running_output_test(&inputs, config, cross_arch, &link_output)?;
+        }
+
         if config.test_only_keep_debug && linker.is_wild() {
             self.run_only_keep_debug_test(&inputs, config, cross_arch, &link_output)?;
         }
@@ -3825,6 +4316,34 @@ impl ProgramInputs {
             assertions: &config.assertions,
             shared_objects,
         })
+    }
+
+    fn build_inputs(
+        &self,
+        linker: &Linker,
+        config: &Config,
+        cross_arch: Option<Architecture>,
+    ) -> Result<Vec<LinkerInput>> {
+        let primary = build_linker_input(
+            &Dep {
+                files: vec![FilenameArgumentPair::new(
+                    &self.source_file,
+                    ArgumentSet::empty(),
+                )],
+                input_type: InputType::Object,
+                template: None,
+                output_path: None,
+                auto_add: true,
+            },
+            config,
+            linker,
+            cross_arch,
+        );
+
+        let mut inputs = vec![primary?];
+        inputs.extend(build_inputs(config, linker, cross_arch)?);
+
+        Ok(inputs)
     }
 
     fn name(&self) -> &str {
@@ -3861,6 +4380,85 @@ impl ProgramInputs {
         );
 
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_running_output_test(
+        &self,
+        inputs: &[LinkerInput],
+        config: &Config,
+        cross_arch: Option<Architecture>,
+        reference_output: &LinkOutput,
+    ) -> Result {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = &reference_output.binary;
+        let mut original = std::fs::File::open(path)?;
+        let before = original.metadata()?;
+        let previous = std::fs::read(path)?;
+
+        let mut child = spawn_with_retry(
+            Command::new(path)
+                .arg("wait-for-eof")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            TEST_BINARY_TIMEOUT,
+        )?;
+
+        let result = (|| -> Result {
+            let mut strict = reference_output.command.clone();
+            strict
+                .command
+                .arg(strict.invocation_mode.format_arg("--update-in-place"));
+            let mut strict_config = config.clone();
+            strict_config.should_error = true;
+            strict_config
+                .expect_stderr
+                .push(ErrorMatcher::new("Text file busy")?);
+            strict.run(&strict_config)?;
+            let after = std::fs::metadata(path)?;
+
+            ensure!(
+                (before.dev(), before.ino()) == (after.dev(), after.ino())
+                    && std::fs::read(path)? == previous,
+                "Rejected --update-in-place changed the running output"
+            );
+
+            let relinked = Linker::Wild.link(self.name(), inputs, config, cross_arch)?;
+            let after = std::fs::metadata(&relinked.binary)?;
+            ensure!(
+                (before.dev(), before.ino()) != (after.dev(), after.ino()),
+                "Relinking a running executable did not replace its inode"
+            );
+
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+
+            ensure!(
+                bytes == previous,
+                "Relinking changed the running output's contents"
+            );
+
+            ensure!(
+                std::fs::read(&relinked.binary)? == previous,
+                "Relinking changed the new output's contents"
+            );
+
+            drop(child.stdin.take());
+            let status = wait_for_child(&mut child, config.test_config.test_binary_timeout)?
+                .context("Previous output ran for too long")?;
+
+            ensure!(
+                status.code() == Some(EXIT_SUCCESS),
+                "Previous output changed behavior: {status}"
+            );
+            Ok(())
+        })();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        result
     }
 
     fn run_update_in_place_test(
@@ -3986,7 +4584,7 @@ impl ProgramInputs {
             .with_context(|| format!("Failed to open {}", reference_output.binary.display()))?;
 
         reference_output
-            .run(cross_arch)
+            .run_with_exit(cross_arch, EXIT_SUCCESS)
             .with_context(|| format!("Failed to run {}", reference_output.binary.display()))?;
 
         let reference_output = linker.link(self.name(), inputs, config, cross_arch)?;
@@ -4120,7 +4718,7 @@ const TEST_BINARY_TIMEOUT: Duration = std::time::Duration::from_secs(10);
 const EXIT_SUCCESS: i32 = 42;
 
 impl LinkOutput {
-    fn run(&self, cross_arch: Option<Architecture>) -> Result {
+    fn run_with_exit(&self, cross_arch: Option<Architecture>, expected_exit: i32) -> Result {
         if self.command.config.platform == PlatformKind::Wasm {
             return run_wasm_with_wasmtime(
                 &self.binary,
@@ -4187,8 +4785,10 @@ impl LinkOutput {
 
         let output = String::from_utf8_lossy(&output);
 
-        if status.code() != Some(EXIT_SUCCESS) {
-            bail!("Binary exited with unexpected {status}: {output}\nCommand:\n  {command:?}");
+        if status.code() != Some(expected_exit) {
+            bail!(
+                "Binary exited with unexpected {status} (expected {expected_exit}): {output}\nCommand:\n  {command:?}"
+            );
         }
 
         Ok(())
@@ -4651,7 +5251,8 @@ fn get_c_compiler(
                 | Architecture::RiscV64
                 | Architecture::LoongArch64
                 | Architecture::Ppc64
-                | Architecture::RiscV32),
+                | Architecture::RiscV32
+                | Architecture::I386),
             ),
             "gcc" | "g++",
             CLanguage::C,
@@ -4662,7 +5263,8 @@ fn get_c_compiler(
                 | Architecture::RiscV64
                 | Architecture::LoongArch64
                 | Architecture::Ppc64
-                | Architecture::RiscV32),
+                | Architecture::RiscV32
+                | Architecture::I386),
             ),
             "gcc" | "g++",
             CLanguage::Cpp,
@@ -4683,6 +5285,24 @@ fn build_obj(
     linker: &Linker,
     input_type: InputType,
     cross_arch: Option<Architecture>,
+) -> Result<BuiltObject> {
+    build_obj_in_dir(
+        file,
+        config,
+        linker,
+        input_type,
+        cross_arch,
+        &config.build_dir(),
+    )
+}
+
+fn build_obj_in_dir(
+    file: &FilenameArgumentPair,
+    config: &Config,
+    linker: &Linker,
+    input_type: InputType,
+    cross_arch: Option<Architecture>,
+    output_dir: &Path,
 ) -> Result<BuiltObject> {
     let src_path = config.source_path(file.path.to_str().context("Non-UTF-8 source path")?);
 
@@ -4751,10 +5371,7 @@ fn build_obj(
 
     compiler_args.extend_from_slice(&file.args.args);
 
-    let output_path = add_to_path(
-        &config.build_dir().join(file.path.file_name().unwrap()),
-        suffix,
-    );
+    let output_path = add_to_path(&output_dir.join(file.path.file_name().unwrap()), suffix);
 
     let deps_path = add_to_path(&output_path, ".deps");
 
@@ -5059,9 +5676,14 @@ fn add_cross_args(
         command.arg(format!("--target={target}"));
 
         // Debian sets sysroot to `/` and uses real paths for libraries in linker scripts.
-        // So using real sysroot path breaks linking.
-        if !is_host_debian_based() {
+        // So using real sysroot path breaks linking. Bootlin's riscv32 sysroot uses
+        // sysroot-relative paths, so it requires `--sysroot`.
+        if !is_host_debian_based() || arch == Architecture::RiscV32 {
             command.arg(format!("--sysroot={}", arch.get_cross_sysroot_path()));
+        }
+
+        if let Some(gcc_dir) = arch.requires_gcc_install_dir() {
+            command.arg(format!("--gcc-install-dir={}", gcc_dir.display()));
         }
     }
 }
@@ -5146,7 +5768,7 @@ fn compiler_for_file(
             get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
             CompilerKind::C,
         ),
-        "s" => (
+        "s" | "S" => (
             get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
             CompilerKind::C,
         ),
@@ -5355,6 +5977,56 @@ impl Linker {
     fn output_path(&self, basename: &str, config: &Config) -> PathBuf {
         config.build_dir().join(format!("{basename}.{self}"))
     }
+}
+
+#[cfg(unix)]
+fn run_output_is_input_test(
+    reference_output: &LinkOutput,
+    cross_arch: Option<Architecture>,
+) -> Result {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir_in(reference_output.binary.parent().unwrap())?;
+    let object = dir.path().join("object.o");
+    let expected = dir.path().join("expected.o");
+    std::fs::copy(&reference_output.binary, &object)?;
+    let original = std::fs::read(&object)?;
+    let inode = || std::fs::metadata(&object).map(|meta| meta.ino());
+    let relink = |output: &Path, extra_args: &[&str]| {
+        let mut command = Command::new(wild_path());
+        if let Some(arch) = cross_arch {
+            command.arg("-m").arg(arch.elf_emulation_name());
+        }
+        command
+            .args(["-r", "--threads=3"])
+            .args(extra_args)
+            .arg(&object)
+            .arg("-o")
+            .arg(output)
+            .output()
+    };
+
+    let out = relink(&expected, &[])?;
+    ensure!(out.status.success(), "Relink failed: {out:?}");
+
+    let before = inode()?;
+    let out = relink(&object, &["--update-in-place"])?;
+    ensure!(
+        out.status.code() == Some(1) && std::fs::read(&object)? == original && inode()? == before,
+        "--update-in-place with the output as the input wasn't cleanly rejected: {out:?}"
+    );
+
+    let out = relink(&object, &[])?;
+    ensure!(
+        out.status.success() && inode()? != before,
+        "Relinking with the output as the input failed or updated it in place: {out:?}"
+    );
+    ensure!(
+        std::fs::read(&object)? == std::fs::read(&expected)?,
+        "Relinking with the output as the input produced different output"
+    );
+
+    Ok(())
 }
 
 fn make_archive(
@@ -5657,7 +6329,14 @@ impl LinkCommand {
                 command.arg(invocation_mode.format_arg("--gc-sections"));
             }
 
-            command.args(&linker_args.args);
+            for arg in &linker_args.args {
+                let arg = expand_test_arg_placeholders(arg, config);
+                if arg.contains("$DYNAMIC_LINKER") {
+                    command.arg(arg.replace("$DYNAMIC_LINKER", dynamic_linker_path(cross_arch)));
+                } else {
+                    command.arg(arg);
+                }
+            }
 
             if let Some(malfunction) = config.active_malfunction.as_ref() {
                 command.env(libwild::malfunction::ENV_NAME, malfunction);
@@ -5743,10 +6422,14 @@ impl LinkCommand {
         };
 
         if config.platform == PlatformKind::Elf
+            && (config.incremental_batches.is_empty() || !linker.is_wild())
             && !link_command.command.get_args().any(|arg| {
-                arg.to_string_lossy()
-                    .split(',')
-                    .any(|arg| arg == "--dependency-file" || arg.starts_with("--dependency-file="))
+                arg.to_string_lossy().split(',').any(|arg| {
+                    arg == "--dependency-file"
+                        || arg.starts_with("--dependency-file=")
+                        || arg == "--wild-incremental-batch"
+                        || arg.starts_with("--wild-incremental-batch=")
+                })
             })
         {
             link_command
@@ -5773,11 +6456,10 @@ impl LinkCommand {
             && std::env::var("WILD_TEST_IN_MEMORY_FS").as_deref() != Ok("0")
     }
 
-    fn run_internal(
+    fn parse_args(
         &self,
-        config: &Config,
-        file_system: impl libwild::FileSystem,
-    ) -> Result<LinkerMessages> {
+        file_system: &impl libwild::FileSystem,
+    ) -> Result<(libwild::Args, Arc<Mutex<String>>)> {
         let args = self
             .command
             .get_args()
@@ -5792,10 +6474,19 @@ impl LinkCommand {
             let warnings = warnings.clone();
             Box::new(move |warning| warnings.lock().unwrap().push_str(&format!("{warning}\n")))
         });
-        parsed_args.parse(get_args, &file_system)?;
+        parsed_args.parse(get_args, file_system)?;
 
         // This call is expected to error for all but the first call.
         let _ = libwild::setup_tracing(&parsed_args);
+        Ok((parsed_args, warnings))
+    }
+
+    fn run_internal(
+        &self,
+        config: &Config,
+        file_system: impl libwild::FileSystem,
+    ) -> Result<LinkerMessages> {
+        let (parsed_args, warnings) = self.parse_args(&file_system)?;
         libwild::run_with_file_system(parsed_args, file_system)
             .with_context(|| format!("libwild reported error. Rerun command(s):\n{self}"))?;
 
@@ -6158,6 +6849,10 @@ impl LinkCommand {
 
     /// Returns whether we can skip invoking the linker.
     fn can_skip(&self) -> bool {
+        if !self.config.incremental_batches.is_empty() {
+            return false;
+        }
+
         if self.linker.is_wild() || self.config.driver_mode == Some(DriverMode::SaveDirResponse) {
             return false;
         }
@@ -6316,6 +7011,73 @@ fn get_script(inputs: &[LinkerInput]) -> Option<(PathBuf, &[LinkerInput])> {
 }
 
 impl Assertions {
+    fn verify_dwarf_values(&self, obj: &object::File, path: &Path, linker_name: &str) -> Result {
+        if self.expected_dwarf_values.is_empty() {
+            return Ok(());
+        }
+
+        let values = lookup_dwarf_values(obj, &self.expected_dwarf_values).with_context(|| {
+            format!(
+                "Error reading DWARF values in {linker_name} output ({})",
+                path.display()
+            )
+        })?;
+
+        for exp in &self.expected_dwarf_values {
+            let values = values[exp.name.as_str()].as_ref().with_context(|| {
+                format!(
+                    "Failed to find a DWARF DIE named `{}` in {linker_name} output ({})",
+                    exp.name,
+                    path.display()
+                )
+            })?;
+            let expected_address = if let Some(name) = &exp.assertions.address_symbol {
+                Some(
+                    obj.symbols()
+                        .find(|symbol| symbol.name().ok() == Some(name.as_str()))
+                        .with_context(|| format!("Missing DWARF comparison symbol `{name}`"))?
+                        .address(),
+                )
+            } else {
+                exp.assertions.address
+            };
+            if let Some(expected_address) = expected_address {
+                let actual = values.address.with_context(|| {
+                    format!(
+                        "DWARF DIE `{}` has no address in {linker_name} output ({})",
+                        exp.name,
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_address,
+                    "Expected DWARF address 0x{expected_address:x} for `{}` in {linker_name} \
+                     output ({}), found 0x{actual:x}",
+                    exp.name,
+                    path.display()
+                );
+            }
+            if let Some(expected_global) = exp.assertions.frame_base_global {
+                let actual = values.frame_base_global.with_context(|| {
+                    format!(
+                        "DWARF subprogram `{}` has no frame-base global in {linker_name} output \
+                         ({})",
+                        exp.name,
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_global,
+                    "Expected DWARF frame-base global {expected_global} for `{}` in {linker_name} \
+                     output ({}), found {actual}",
+                    exp.name,
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, link_output: &LinkOutput) -> Result {
         // If the output file doesn't exist and we have no assertions, then skip parsing the output
         // file. This allows tests like the one that writes to /dev/null to succeed, while still
@@ -6374,6 +7136,7 @@ impl Assertions {
             return self.check_macho_path(&obj, &bytes, linker_used);
         }
 
+        self.verify_dwarf_values(&obj, path, linker_used.name())?;
         self.verify_file_kind(&obj)?;
         verify_symbol_assertions(&obj, &self.expected_symtab_entries, obj.symbols(), "symtab")?;
         verify_symbol_assertions(
@@ -6506,6 +7269,11 @@ impl Assertions {
             expected_func_type_count: self.expected_func_type_count,
             expected_table_maximum: self.expected_table_maximum,
             expected_module_name: self.expected_module_name.clone(),
+            expected_data_segment_count: self.expected_data_segment_count,
+            expected_tag_count: self.expected_tag_count,
+            expected_data_segment_names: self.expected_data_segment_names.clone(),
+            expected_section_bytes: self.expected_section_bytes.clone(),
+            expected_dwarf_values: self.expected_dwarf_values.clone(),
             ..Default::default()
         };
         ensure!(
@@ -6543,6 +7311,12 @@ impl Assertions {
         info.ensure_table_import(self.expected_table_import.as_ref(), linker_name)?;
         info.ensure_table(self.expected_table_maximum, linker_name)?;
         info.ensure_module_name(self.expected_module_name.as_ref(), linker_name)?;
+        info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
+        info.ensure_tag_count(self.expected_tag_count, linker_name)?;
+        info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
+        let obj = object::File::parse(info.bytes.as_slice()).context("Failed to parse Wasm")?;
+        self.verify_dwarf_values(&obj, path, linker_name)?;
+        self.verify_section_bytes(&obj)?;
         self.verify_strings(&info.bytes)?;
         Ok(())
     }
@@ -6796,7 +7570,15 @@ impl Assertions {
             };
             let mut actual = Vec::new();
             let mut found = false;
-            for (offset, reloc) in section.relocations() {
+            let is_dyn_reloc_section =
+                matches!(expected.section_name.as_str(), ".rel.dyn" | ".rela.dyn");
+            let relocs: Box<dyn Iterator<Item = (u64, object::Relocation)>> =
+                if is_dyn_reloc_section {
+                    Box::new(obj.dynamic_relocations().into_iter().flatten())
+                } else {
+                    Box::new(section.relocations())
+                };
+            for (offset, reloc) in relocs {
                 let target_name = match reloc.target() {
                     object::RelocationTarget::Symbol(sym_idx) => {
                         let symbol = obj.symbol_by_index(sym_idx)?;
@@ -6811,6 +7593,7 @@ impl Assertions {
                             symbol.name()?
                         }
                     }
+                    object::RelocationTarget::Absolute => "",
                     _ => continue,
                 };
 
@@ -8965,6 +9748,27 @@ fn dynamic_tag_name(
 }
 
 fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, None)
+}
+
+/// Looks up the DWARF line for a Wasm function.
+///
+/// For functions without a locals declaration, clang's line program starts at the first
+/// instruction, which is one byte after the function body's start. So accept the first row at or
+/// after the function address rather than requiring an exact match.
+fn lookup_line_for_wasm_symbol(
+    obj: &object::File,
+    sym_address: u64,
+    sym_size: u64,
+) -> Result<Option<u64>> {
+    lookup_line_for_symbol_impl(obj, sym_address, Some(sym_size))
+}
+
+fn lookup_line_for_symbol_impl(
+    obj: &object::File,
+    sym_address: u64,
+    wasm_symbol_size: Option<u64>,
+) -> Result<Option<u64>> {
     let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
         match obj.section_by_name(id.name()) {
             Some(section) => section
@@ -8993,9 +9797,14 @@ fn lookup_line_for_symbol(obj: &object::File, sym_address: u64) -> Result<Option
         let mut rows = program.rows();
         while let Some((_header, row)) = rows.next_row()? {
             if row.address() > sym_address {
+                let row_is_in_symbol = wasm_symbol_size
+                    .is_some_and(|size| row.address() < sym_address.saturating_add(size));
+                if row_is_in_symbol && !row.end_sequence() {
+                    return Ok(row.line().map(|l| l.get()));
+                }
                 break;
             }
-            if row.address() == sym_address {
+            if row.address() == sym_address && !row.end_sequence() {
                 return Ok(row.line().map(|l| l.get()));
             }
         }
@@ -9023,16 +9832,29 @@ where
         .map(|exp| (exp.name.as_str(), exp))
         .collect::<HashMap<_, _>>();
 
+    let mut source_file = String::new();
+
     for sym in symbols {
         let Ok(name) = sym.name() else {
             continue;
         };
+
+        if sym.kind() == object::SymbolKind::File {
+            source_file = name.to_owned();
+        }
 
         let exp = missing.remove(name);
 
         let Some(exp) = exp else {
             continue;
         };
+
+        if let Some(expected) = &exp.assertions.source_file {
+            ensure!(
+                &source_file == expected,
+                "Expected symbol `{name}` to have source file `{expected}`, got `{source_file}`"
+            );
+        }
 
         let address = symbol_address(obj, &sym)?;
 
@@ -9105,7 +9927,10 @@ where
         }
 
         // Check assertions not related to sections.
-        if let Some(expected_address) = exp.assertions.absolute_address {
+        if let Some(mut expected_address) = exp.assertions.absolute_address {
+            if !obj.is_64() {
+                expected_address &= u64::from(u32::MAX);
+            }
             let actual_address = address;
             if expected_address != actual_address {
                 bail!(
@@ -9624,6 +10449,15 @@ fn create_diff_config(config: &Config, files: Vec<PathBuf>) -> Result<linker_dif
     diff_config
         .ignore
         .extend(config.test_config.diff_ignore.iter().cloned());
+    if config.platform == PlatformKind::Wasm
+        && config
+            .test_src_dir
+            .join(format!("{}.wat", config.test_name))
+            .exists()
+    {
+        // `.wat` tests pass `--export-all` to `wasm-ld` but not Wild.
+        diff_config.ignore.push("wasm.export.missing.*".to_owned());
+    }
     diff_config
         .equiv
         .extend(config.section_equiv.iter().cloned());
@@ -10018,11 +10852,549 @@ fn prepare_expected_instructions(config: &mut Config, cross_arch: Option<Archite
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalBatch {
+    name: String,
+    replacements: Vec<FilenameArgumentPair>,
+    expected_exit: Option<i32>,
+    errors: Vec<ErrorMatcher>,
+    assertions: Assertions,
+}
+
+impl IncrementalBatch {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            replacements: Vec::new(),
+            expected_exit: None,
+            errors: Vec::new(),
+            assertions: Assertions::default(),
+        }
+    }
+}
+
+fn parse_incremental_directive(
+    batches: &mut Vec<IncrementalBatch>,
+    directive: &str,
+    arg: &str,
+) -> Result {
+    if directive == "IncrementalBatch" {
+        ensure!(!arg.is_empty(), "IncrementalBatch requires a name");
+
+        ensure!(
+            !batches.iter().any(|b| b.name == arg),
+            "Duplicate incremental batch `{arg}`"
+        );
+
+        batches.push(IncrementalBatch::new(arg));
+        return Ok(());
+    }
+
+    if batches.is_empty() {
+        batches.push(IncrementalBatch::new("initial-update"));
+    }
+
+    let batch = batches.last_mut().unwrap();
+
+    match directive {
+        "Incremental" => {
+            let (source, args) = arg.split_once(':').unwrap_or((arg, ""));
+            ensure!(!source.is_empty(), "Incremental requires a source filename");
+
+            ensure!(
+                !batch
+                    .replacements
+                    .iter()
+                    .any(|r| r.path == Path::new(source)),
+                "Duplicate replacement `{source}` in batch `{}`",
+                batch.name
+            );
+
+            batch.replacements.push(FilenameArgumentPair::new(
+                Path::new(source),
+                ArgumentSet::parse(args),
+            ));
+        }
+
+        "IncrementalExpectSym" => batch
+            .assertions
+            .expected_symtab_entries
+            .push(ExpectedSymtabEntry::parse(arg)?),
+        "IncrementalNoSym" => {
+            batch.assertions.no_sym.insert(arg.to_owned());
+        }
+
+        "IncrementalExpectExit" => {
+            ensure!(
+                batch.errors.is_empty() && batch.expected_exit.is_none(),
+                "Conflicting incremental exit/error expectations"
+            );
+
+            let code: i32 = arg.parse()?;
+
+            ensure!(
+                (0..=255).contains(&code),
+                "Incremental exit code must be between 0 and 255"
+            );
+
+            batch.expected_exit = Some(code);
+        }
+
+        "IncrementalExpectError" => {
+            ensure!(
+                batch.expected_exit.is_none(),
+                "Conflicting incremental exit/error expectations"
+            );
+
+            batch.errors.push(ErrorMatcher::new(arg)?);
+        }
+
+        _ => bail!("Unknown incremental directive `{directive}`"),
+    }
+
+    Ok(())
+}
+
+fn run_incremental(
+    program: &ProgramInputs,
+    config: &Config,
+    cross_arch: Option<Architecture>,
+) -> Result {
+    ensure!(
+        config.platform == PlatformKind::Elf && config.arch == Architecture::X86_64,
+        "Incremental directives require ELF/x86-64"
+    );
+
+    let mut link_config = config.clone();
+    link_config.test_hard_links = false;
+
+    ensure!(
+        matches!(config.linker_driver, LinkerDriver::Direct(_))
+            && config.driver_mode.is_none()
+            && link_config.can_use_wild_in_process()
+            && config.auto_add_objects
+            && config.remove_sections.is_empty()
+            && config.run_dyn_sym.is_none()
+            && !config.test_relink_after_run
+            && !config.assertions.requires_metrics(),
+        "Incremental directives require a direct in-process link without other specialised link modes or layout metrics"
+    );
+
+    ensure!(
+        !config.should_diff,
+        "Incremental tests require DiffEnabled:false because updated layout metadata is unavailable"
+    );
+
+    ensure!(
+        config
+            .available_linkers
+            .iter()
+            .any(|l| l.is_wild() && config.is_linker_enabled(l)),
+        "Incremental tests require Wild"
+    );
+
+    let plans = plan_incremental_batches(program, config)?;
+
+    let inputs = program.build_inputs(&Linker::Wild, config, cross_arch)?;
+
+    let shared_objects = inputs
+        .iter()
+        .filter(|input| input.path.extension().is_some_and(|ext| ext == "so"))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let backup_dir = tempfile::tempdir_in(config.build_dir())?;
+    let mut restore = RestoreInputs { files: Vec::new() };
+    let mut accepted = BTreeMap::new();
+
+    for index in plans.iter().flat_map(|plan| plan.keys()) {
+        if accepted.contains_key(index) {
+            continue;
+        }
+
+        let target = &inputs[*index].path;
+
+        ensure!(
+            !restore.files.iter().any(|(path, _)| path == target),
+            "Multiple direct inputs use `{}`",
+            target.display()
+        );
+
+        let saved = backup_dir.path().join(format!("{index}.o"));
+        std::fs::copy(target, &saved)?;
+        restore.files.push((target.clone(), saved.clone()));
+        accepted.insert(*index, saved);
+    }
+
+    let output = Linker::Wild.output_path(program.name(), config);
+    let mut args = config.linker_args.clone();
+    args.args
+        .extend(config.wild_extra_linker_args.args.iter().cloned());
+    args.args.push("--no-fork".to_owned());
+
+    let command = LinkCommand::new(
+        &Linker::Wild,
+        &inputs,
+        &output,
+        &args,
+        config,
+        cross_arch,
+        true,
+    )?;
+
+    let (args, warnings) = command.parse_args(&OsFileSystem)?;
+    let linker = libwild::Linker::new();
+    let mut session = linker.run_incremental_with_options(&args, config.incremental_options)?;
+
+    let mut programs = config
+        .available_linkers
+        .iter()
+        .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
+        .map(|linker| {
+            Ok(Program {
+                link_output: linker.link(program.name(), &inputs, config, cross_arch)?,
+                assertions: &config.assertions,
+                shared_objects: shared_objects.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    programs.push(Program {
+        link_output: LinkOutput {
+            binary: output,
+            command,
+            linker_used: Linker::Wild,
+            messages: LinkerMessages {
+                stdout: String::new(),
+                stderr: warnings.lock().unwrap().clone(),
+            },
+        },
+        assertions: &config.assertions,
+        shared_objects: shared_objects.clone(),
+    });
+
+    check_programs(config, &programs, cross_arch, EXIT_SUCCESS)
+        .context("Initial incremental link")?;
+
+    let mut runner = IncrementalBatchRunner {
+        program,
+        config,
+        cross_arch,
+        inputs: &inputs,
+        active_paths: inputs.iter().map(|input| input.path.clone()).collect(),
+        programs,
+    };
+
+    for (batch_index, (batch, plan)) in config.incremental_batches.iter().zip(&plans).enumerate() {
+        runner
+            .run_batch(&mut session, batch_index, batch, plan)
+            .with_context(|| format!("Incremental batch `{}`", batch.name))?;
+    }
+
+    restore.restore()?;
+    Ok(())
+}
+
+fn plan_incremental_batches(
+    program: &ProgramInputs,
+    config: &Config,
+) -> Result<Vec<BTreeMap<usize, FilenameArgumentPair>>> {
+    let mut sources = vec![(
+        0,
+        FilenameArgumentPair::new(&program.source_file, ArgumentSet::empty()),
+    )];
+
+    let mut input_index = 1;
+
+    for step in &config.build_steps {
+        if let BuildStep::Input(dep) = step {
+            ensure!(
+                matches!(
+                    dep.input_type,
+                    InputType::Object
+                        | InputType::Archive
+                        | InputType::ThinArchive
+                        | InputType::BsdArchive
+                        | InputType::SharedObject
+                ),
+                "Incremental directives support object, archive and shared-library inputs only"
+            );
+
+            if dep.input_type == InputType::Object
+                && dep.auto_add
+                && let [file] = dep.files.as_slice()
+            {
+                sources.push((input_index, file.clone()));
+            }
+
+            input_index += 1;
+        }
+    }
+
+    for (_, source) in &mut sources {
+        source.path = config
+            .source_path(source.path.to_str().context("Non-UTF-8 source")?)
+            .canonicalize()?;
+    }
+
+    config
+        .incremental_batches
+        .iter()
+        .enumerate()
+        .map(|(index, batch)| {
+            ensure!(
+                batch.errors.is_empty() || index + 1 == config.incremental_batches.len(),
+                "IncrementalExpectError must be in the final batch"
+            );
+
+            ensure!(
+                !batch.replacements.is_empty(),
+                "Empty incremental batch `{}`",
+                batch.name
+            );
+
+            let mut plan = BTreeMap::new();
+
+            for replacement in &batch.replacements {
+                let path = config
+                    .source_path(replacement.path.to_str().context("Non-UTF-8 source")?)
+                    .canonicalize()?;
+
+                let mut matches = sources.iter().filter(|(_, source)| source.path == path);
+
+                let (index, original) = matches.next().with_context(|| {
+                    format!(
+                        "Incremental source `{}` is not a direct object input",
+                        replacement.path.display()
+                    )
+                })?;
+
+                ensure!(
+                    matches.next().is_none(),
+                    "Ambiguous incremental source `{}`",
+                    replacement.path.display()
+                );
+
+                ensure!(
+                    matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("c" | "cc" | "s" | "S")
+                    ),
+                    "Incremental recompilation only supports C, C++ and assembly sources"
+                );
+
+                let mut file = original.clone();
+                file.args.args.extend(replacement.args.args.iter().cloned());
+
+                ensure!(
+                    plan.insert(*index, file).is_none(),
+                    "Duplicate object in batch `{}`",
+                    batch.name
+                );
+            }
+
+            Ok(plan)
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+struct IncrementalBatchRunner<'a, 'config> {
+    program: &'a ProgramInputs,
+    config: &'config Config,
+    cross_arch: Option<Architecture>,
+    inputs: &'a [LinkerInput],
+    active_paths: Vec<PathBuf>,
+    programs: Vec<Program<'config>>,
+}
+
+impl IncrementalBatchRunner<'_, '_> {
+    fn run_batch(
+        &mut self,
+        session: &mut libwild::incremental::Session<'_>,
+        batch_index: usize,
+        batch: &IncrementalBatch,
+        plan: &BTreeMap<usize, FilenameArgumentPair>,
+    ) -> Result {
+        let candidates =
+            compile_incremental_replacements(self.config, self.cross_arch, batch_index, plan)?;
+        let wild = &self.programs.last().unwrap().link_output;
+        let mut original = std::fs::File::open(&wild.binary)?;
+        #[cfg(unix)]
+        let before = original.metadata()?;
+
+        let hard_link = if self.config.test_hard_links {
+            let directory = tempfile::tempdir_in(wild.binary.parent().unwrap())?;
+            std::fs::hard_link(&wild.binary, directory.path().join("previous"))?;
+            Some((directory, std::fs::read(&wild.binary)?))
+        } else {
+            None
+        };
+
+        for (index, path) in &candidates {
+            install_replacement(path, &self.inputs[*index].path)?;
+        }
+
+        let paths = candidates
+            .iter()
+            .map(|(index, path)| libwild::incremental::Replacement {
+                current_path: &self.active_paths[*index],
+                replacement_path: path,
+            })
+            .collect::<Vec<_>>();
+
+        let result = session.update(&paths);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let after = std::fs::metadata(&wild.binary)?;
+
+            ensure!(
+                ((before.dev(), before.ino()) != (after.dev(), after.ino()))
+                    == (result.is_ok() && self.config.test_hard_links),
+                "Unexpected incremental output inode"
+            );
+        }
+
+        if let Some((_, previous)) = &hard_link {
+            let mut bytes = Vec::new();
+            original.read_to_end(&mut bytes)?;
+
+            ensure!(
+                bytes == *previous,
+                "Incremental update modified its hard link"
+            );
+        }
+
+        if batch.errors.is_empty() {
+            result?;
+
+            for (index, path) in candidates {
+                self.active_paths[index] = path;
+            }
+
+            for reference in self
+                .programs
+                .iter_mut()
+                .filter(|p| !p.link_output.linker_used.is_wild())
+            {
+                reference.link_output = reference.link_output.linker_used.link(
+                    self.program.name(),
+                    self.inputs,
+                    self.config,
+                    self.cross_arch,
+                )?;
+            }
+
+            for program in &self.programs {
+                batch.assertions.check(&program.link_output)?;
+            }
+
+            check_programs(
+                self.config,
+                &self.programs,
+                self.cross_arch,
+                batch.expected_exit.unwrap_or(EXIT_SUCCESS),
+            )?;
+        } else {
+            let error = result
+                .err()
+                .context("Incremental update unexpectedly succeeded")?
+                .to_string();
+
+            for matcher in &batch.errors {
+                ensure!(
+                    matcher.matches(&error),
+                    "Expected error matching `{}`, got: {error}",
+                    matcher.regex
+                );
+            }
+
+            let error = session
+                .update::<&Path>(&[])
+                .expect_err("Failed update left session usable");
+
+            ensure!(
+                error.to_string().contains("session is invalid"),
+                "Unexpected error from invalid session: {error:?}"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+fn compile_incremental_replacements(
+    config: &Config,
+    cross_arch: Option<Architecture>,
+    batch_index: usize,
+    plan: &BTreeMap<usize, FilenameArgumentPair>,
+) -> Result<BTreeMap<usize, PathBuf>> {
+    let mut candidates = BTreeMap::new();
+
+    for (index, file) in plan {
+        let directory = config
+            .build_dir()
+            .join("incremental")
+            .join(batch_index.to_string())
+            .join(index.to_string());
+
+        std::fs::create_dir_all(&directory)?;
+
+        let object = build_obj_in_dir(
+            file,
+            &config.config_for_deps(),
+            &Linker::Wild,
+            InputType::Object,
+            cross_arch,
+            &directory,
+        )?;
+
+        candidates.insert(*index, object.path);
+    }
+
+    Ok(candidates)
+}
+
+fn install_replacement(source: &Path, target: &Path) -> Result {
+    let temporary =
+        tempfile::NamedTempFile::new_in(target.parent().context("Input has no parent directory")?)?;
+    std::fs::copy(source, temporary.path())?;
+    temporary.persist(target)?;
+    Ok(())
+}
+
+struct RestoreInputs {
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+impl RestoreInputs {
+    fn restore(&mut self) -> Result {
+        while let Some((target, saved)) = self.files.last() {
+            std::fs::rename(saved, target)?;
+            self.files.pop();
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for RestoreInputs {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 fn run_with_config(
     program_inputs: &ProgramInputs,
     config: &Config,
     cross_arch: Option<Architecture>,
 ) -> Result {
+    if !config.incremental_batches.is_empty() {
+        return run_incremental(program_inputs, config, cross_arch);
+    }
+
     let programs = config
         .available_linkers
         .iter()
@@ -10051,12 +11423,21 @@ fn run_with_config(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    check_programs(config, &programs, cross_arch, EXIT_SUCCESS)
+}
+
+fn check_programs(
+    config: &Config,
+    programs: &[Program<'_>],
+    cross_arch: Option<Architecture>,
+    expected_exit: i32,
+) -> Result {
     if config.expect_stdout.is_empty() {
-        check_unexpected_linker_output(&programs, "stdout", |messages| &messages.stdout)?;
+        check_unexpected_linker_output(programs, "stdout", |messages| &messages.stdout)?;
     }
 
     if config.expect_stderr.is_empty() {
-        check_unexpected_linker_output(&programs, "stderr", |messages| &messages.stderr)?;
+        check_unexpected_linker_output(programs, "stderr", |messages| &messages.stderr)?;
     }
 
     // If we expect an error, then don't try to diff or run the output.
@@ -10067,14 +11448,14 @@ fn run_with_config(
     let start = Instant::now();
 
     if config.should_diff || config.should_run {
-        for program in &programs {
+        for program in programs {
             if !program.link_output.binary.exists() {
                 bail!("Linker failed to write binary. {program}");
             }
         }
     }
 
-    for program in &programs {
+    for program in programs {
         program
             .assertions
             .check(&program.link_output)
@@ -10085,15 +11466,12 @@ fn run_with_config(
     // DT_PPC64_GLINK emission and section alignment aren't matched yet), so we validate that
     // binaries link and run, but don't byte-compare them. Drop this carve-out as parity lands.
     if config.test_config.run_all_diffs && config.arch != Architecture::Ppc64 {
-        diff_shared_objects(config, &programs)?;
-        diff_executables(config, &programs)?;
+        diff_shared_objects(config, programs)?;
+        diff_executables(config, programs)?;
     }
 
     if should_print_timing() {
-        println!(
-            "{program_inputs}-{config} diff took {} ms",
-            start.elapsed().as_millis()
-        );
+        println!("{config} diff took {} ms", start.elapsed().as_millis());
     }
 
     for program in programs {
@@ -10105,7 +11483,7 @@ fn run_with_config(
                 if config.platform == PlatformKind::Wasm {
                     program
                         .link_output
-                        .run(cross_arch)
+                        .run_with_exit(cross_arch, expected_exit)
                         .with_context(|| format!("Failed to run program. {program}"))?;
                 } else if cross_arch.is_none() && !is_musl_used() {
                     // As we are loading the library directly into our process, our binary cannot be
@@ -10123,7 +11501,7 @@ fn run_with_config(
             } else {
                 program
                     .link_output
-                    .run(cross_arch)
+                    .run_with_exit(cross_arch, expected_exit)
                     .with_context(|| format!("Failed to run program. {program}"))?;
             }
         } else if config.run_dyn_sym.is_some() {
@@ -10346,6 +11724,15 @@ fn verify_platform_requirements(
     cross_arch: Option<Architecture>,
     src_path: &Path,
 ) -> Result {
+    if config.test_running_output {
+        ensure!(
+            cfg!(target_os = "linux")
+                && config.platform == PlatformKind::Elf
+                && cross_arch.is_none(),
+            "TestRunningOutput requires native ELF execution on Linux"
+        );
+    }
+
     if config.requires_transparent_huge_pages {
         ensure!(
             cfg!(target_os = "linux")
@@ -10401,11 +11788,27 @@ fn verify_platform_requirements(
             .iter()
             .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
         {
-            verify_command_success(
-                Command::new(linker.path(cross_arch))
-                    .arg("-v")
-                    .args(&config.requires_linker_flags),
-            )?;
+            let mut command = Command::new(linker.path(cross_arch));
+            let input;
+
+            if linker.is_bfd() {
+                // With just -v, BFD can exit before checking -z options. Link an empty script
+                // and specify an entry point to avoid a warning about a missing _start.
+                input = tempfile::NamedTempFile::new()?;
+                command
+                    .args(["-e", "0", "-o", "/dev/null"])
+                    .arg(input.path());
+            } else {
+                command.arg("-v");
+            }
+
+            let output = verify_command_success(command.args(&config.requires_linker_flags))?;
+
+            ensure!(
+                output.stderr.is_empty(),
+                "Unexpected diagnostics from {command:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
         }
     }
 
@@ -10512,7 +11915,7 @@ fn verify_linker_plugin_requirements(
     Ok(())
 }
 
-fn verify_command_success(command: &mut Command) -> Result {
+fn verify_command_success(command: &mut Command) -> Result<std::process::Output> {
     let output = command
         .stdin(Stdio::null())
         .output()
@@ -10525,7 +11928,7 @@ fn verify_command_success(command: &mut Command) -> Result {
         );
     }
 
-    Ok(())
+    Ok(output)
 }
 
 fn full_test_platform_required() -> bool {
@@ -10639,7 +12042,7 @@ impl PlatformKind {
     }
 
     fn diff_supported(self) -> bool {
-        [PlatformKind::Elf, PlatformKind::MachO].contains(&self)
+        [PlatformKind::Elf, PlatformKind::MachO, PlatformKind::Wasm].contains(&self)
     }
 
     fn linker_catalog(self) -> Result<LinkerCatalog> {
@@ -10671,12 +12074,12 @@ impl PlatformKind {
 
     fn default_architectures(self) -> Vec<Architecture> {
         if self == PlatformKind::Elf {
-            // TODO: disable running tests on riscv32 by default for now, until sufficient support
+            // TODO: disable running tests on i386 by default for now, until sufficient support
             // for it exists.
             return ALL_ARCHITECTURES
                 .iter()
                 .copied()
-                .filter(|&arch| arch != Architecture::RiscV32)
+                .filter(|&arch| arch != Architecture::I386)
                 .collect();
         }
         self.supported_architectures().to_owned()

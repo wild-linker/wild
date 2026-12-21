@@ -1,8 +1,6 @@
 // This test links against libc and checks that various things work as expected.
 
 //#AbstractConfig:default
-//#DiffIgnore:.got.plt
-//#DiffIgnore:.dynamic.DT_PLTGOT
 //#DiffIgnore:.dynamic.DT_JMPREL
 //#DiffIgnore:.dynamic.DT_PLTREL
 //#DiffIgnore:section.data.alignment
@@ -49,7 +47,7 @@
 //#Object:libc-integration-1.c
 //#ReferenceLinkers:bfd,lld
 // Seems lld linked binary crashes under QEMU.
-//#SkipArch: loongarch64,riscv64
+//#SkipArch: loongarch64,riscv64,riscv32
 //#DiffIgnore:rel.extra-got-plt-got
 //#CompArgs:-fPIE
 
@@ -63,7 +61,7 @@
 // riscv64: lld-linked binary crashes with SIGSEGV under QEMU.
 // loongarch64: wild produces output that differs from both ld and lld (#1702).
 // ppc64le: glibc does not provide rcrt1.o for -static-pie.
-//#SkipArch: loongarch64,riscv64,ppc64le
+//#SkipArch: loongarch64,riscv64,ppc64le,riscv32
 //#DiffIgnore:rel.extra-got-plt-got
 
 //#Config:clang-initial-exec:shared
@@ -198,6 +196,8 @@ get_int_fn_t get_sometimes_weak_fn_ptr(void);
 __asm__(".symver some_old_fn_version, timer_gettime@GLIBC_2.2.5");
 #elif defined(__aarch64__) || defined(__powerpc64__)
 __asm__(".symver some_old_fn_version, timer_gettime@GLIBC_2.17");
+#elif defined(__riscv) && (__riscv_xlen == 32)
+__asm__(".symver some_old_fn_version, timer_gettime@GLIBC_2.33");
 #elif defined(__riscv)
 __asm__(".symver some_old_fn_version, timer_gettime@GLIBC_2.27");
 #elif defined(__loongarch__)

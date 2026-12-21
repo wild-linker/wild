@@ -50,14 +50,14 @@ end lists the features required to link the Linux kernel.
 | `ASSERT(expr, "msg")` inside `SECTIONS` | ✅ | |
 | `OVERLAY { ... }` | ❌ | |
 | Output section type specifiers (`(NOLOAD)`, `(COPY)`, etc.) | 🧪 | Setting the section type using the `TYPE` attribute is not yet supported |
-| `FILL(value)` | 📅 | |
+| `FILL(value)` | ✅ | |
 | `=fillexp` | ✅ | |
 | `AT(addr)` load-address specifier on output sections | ✅ | |
 | Numeric address between section name and `:` (e.g. `name 0 : { ... }`) | 🧪 | Only numeric literals are currently supported |
 | `SORT(...)`, `SORT_BY_NAME(...)` | ✅ | |
 | `SORT_BY_ALIGNMENT(...)` | ✅ | Parsed and ignored, as sections are sorted by alignment by default |
 | `SORT_BY_INIT_PRIORITY(...)` | 📅 | |
-| `EXCLUDE_FILE(...)` inside input section matchers | 📅 | |
+| `EXCLUDE_FILE(...)` inside input section matchers | ✅ | |
 | `BYTE(expr)`, `SHORT(expr)`, `LONG(expr)`, `QUAD(expr)` output data | ❌ | |
 | `SUBALIGN(n)` forced input alignment | ❌ | |
 | `ONLY_IF_RO` / `ONLY_IF_RW` output section constraints | ❌ | |
@@ -120,13 +120,13 @@ see at a glance what remains before Wild can link the kernel.
 |---------|--------|-------|
 | `OVERLAY { ... }` sections | ❌ | |
 | Output section type specifiers (`(NOLOAD)`, `(COPY)`) | ✅ | The `TYPE` attribute is not used in the kernel |
-| `FILL(value)` | 📅 | |
+| `FILL(value)` | ✅ | |
 | `=fillexp` | ✅ | |
 | `AT(addr)` load-address specifier on output sections | ✅ | |
 | `>region` and `AT>region` memory region placement | 📅 | |
 | `SORT(...)`, `SORT_BY_NAME(...)` | ✅ | |
 | `SORT_BY_ALIGNMENT(...)` | ✅ | Parsed and ignored, as sections are sorted by alignment by default |
-| `EXCLUDE_FILE(...)` inside input section matchers | 📅 | |
+| `EXCLUDE_FILE(...)` inside input section matchers | ✅ | |
 | `CONSTRUCTORS` command | ✅ | Parsed and ignored, it is a nop for ELF.  |
 | `PHDRS` command for explicit program header definition | ✅ | |
 | Ternary operator (`condition ? a : b`) | ✅ | |

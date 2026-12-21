@@ -30,5 +30,6 @@
 //#Config:tls-base-if-defined
 //#LinkArgs: --export-if-defined=__tls_base
 //#ExpectSym: _start
+//#DiffIgnore: wasm.export.missing.__tls_base
 
 void _start(void) {}

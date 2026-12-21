@@ -20,6 +20,7 @@ use crate::input_data::InputRef;
 use crate::input_data::PRELUDE_FILE_ID;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
+use crate::layout_rules::SectionRuleInput;
 use crate::layout_rules::SectionRuleOutcome;
 use crate::linker_script::Expression;
 use crate::macho_stub_library::DefinedStubLibrary;
@@ -548,6 +549,7 @@ fn resolve_sections<'data, P: Platform>(
                             let (sections, part_ids) = resolve_sections_for_object(
                                 &mut *obj,
                                 symbol_db.args,
+                                symbol_db.incremental,
                                 allocator,
                                 &loaded_metrics,
                                 layout_rules,
@@ -759,6 +761,12 @@ pub(crate) struct NotLoaded {
     pub(crate) section_id_range: SectionIdRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcfLeader {
+    pub(crate) file_id: FileId,
+    pub(crate) section_index: InputSectionIndex,
+}
+
 /// A section, but where we may or may not yet have decided to load it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SectionSlot {
@@ -773,6 +781,9 @@ pub(crate) enum SectionSlot {
 
     /// We've already loaded the section.
     Loaded(crate::layout::Section),
+
+    /// Folded into an identical leader section by ICF.
+    IcfFolded(IcfLeader),
 
     /// As for `Loaded`, but responsibility for allocating and writing the section is held by the
     /// epilogue due to being part of a sorted section.
@@ -793,6 +804,7 @@ pub(crate) enum SectionSlot {
     // Debug info in a group containing allocatable sections follows the group's liveness.
     UnloadedDebugInfo {
         must_load: bool,
+        needs_sorting: bool,
     },
 
     // Loaded section with debug info content.
@@ -956,7 +968,7 @@ fn assign_section_ids<'data, P: Platform>(
                     let Ok(input_header) = s.common.object.section(custom.index.into()) else {
                         continue;
                     };
-                    if args.emit_relocs() && input_header.is_rela() {
+                    if args.emit_relocs() && (input_header.is_rela() || input_header.is_rel()) {
                         let Some(target_sec_idx) = input_header.relocation_target() else {
                             obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
                             continue;
@@ -980,9 +992,14 @@ fn assign_section_ids<'data, P: Platform>(
                             continue;
                         };
 
+                        let prefix: &[u8] = if input_header.is_rel() {
+                            b".rel"
+                        } else {
+                            b".rela"
+                        };
                         let mut full_name =
-                            Vec::with_capacity(5 + primary_target_name.bytes().len());
-                        full_name.extend_from_slice(b".rela");
+                            Vec::with_capacity(prefix.len() + primary_target_name.bytes().len());
+                        full_name.extend_from_slice(prefix);
                         full_name.extend_from_slice(primary_target_name.bytes());
                         let name_bytes: &'data [u8] = allocator.alloc_slice_copy(&full_name);
 
@@ -1003,11 +1020,7 @@ fn assign_section_ids<'data, P: Platform>(
                             false,
                         );
 
-                        let rela_part_id = if section_id.is_regular::<P>() {
-                            section_id.part_id_with_alignment::<P>(custom.alignment)
-                        } else {
-                            section_id.base_part_id::<P>()
-                        };
+                        let rela_part_id = section_id.part_id::<P>(custom.alignment);
 
                         obj_part_ids[custom.index.as_usize()] = rela_part_id;
                     } else {
@@ -1018,6 +1031,13 @@ fn assign_section_ids<'data, P: Platform>(
 
                 apply_init_fini_secondaries(
                     &s.init_fini_sections,
+                    s.sections.as_slice(),
+                    obj_part_ids,
+                    output_sections,
+                );
+
+                P::apply_special_section_secondaries(
+                    &s.format_specific,
                     s.sections.as_slice(),
                     obj_part_ids,
                     output_sections,
@@ -1146,7 +1166,7 @@ fn assign_section_ids_partial<'data, P: Platform>(
                     buckets[hash as usize % num_buckets].push((
                         PreHashed::new(custom.identity, hash),
                         object.section_id_range.input_to_id(custom.index.into()),
-                        singletons_id.part_id_with_alignment::<P>(custom.alignment),
+                        singletons_id.regular_part_id::<P>(custom.alignment),
                     ));
                 }
             }
@@ -1189,7 +1209,7 @@ fn assign_section_ids_partial<'data, P: Platform>(
                 let obj_part_ids = &mut section_part_ids[object.section_id_range.as_usize()];
                 for custom in &object.custom_sections {
                     let part_id = &mut obj_part_ids[custom.index.as_usize()];
-                    if *part_id != singletons_id.part_id_with_alignment::<P>(custom.alignment) {
+                    if *part_id != singletons_id.regular_part_id::<P>(custom.alignment) {
                         *part_id = output_sections.get_or_create_custom_section_part(args, custom);
                     }
                 }
@@ -1361,7 +1381,16 @@ fn load_prelude<'scope, 'data, P: Platform>(
     for (def_info, definition_out) in prelude.symbol_definitions.iter().zip(definitions_out) {
         match &def_info.placement {
             SymbolPlacement::ForceUndefined => {
-                load_symbol_named(resources, definition_out, def_info.name, scope);
+                if let Some(symbol_id) =
+                    load_symbol_named(resources, definition_out, def_info.name, scope)
+                {
+                    // -u/--undefined creates a strong reference, import resolved due to it
+                    // must be global regardless of how the shared object defines it.
+                    resources
+                        .per_symbol_flags
+                        .get_atomic(symbol_id)
+                        .or_assign(ValueFlags::GLOBAL_UNDEFINED_REF);
+                }
             }
             SymbolPlacement::Redirect(redirect) => {
                 load_symbols_in_redirect(resources, scope, redirect);
@@ -1457,15 +1486,15 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
             continue;
         }
 
-        let is_weak = symbol_db
-            .file(symbol_db.file_id_for_symbol(undefined.symbol_id))
-            .input_symbol_strength(undefined.symbol_id)
-            == SymbolStrength::Weak;
+        let referencing_file = symbol_db.file(symbol_db.file_id_for_symbol(undefined.symbol_id));
+        let is_weak =
+            referencing_file.input_symbol_strength(undefined.symbol_id) == SymbolStrength::Weak;
+        let is_from_dynamic = referencing_file.is_dynamic();
         if is_weak {
             per_symbol_flags.set_flag(undefined.symbol_id, ValueFlags::UNDEFINED_WEAK);
         }
 
-        match undefined.name {
+        let canonical_id = match undefined.name {
             PreHashedSymbolName::Unversioned(pre_hashed) => {
                 match name_to_id.entry(pre_hashed) {
                     hashbrown::hash_map::Entry::Vacant(entry) => {
@@ -1524,6 +1553,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                         let symbol_id = symbol_id.unwrap_or(undefined.symbol_id);
                         entry.insert(symbol_id);
                         symbol_db.replace_definition(undefined.symbol_id, symbol_id);
+                        symbol_id
                     }
                     hashbrown::hash_map::Entry::Occupied(entry) => {
                         let definition_id = symbol_db.definition(*entry.get());
@@ -1539,6 +1569,7 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                                 symbol_db.output_kind.is_partial_link(),
                             );
                         }
+                        definition_id
                     }
                 }
             }
@@ -1546,12 +1577,25 @@ fn canonicalise_undefined_symbols<'data, P: Platform>(
                 match versioned_name_to_id.entry(pre_hashed) {
                     hashbrown::hash_map::Entry::Vacant(entry) => {
                         entry.insert(undefined.symbol_id);
+                        undefined.symbol_id
                     }
                     hashbrown::hash_map::Entry::Occupied(entry) => {
                         symbol_db.replace_definition(undefined.symbol_id, *entry.get());
+                        *entry.get()
                     }
                 }
             }
+        };
+
+        if !is_from_dynamic {
+            per_symbol_flags.set_flag(
+                canonical_id,
+                if is_weak {
+                    ValueFlags::WEAK_UNDEFINED_REF
+                } else {
+                    ValueFlags::GLOBAL_UNDEFINED_REF
+                },
+            );
         }
     }
 }
@@ -1626,7 +1670,7 @@ fn apply_init_fini_secondaries<'data, P: Platform>(
 
         let sid =
             output_sections.get_or_create_init_fini_secondary(d.primary, d.priority, d.alignment);
-        section_part_ids[d.index.as_usize()] = sid.part_id_with_alignment::<P>(d.alignment);
+        section_part_ids[d.index.as_usize()] = sid.regular_part_id::<P>(d.alignment);
     }
 }
 
@@ -1669,6 +1713,7 @@ impl<'data, P: Platform> ResolvedDynamic<'data, P> {
 fn resolve_sections_for_object<'data, P: Platform>(
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1712,6 +1757,7 @@ fn resolve_sections_for_object<'data, P: Platform>(
             input_section,
             obj,
             args,
+            incremental,
             allocator,
             loaded_metrics,
             layout_rules,
@@ -1735,6 +1781,7 @@ fn resolve_section<'data, P: Platform>(
     input_section: &'data P::SectionHeader,
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1751,40 +1798,30 @@ fn resolve_section<'data, P: Platform>(
 
     let raw_alignment = obj.common.object.section_alignment(input_section)?;
     let alignment = Alignment::new(raw_alignment.max(1))?;
-    let should_merge_sections = part_id::should_merge_sections(input_section, raw_alignment, args);
+    let should_merge_sections =
+        !incremental && part_id::should_merge_sections(input_section, raw_alignment, args);
 
     let mut unloaded_section;
     let mut is_debug_info = false;
     let mut must_load = input_section.should_retain() || input_section.is_note();
     let part_id: PartId;
 
-    let file_name = if let Some(entry) = &obj.common.input.entry {
-        // For archive members, match against the member name (e.g., "app.o"),
-        // not the archive filename (e.g., "libfoo.a").
-        Some(entry.identifier.as_slice())
-    } else {
-        obj.common
-            .input
-            .file
-            .filename
-            .file_name()
-            .map(|n| n.as_encoded_bytes())
-    };
+    let file = Some(SectionRuleInput::new(obj.common.input));
 
     let rule_outcome = if args.should_output_partial_object() {
         P::lookup_for_partial_link(section_name, input_section, args)
     } else if args.emit_relocs() && input_section.is_crel() {
         bail!("CREL with --emit-relocs isn't yet supported: {obj}");
-    } else if args.emit_relocs() && input_section.is_rela() {
+    } else if args.emit_relocs() && (input_section.is_rela() || input_section.is_rel()) {
         SectionRuleOutcome::Custom
     } else {
         layout_rules
             .section_rules
-            .lookup::<P>(section_name, file_name, input_section)
+            .lookup::<P>(section_name, file, input_section)
     };
 
     if args.orphan_handling() != OrphanHandling::Place
-        && layout_rules.is_orphan::<P>(section_name, file_name, input_section)
+        && layout_rules.is_orphan::<P>(section_name, file, input_section)
         && check_orphan_placement::<P>(args, &obj.common.input, section_name)
             .map_err(|e| error_builder.lock().unwrap().add_error(e))
             .is_ok_and(|is_discarded| is_discarded)
@@ -1793,30 +1830,40 @@ fn resolve_section<'data, P: Platform>(
     }
 
     match rule_outcome {
-        SectionRuleOutcome::Section(output_info) => {
-            part_id = if output_info.section_id.is_regular::<P>() {
-                output_info
-                    .section_id
-                    .part_id_with_alignment::<P>(alignment)
-            } else {
-                output_info.section_id.base_part_id::<P>()
-            };
+        outcome @ (SectionRuleOutcome::Section(output_info)
+        | SectionRuleOutcome::SectionNonAlloc(output_info)
+        | SectionRuleOutcome::SectionDebug(output_info)) => {
+            if matches!(outcome, SectionRuleOutcome::SectionDebug(_)) && args.should_strip_debug() {
+                return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
+            }
+
+            part_id = output_info.section_id.part_id::<P>(alignment);
 
             must_load |= output_info.must_keep;
+
+            is_debug_info = match outcome {
+                SectionRuleOutcome::SectionDebug(_) => true,
+                SectionRuleOutcome::SectionNonAlloc(_) => !must_load && args.should_gc_sections(),
+                _ => false,
+            };
 
             unloaded_section = UnloadedSection::new();
             unloaded_section.needs_sorting = Some(output_info.section_id)
                 != P::PARTIAL_SINGLETONS_ID
                 && (output_info.sorted || args.sort_sections_by_name());
+
+            if P::is_special_section(section_name) {
+                P::record_special_section(
+                    &mut obj.format_specific,
+                    input_section_index.into(),
+                    section_name,
+                    output_info.section_id,
+                    alignment,
+                );
+            }
         }
         SectionRuleOutcome::SortedSection(output_info) => {
-            part_id = if output_info.section_id.is_regular::<P>() {
-                output_info
-                    .section_id
-                    .part_id_with_alignment::<P>(alignment)
-            } else {
-                output_info.section_id.base_part_id::<P>()
-            };
+            part_id = output_info.section_id.part_id::<P>(alignment);
             if let Some(priority) = P::init_section_priority(section_name) {
                 obj.init_fini_sections.push(InitFiniSectionDetail {
                     index: input_section_index.into(),
@@ -1881,8 +1928,14 @@ fn resolve_section<'data, P: Platform>(
             )?;
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
         }
-        outcome @ (SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep) => {
+        outcome @ (SectionRuleOutcome::Custom
+        | SectionRuleOutcome::CustomKeep
+        | SectionRuleOutcome::CustomNonAlloc) => {
             must_load |= matches!(outcome, SectionRuleOutcome::CustomKeep);
+            // Relocations in sections that are already kept should still keep their targets alive.
+            is_debug_info = matches!(outcome, SectionRuleOutcome::CustomNonAlloc)
+                && !must_load
+                && args.should_gc_sections();
             part_id = PartId::CUSTOM_PLACEHOLDER;
             unloaded_section = UnloadedSection::new();
             unloaded_section.start_stop_eligible = !section_name.starts_with(b".");
@@ -1945,7 +1998,10 @@ fn resolve_section<'data, P: Platform>(
                         .is_alloc()
                 })
             });
-        SectionSlot::UnloadedDebugInfo { must_load }
+        SectionSlot::UnloadedDebugInfo {
+            must_load,
+            needs_sorting: unloaded_section.needs_sorting,
+        }
     } else if must_load {
         SectionSlot::MustLoad(unloaded_section)
     } else {
@@ -2080,14 +2136,33 @@ pub(crate) fn resolve_symbol<'data, 'scope, P: Platform>(
                 }
             }
 
+            let symbol_file_id = resources.symbol_db.file_id_for_symbol(symbol_id);
+
+            // Record flags derived from this reference..
+            let mut flags_to_add = ValueFlags::empty();
             if !from_ir {
-                resources
-                    .per_symbol_flags
-                    .get_atomic(symbol_id)
-                    .or_assign(ValueFlags::HAS_NON_IR_REF);
+                flags_to_add.insert(ValueFlags::HAS_NON_IR_REF);
             }
 
-            let symbol_file_id = resources.symbol_db.file_id_for_symbol(symbol_id);
+            // The binding of an import written to .dynsym must come from the referencing
+            // objects, not from the definition in the shared object. A global undefined symbol
+            // fails at load time if it's missing, while a weak one resolves to
+            // zero, so we must record how strongly each reference wants this symbol.
+            // `write_dynamic_file` then uses the strongest binding observed (global if any
+            // reference is global, weak only if all references are weak), matching ld.lld and
+            // GNU ld.
+            if !is_dynamic {
+                flags_to_add.insert(if local_symbol_attributes.is_weak {
+                    ValueFlags::WEAK_UNDEFINED_REF
+                } else {
+                    ValueFlags::GLOBAL_UNDEFINED_REF
+                });
+            }
+
+            resources
+                .per_symbol_flags
+                .get_atomic(symbol_id)
+                .or_assign(flags_to_add);
 
             if symbol_file_id != file_id && !local_symbol_attributes.is_weak {
                 // Undefined symbols in shared objects should actually activate as-needed shared

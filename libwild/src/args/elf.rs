@@ -69,6 +69,8 @@ pub struct ElfArgs {
     pub(crate) soname: Option<String>,
     pub(crate) exclude_libs: ExcludeLibs,
     pub(crate) gc_sections: bool,
+    pub(crate) icf: IcfMode,
+    pub(crate) print_icf_sections: bool,
     pub(crate) build_id: BuildIdOption,
 
     // Whether to emit errors if our input objects have undefined symbols that we can't resolve. If
@@ -127,7 +129,7 @@ pub struct ElfArgs {
     pub(crate) error_execstack: bool,
     pub(crate) rwx_segment_report: RwxSegmentReport,
     pub(crate) text_relocation_mode: TextRelocationMode,
-    pub(crate) got_plt_syms: bool,
+    got_plt_syms: bool,
     pub(crate) b_symbolic: BSymbolicKind,
     pub(crate) relax: bool,
     pub(crate) fix_cortex_a53_843419: bool,
@@ -150,6 +152,7 @@ pub struct ElfArgs {
     pub(crate) cet_report: CetReport,
     pub(crate) z_stack_size: Option<NonZeroU64>,
     pub(crate) z_pack_relative_relocs: bool,
+    pub(crate) z_memory_seal: bool,
     pub(crate) z_mark_plt: bool,
     pub(crate) z_unique: bool,
     pub(crate) max_page_size: Option<Alignment>,
@@ -178,6 +181,14 @@ pub struct ElfArgs {
 
     pub(crate) only_keep_debug_requested: bool,
     pub(crate) strip_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IcfMode {
+    #[default]
+    None,
+    All,
+    // TODO: `--icf=safe`
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +330,8 @@ const DEFAULT_FLAGS: &[&str] = &[
 ];
 const DEFAULT_SHORT_FLAGS: &[&str] = &[];
 
+const DEFAULT_Z_FLAGS: &[&str] = &["separate-loadable-segments"];
+
 pub(crate) const LDEMULATION_ENV: &str = "LDEMULATION";
 
 #[derive(Debug, Default)]
@@ -351,6 +364,8 @@ pub(crate) enum Emulation {
     I386Pep,
     #[strum(serialize = "elf32lriscv", message = "RISC-V 32-bit ELF target")]
     RiscV32,
+    #[strum(serialize = "elf_i386", message = "Intel I386 ELF target")]
+    I386,
     #[strum(disabled)]
     Unsupported,
 }
@@ -366,6 +381,7 @@ impl Emulation {
             Emulation::LoongArch64 => Architecture::LoongArch64,
             Emulation::Ppc64 => Architecture::Ppc64,
             Emulation::RiscV32 => Architecture::RiscV32,
+            Emulation::I386 => Architecture::I386,
             Emulation::Unsupported => Architecture::Unsupported,
         }
     }
@@ -403,6 +419,8 @@ impl Default for ElfArgs {
             // slow or slower than --gc-sections. For that reason, the latter is
             // probably a good default.
             gc_sections: true,
+            icf: IcfMode::None,
+            print_icf_sections: false,
             merge_sections: true,
             copy_relocations: CopyRelocations::Allowed,
             version_script_path: None,
@@ -473,6 +491,7 @@ impl Default for ElfArgs {
             force_bti: false,
             cet_report: CetReport::None,
             z_pack_relative_relocs: false,
+            z_memory_seal: false,
             z_mark_plt: false,
             z_unique: false,
             max_page_size: None,
@@ -520,6 +539,10 @@ const fn default_emulation() -> Emulation {
     #[cfg(target_arch = "riscv32")]
     {
         return Emulation::RiscV32;
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        return Emulation::I386;
     }
 
     #[allow(unreachable_code)]
@@ -600,6 +623,7 @@ impl ElfArgs {
             Architecture::LoongArch64 => Emulation::LoongArch64,
             Architecture::Ppc64 => Emulation::Ppc64,
             Architecture::RiscV32 => Emulation::RiscV32,
+            Architecture::I386 => Emulation::I386,
             Architecture::Unsupported => Emulation::Unsupported,
         });
     }
@@ -747,7 +771,6 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
                 let spec = InputSpec::File(Box::from(Path::new(stripped)));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
@@ -760,21 +783,14 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
                 let spec = InputSpec::Lib(Box::from(value));
                 args.common_mut().inputs.push(Input {
                     spec,
-                    search_first: None,
                     modifiers: *modifier_stack.last().unwrap(),
                 });
                 Ok(())
             },
         )
         .execute(|args, modifier_stack, value| {
-            let spec = if let Some(stripped) = value.strip_prefix(':') {
-                InputSpec::Search(Box::from(stripped))
-            } else {
-                InputSpec::Lib(Box::from(value))
-            };
             args.common_mut().inputs.push(Input {
-                spec,
-                search_first: None,
+                spec: InputSpec::from_library_arg(value),
                 modifiers: *modifier_stack.last().unwrap(),
             });
             Ok(())
@@ -905,6 +921,22 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             Ok(())
         })
         .sub_option("lazy", "Use lazy binding (default)", |_, _| Ok(()))
+        .sub_option(
+            "memory-seal",
+            "Request sealing of all PT_LOAD segments at runtime",
+            |args, _| {
+                args.z_memory_seal = true;
+                Ok(())
+            },
+        )
+        .sub_option(
+            "nomemory-seal",
+            "Do not request memory sealing (default)",
+            |args, _| {
+                args.z_memory_seal = false;
+                Ok(())
+            },
+        )
         .sub_option(
             "mark-plt",
             "Mark x86-64 PLT entries for runtime rewriting",
@@ -1064,7 +1096,9 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             },
         )
         .execute(|args, _modifier_stack, value| {
-            args.warn_unsupported(&(format!("-z {value}")))?;
+            if !DEFAULT_Z_FLAGS.contains(&value) {
+                args.warn_unsupported(&(format!("-z {value}")))?;
+            }
             Ok(())
         });
 
@@ -1925,9 +1959,28 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
         .help("Enable identical code folding (merge duplicate functions)")
         .execute(|args, _modifier_stack, value| {
             match value {
-                "none" => {}
+                "none" => args.icf = IcfMode::None,
+                "all" => args.icf = IcfMode::All,
                 other => args.warn_unsupported(&format!("--icf={other}"))?,
             }
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("print-icf-sections")
+        .help("List identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no-print-icf-sections")
+        .help("Do not list identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = false;
             Ok(())
         });
 
@@ -2543,7 +2596,7 @@ impl platform::Args for ElfArgs {
     }
 
     fn should_emit_got_plt_syms(&self) -> bool {
-        self.got_plt_syms
+        self.got_plt_syms && !self.should_strip_all()
     }
 
     fn orphan_handling(&self) -> OrphanHandling {
@@ -2614,6 +2667,7 @@ impl platform::Args for ElfArgs {
             Architecture::LoongArch64 => Alignment { exponent: 16 },
             Architecture::Ppc64 => Alignment { exponent: 16 },
             Architecture::RiscV32 => Alignment { exponent: 12 },
+            Architecture::I386 => Alignment { exponent: 12 },
             Architecture::Unsupported => unreachable!(),
         }
     }

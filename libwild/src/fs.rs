@@ -4,6 +4,7 @@
 //! disjoint regions in parallel. Auxiliary outputs are written as complete byte slices.
 
 use crate::bail;
+use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::host::fs::FilesystemKind;
@@ -297,8 +298,47 @@ pub trait FileSystem: Send + Sync + 'static {
     /// Creates the sized random-access output.
     fn create_output(&self, path: Arc<Path>, options: OutputOptions) -> Result<Self::Output>;
 
+    /// Reopens the existing output, preserving its contents. Must be implemented if using
+    /// incremental linking.
+    fn open_output_for_update(
+        &self,
+        _path: Arc<Path>,
+        _options: OutputOptions,
+    ) -> Result<Self::Output> {
+        bail!("Incremental linking with custom FileSystem requires open_output_for_update");
+    }
+
     /// Writes a complete auxiliary output.
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result;
+
+    /// Returns a function that reports whether an input is the same file as `path`, or false if
+    /// that's unknown.
+    fn same_file_checker(&self, _path: &Path) -> impl Fn(&Self::Input) -> bool {
+        |_| false
+    }
+}
+
+fn replace_output_for_update<F: FileSystem + ?Sized>(
+    fs: &F,
+    path: Arc<Path>,
+    mut options: OutputOptions,
+) -> Result<F::Output> {
+    let (input, _) = fs.open_input(&path, false)?;
+    check_update_size(&path, input.bytes().len() as u64, options.size)?;
+    options.file_replacement_mode = FileReplacementMode::UnlinkAndReplace;
+    let mut output = fs.create_output(path, options)?;
+    output.bytes_mut().copy_from_slice(input.bytes());
+    Ok(output)
+}
+
+fn check_update_size(path: &Path, actual: u64, expected: u64) -> Result {
+    ensure!(
+        actual == expected,
+        "Cannot update `{}`: expected {expected} bytes, found {actual}",
+        path.display()
+    );
+
+    Ok(())
 }
 
 /// The normal host operating-system filesystem.
@@ -319,6 +359,7 @@ pub struct OsInputFile {
     /// The modification timestamp of the input file just before we opened it. We expect our input
     /// files not to change while we're running.
     modification_time: std::time::SystemTime,
+    metadata: std::fs::Metadata,
 }
 
 impl InputFileData for OsInputFile {
@@ -442,12 +483,12 @@ impl FileSystem for OsFileSystem {
         let file = File::open(path)
             .with_context(|| format!("Failed to open input file `{}`", path.display()))?;
 
-        let modification_time = file
+        let metadata = file
             .metadata()
-            .and_then(|meta| meta.modified())
-            .with_context(|| {
-                format!("Failed to read file modification time `{}`", path.display())
-            })?;
+            .with_context(|| format!("Failed to stat input file `{}`", path.display()))?;
+        let modification_time = metadata.modified().with_context(|| {
+            format!("Failed to read file modification time `{}`", path.display())
+        })?;
 
         let bytes = crate::host::fs::read_input(&file, path, prepopulate_maps)?;
 
@@ -456,6 +497,7 @@ impl FileSystem for OsFileSystem {
                 bytes,
                 path: path.to_owned(),
                 modification_time,
+                metadata,
             },
             Some(Arc::new(file)),
         ))
@@ -600,10 +642,65 @@ impl FileSystem for OsFileSystem {
         Ok(output)
     }
 
+    fn open_output_for_update(
+        &self,
+        path: Arc<Path>,
+        options: OutputOptions,
+    ) -> Result<Self::Output> {
+        let file = match File::options().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                return replace_output_for_update(self, path, options);
+            }
+
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to open output `{}` for updating", path.display())
+                });
+            }
+        };
+
+        let metadata = file.metadata()?;
+
+        ensure!(
+            metadata.is_file(),
+            "Cannot update a non-regular output file"
+        );
+
+        if crate::host::fs::may_have_multiple_links(&metadata) {
+            drop(file);
+            return replace_output_for_update(self, path, options);
+        }
+
+        check_update_size(&path, metadata.len(), options.size)?;
+        // The caller guarantees exclusive modification and releases this mapping before execution.
+        let buffer = unsafe { MmapOptions::new().map_mut(&file) }
+            .with_context(|| format!("Failed to map output `{}` for updating", path.display()))?;
+        advise_huge_pages_if_requested(&buffer, options.madvise_huge_pages == Some(true))?;
+
+        Ok(OsOutputFile {
+            file,
+            buffer: OsOutputBuffer::Mmap(buffer),
+            path,
+            cleanup_on_drop: false,
+        })
+    }
+
     fn write_auxiliary(&self, path: &Path, bytes: &[u8]) -> Result {
         let file = File::create(path)?;
         (&file).write_all(bytes)?;
         Ok(())
+    }
+
+    fn same_file_checker(&self, path: &Path) -> impl Fn(&Self::Input) -> bool {
+        let output = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        move |input| {
+            output
+                .as_ref()
+                .is_some_and(|output| crate::host::fs::is_same_file(output, &input.metadata))
+        }
     }
 }
 

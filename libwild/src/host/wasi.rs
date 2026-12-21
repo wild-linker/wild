@@ -28,6 +28,11 @@ pub(crate) mod fs {
         }
     }
 
+    pub(crate) fn is_same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+        // std::os::wasi::fs::MetadataExt is unstable.
+        false
+    }
+
     pub(crate) fn may_have_multiple_links(_metadata: &std::fs::Metadata) -> bool {
         // std::os::wasi::fs::MetadataExt is unstable
         true

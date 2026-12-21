@@ -1,5 +1,9 @@
 //#AbstractConfig:base
 //#Archive:undefined-member.c,undefined-other.c,undefined-data.c,undefined-missing.c,undefined-weak.c
+// Wild names the stub for an undefined weak function after the symbol, `wasm-ld`
+// `undefined_weak:{symbol}`.
+//#DiffIgnore:wasm.name.function.extra.weak_fn
+//#DiffIgnore:wasm.name.function.missing.undefined_weak:weak_fn
 
 //#AbstractConfig:pulled:base
 //#Contains:member_kept

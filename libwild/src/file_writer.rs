@@ -2,6 +2,7 @@ use crate::FileSystem;
 use crate::OutputFileData;
 use crate::OutputKind;
 use crate::OutputOptions;
+use crate::bail;
 use crate::error;
 use crate::error::Context as _;
 use crate::error::Result;
@@ -87,12 +88,27 @@ impl<F: FileSystem> Output<F> {
         args: &P::Args,
         output_kind: OutputKind,
         file_system: Arc<F>,
-    ) -> Output<F> {
-        let file_replacement_mode = args.common().file_replacement_mode.unwrap_or_else(|| {
-            default_file_replacement_mode::<P>(args, output_kind, file_system.as_ref())
-        });
+        input_that_is_output: Option<&Path>,
+    ) -> Result<Output<F>> {
+        let file_replacement_mode = match (
+            args.common().file_replacement_mode,
+            input_that_is_output,
+        ) {
+            (Some(FileReplacementMode::UpdateInPlace), Some(input)) => {
+                bail!(
+                    "Input file `{}` is the same as output file, so it can't be updated in place",
+                    input.display()
+                );
+            }
+            // The input is still mapped while we write, so it must not be overwritten.
+            (_, Some(_)) => FileReplacementMode::UnlinkAndReplace,
+            (Some(mode), None) => mode,
+            (None, None) => {
+                default_file_replacement_mode::<P>(args, output_kind, file_system.as_ref())
+            }
+        };
 
-        Output {
+        Ok(Output {
             path: args.output().clone(),
             file_system,
             config: OutputConfig {
@@ -102,7 +118,7 @@ impl<F: FileSystem> Output<F> {
                 fallocate: args.common().fallocate_output_file,
                 madvise_huge_pages: args.common().madvise_huge_pages,
             },
-        }
+        })
     }
 
     pub fn write<'data, 'layout, P: Platform>(

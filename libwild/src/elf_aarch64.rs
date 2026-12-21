@@ -112,15 +112,18 @@ fn collect_bti_pad_targets(
             continue;
         };
 
+        let (pad_obj, pad_section_index) =
+            crate::layout::section_after_folding(group_states, obj, section_index);
+
         // Pads are placed while laying out each object's sections. Linker-script-sorted sections
         // are laid out in a separate pass, so pads aren't supported for targets in them.
-        let in_sorted_section = match obj.sections.get(section_index.0) {
+        let in_sorted_section = match pad_obj.sections.get(pad_section_index.0) {
             Some(SectionSlot::Loaded(_)) => false,
             Some(SectionSlot::Sorted(_)) => true,
             _ => continue,
         };
 
-        let part_id = symbol_db.part_id_for_symbol(symbol_id);
+        let part_id = pad_obj.section_part_id(pad_section_index, &symbol_db.section_part_ids);
         if !output_sections
             .output_info(part_id.output_section_id::<Elf64>())
             .section_attributes
@@ -149,8 +152,8 @@ fn collect_bti_pad_targets(
         );
 
         plan.add(
-            file_id,
-            section_index.0,
+            pad_obj.file_id,
+            pad_section_index.0,
             crate::thunks::LandingPad {
                 target: symbol_id,
                 part_id,
@@ -199,6 +202,9 @@ macro_rules! rel_info_from_type {
 impl crate::platform::Arch for ElfAArch64 {
     type Relaxation = Relaxation;
     type Platform = Elf64;
+
+    const NUM_GOT_PLT_HEADER_ENTRIES: u64 = 3;
+    const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = true;
 
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_AARCH64
@@ -422,6 +428,14 @@ impl crate::platform::Arch for ElfAArch64 {
 
         let offset = offset_in_section as usize;
 
+        // The relaxations below all read or rewrite the 4-byte instruction at the relocation's
+        // offset. The offset comes from the input file, so a malformed object could place the
+        // relocation such that the instruction doesn't fit within the section. Don't relax in that
+        // case. The relocation then gets applied as normal, which reports an error.
+        if section_bytes.len().saturating_sub(offset) < 4 {
+            return None;
+        }
+
         match relocation_kind {
             object::elf::R_AARCH64_CONDBR19 | object::elf::R_AARCH64_TSTBR14
                 if flags.is_undefined_weak() && interposable =>
@@ -624,7 +638,7 @@ impl crate::platform::Arch for ElfAArch64 {
     fn thunk_config() -> Option<crate::platform::ThunkConfig> {
         Some(crate::platform::ThunkConfig {
             primary_function_part_id: const {
-                output_section_id::TEXT.part_id_with_alignment::<Elf64>(Alignment { exponent: 2 })
+                output_section_id::TEXT.regular_part_id::<Elf64>(Alignment { exponent: 2 })
             },
             min_branch_range: MIN_BRANCH_RANGE,
             thunk_size: THUNK_TEMPLATE.len() as u64,

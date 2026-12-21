@@ -220,6 +220,9 @@ pub(crate) const CHAINED_FIXUP_TABLE_BASE_SIZE: u64 = (size_of::<ChainedFixupsHe
     + size_of::<ChainedStartsInSegment>() * MAX_SEGMENT_COUNT)
     as u64;
 pub(crate) const CHAINED_FIXUP_IMPORT_SIZE: u64 = size_of::<u32>() as u64;
+/// Import entry size when using `DYLD_CHAINED_IMPORT_ADDEND`, which appends an i32 addend.
+pub(crate) const CHAINED_FIXUP_IMPORT_ADDEND_SIZE: u64 =
+    CHAINED_FIXUP_IMPORT_SIZE + size_of::<i32>() as u64;
 pub(crate) const CHAINED_FIXUP_PAGE_START_SIZE: u64 = size_of::<u16>() as u64;
 pub(crate) const GOT_ENTRY_SIZE: u64 = 8;
 pub(crate) const PLT_ENTRY_SIZE: u64 = 12;
@@ -366,6 +369,8 @@ pub(crate) struct LayoutExt {
     pub(crate) function_starts: Vec<u8>,
     /// Imported STUB library symbols, sorted by GOT.
     pub(crate) imported_symbols: Vec<ImportedSymbolWithResolution>,
+    /// Additional entries of the chained fixups import table, placed after `imported_symbols`.
+    pub(crate) imports_with_addend: Vec<ImportWithAddend>,
     /// Final addresses of initializer functions, in input relocation order.
     pub(crate) init_function_addresses: Vec<u64>,
     pub(crate) fixups: Vec<Fixup>,
@@ -387,6 +392,8 @@ pub(crate) struct FinaliseSizesExt {
     imported_symbols: Vec<SymbolId>,
     init_functions: Vec<SymbolId>,
     pending_fixups: Vec<PendingFixup>,
+    /// Sorted and deduplicated.
+    imports_with_addend: Vec<ImportWithAddend>,
     unwind_info_entries: Vec<Vec<UnwindInfoWithRelocs>>,
     local_got_entries: Vec<SymbolId>,
 }
@@ -440,6 +447,14 @@ pub(crate) struct ImportedSymbolWithResolution {
     pub(crate) plt_address: Option<NonZeroU64>,
 }
 
+/// An imported symbol together with an addend that's too large to be stored in the bind fixup
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImportWithAddend {
+    pub(crate) symbol_id: SymbolId,
+    pub(crate) addend: i32,
+}
+
 #[derive(Debug)]
 struct PendingFixup {
     file_id: FileId,
@@ -452,7 +467,7 @@ struct PendingFixup {
 #[derive(Debug)]
 enum PendingFixupKind {
     Rebase,
-    Bind { symbol_id: SymbolId },
+    Bind { symbol_id: SymbolId, addend: i64 },
 }
 
 #[derive(Debug)]
@@ -469,9 +484,8 @@ pub(crate) enum FixupKind {
     },
     Bind {
         ordinal: u64,
-        // Relocation base address used for getting to the implicit addend (None for synthesized
-        // GOT slots).
-        relocation_base: Option<u64>,
+        // Larger (or negative) addends are stored in the import that `ordinal` refers to.
+        inline_addend: u8,
     },
 }
 
@@ -909,7 +923,8 @@ impl platform::Symbol for SymtabEntry {
         };
         Some(platform::CommonSymbol {
             size: alignment.align_up(self.n_value.get(LE)),
-            part_id: output_section_id::COMMON.part_id_with_alignment::<MachO>(alignment),
+            part_id: output_section_id::COMMON.regular_part_id::<MachO>(alignment),
+            alignment,
         })
     }
 
@@ -1451,14 +1466,14 @@ impl platform::Platform for MachO {
     ) {
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: crate::platform::Arch<Platform = Self>>(
         _prelude: &mut crate::layout::PreludeLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
         _resources: &crate::layout::GraphResources<'data, 'scope, Self>,
     ) {
     }
 
-    fn finalise_sizes_dynamic<'data>(
+    fn finalise_sizes_dynamic<'data, A: crate::platform::Arch<Platform = Self>>(
         _object: &mut crate::layout::DynamicLayoutState<'data, Self>,
         _common: &mut crate::layout::CommonGroupState<'data, Self>,
     ) -> Result {
@@ -1691,6 +1706,7 @@ impl platform::Platform for MachO {
         _args: &Self::Args,
         groups: &'files mut [layout::GroupState<'data, Self>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        _output_sections: &crate::output_section_id::OutputSections<'data, Self>,
     ) -> Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,
@@ -1746,6 +1762,7 @@ impl platform::Platform for MachO {
             .collect_vec();
 
         let reexports = resolve_reexports(symbol_db, &reexport_symbol_ids, &imported_libraries)?;
+        let imports_with_addend = collect_imports_with_addend(&pending_fixups, symbol_db)?;
 
         Ok(FinaliseSizesExt {
             reexports,
@@ -1753,6 +1770,7 @@ impl platform::Platform for MachO {
             imported_symbols,
             init_functions,
             pending_fixups,
+            imports_with_addend,
             unwind_info_entries,
             local_got_entries,
         })
@@ -1804,7 +1822,7 @@ impl platform::Platform for MachO {
         resolve_pending_fixups(
             &finalise_sizes_ext.pending_fixups,
             &imported_symbols,
-            resolutions,
+            &finalise_sizes_ext.imports_with_addend,
             group_layouts,
             &mut fixups,
         )?;
@@ -1831,6 +1849,7 @@ impl platform::Platform for MachO {
             exports_trie: Default::default(),
             function_starts: Default::default(),
             imported_symbols: address_layout_ext.imported_symbols,
+            imports_with_addend: finalise_sizes_ext.imports_with_addend,
             init_function_addresses: address_layout_ext.init_function_addresses,
             fixups: address_layout_ext.fixups,
             unwind_info_entries: finalise_sizes_ext.unwind_info_entries,
@@ -2056,14 +2075,18 @@ impl platform::Platform for MachO {
     ) -> Result<()> {
         let mut fixup_table_size = CHAINED_FIXUP_TABLE_BASE_SIZE;
 
+        // The whole table uses the same import format.
+        let import_size = if format_specific.imports_with_addend.is_empty() {
+            CHAINED_FIXUP_IMPORT_SIZE
+        } else {
+            CHAINED_FIXUP_IMPORT_ADDEND_SIZE
+        };
+        fixup_table_size += format_specific.imports_with_addend.len() as u64 * import_size;
+
         fixup_table_size += state
             .imported_symbols
             .iter()
-            .map(|&s| {
-                CHAINED_FIXUP_IMPORT_SIZE
-                    + symbol_db.symbol_name(s).unwrap().bytes().len() as u64
-                    + 1
-            })
+            .map(|&s| import_size + symbol_db.symbol_name(s).unwrap().bytes().len() as u64 + 1)
             .sum::<u64>();
 
         mem_sizes.increment(
@@ -2290,7 +2313,7 @@ impl platform::Platform for MachO {
         Ok(())
     }
 
-    fn allocate_resolution(
+    fn allocate_resolution<A: crate::platform::Arch<Platform = Self>>(
         flags: crate::value_flags::ValueFlags,
         mem_sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
         _output_kind: crate::output_kind::OutputKind,
@@ -3073,7 +3096,17 @@ fn materialize_relocation_requirements<'data>(
         let kind = if is_rebase {
             Some(PendingFixupKind::Rebase)
         } else if from_dynamic_lib {
-            Some(PendingFixupKind::Bind { symbol_id })
+            let section = object.object.section(section_index)?;
+            let addend = object
+                .object
+                .raw_section_data(section)?
+                .get(classified.rel_offset as usize..)
+                .and_then(|data| data.first_chunk())
+                .context("Bind fixup extends beyond section data")?;
+            Some(PendingFixupKind::Bind {
+                symbol_id,
+                addend: i64::from_le_bytes(*addend),
+            })
         } else {
             None
         };
@@ -3188,7 +3221,7 @@ fn append_got_fixups(
                 address: got_address.get(),
                 kind: FixupKind::Bind {
                     ordinal: ordinal as u64,
-                    relocation_base: None,
+                    inline_addend: 0,
                 },
             });
         }
@@ -3209,10 +3242,39 @@ fn append_got_fixups(
     Ok(())
 }
 
+/// Returns the import table entries needed for bind addends that don't fit in the bind fixup.
+fn collect_imports_with_addend(
+    pending_fixups: &[PendingFixup],
+    symbol_db: &crate::symbol_db::SymbolDb<MachO>,
+) -> Result<Vec<ImportWithAddend>> {
+    let mut imports = pending_fixups
+        .iter()
+        .filter_map(|fixup| match fixup.kind {
+            PendingFixupKind::Bind { symbol_id, addend } if u8::try_from(addend).is_err() => {
+                Some((symbol_id, addend))
+            }
+            _ => None,
+        })
+        .map(|(symbol_id, addend)| {
+            // TODO: Support DYLD_CHAINED_IMPORT_ADDEND64.
+            let addend = i32::try_from(addend).with_context(|| {
+                format!(
+                    "Bind addend {addend:#x} for symbol `{}` doesn't fit in 32 bits",
+                    symbol_db.symbol_name_for_display(symbol_id)
+                )
+            })?;
+            Ok(ImportWithAddend { symbol_id, addend })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    imports.sort_unstable();
+    imports.dedup();
+    Ok(imports)
+}
+
 fn resolve_pending_fixups(
     pending_fixups: &[PendingFixup],
     imported_symbols: &[ImportedSymbolWithResolution],
-    resolutions: &SymbolResolutions<MachO>,
+    imports_with_addend: &[ImportWithAddend],
     group_layouts: &[layout::GroupLayout<'_, MachO>],
     fixups: &mut Vec<Fixup>,
 ) -> Result {
@@ -3232,19 +3294,24 @@ fn resolve_pending_fixups(
             .context("Invalid fixup address")?;
 
         let kind = match pending.kind {
-            PendingFixupKind::Bind { symbol_id } => {
-                let ordinal = imported_symbols
-                    .iter()
-                    .position(|import| import.symbol_id == symbol_id)
-                    .context("Invalid ordinal for bind fixup")?;
+            PendingFixupKind::Bind { symbol_id, addend } => {
+                let (ordinal, inline_addend) = if let Ok(inline_addend) = u8::try_from(addend) {
+                    let ordinal = imported_symbols
+                        .iter()
+                        .position(|import| import.symbol_id == symbol_id);
+                    (ordinal, inline_addend)
+                } else {
+                    let ordinal = imports_with_addend
+                        .binary_search_by_key(&(symbol_id, addend), |import| {
+                            (import.symbol_id, i64::from(import.addend))
+                        })
+                        .ok()
+                        .map(|index| imported_symbols.len() + index);
+                    (ordinal, 0)
+                };
                 FixupKind::Bind {
-                    ordinal: ordinal as u64,
-                    relocation_base: Some(
-                        resolutions
-                            .get(symbol_id)
-                            .context("Missing resolution for bind fixup")?
-                            .raw_value,
-                    ),
+                    ordinal: ordinal.context("Invalid ordinal for bind fixup")? as u64,
+                    inline_addend,
                 }
             }
             PendingFixupKind::Rebase => FixupKind::Rebase {

@@ -1,10 +1,10 @@
 //! Relocation utilities for the ppc64 (PowerPC64 LE, ELFv2) target.
 //!
 //! The decoded static relocations cover absolute data, PC-relative branches and `@ha`/`@lo`
-//! halves, TOC-relative data access, and the medium-model TLS sequences (local-exec, initial-exec,
-//! local-dynamic, and general-dynamic). Unsupported relocation types return `None`, which causes
-//! the linker to emit a clean "unsupported relocation" error rather than producing incorrect
-//! output.
+//! halves, TOC-relative and GOT-indirect data access, and the medium-model TLS sequences
+//! (local-exec, initial-exec, local-dynamic, and general-dynamic). Unsupported relocation types
+//! return `None`, which causes the linker to emit a clean "unsupported relocation" error rather
+//! than producing incorrect output.
 //!
 //! The TOC base (the value of `r2` / the `.TOC.` symbol) is the start of the GOT. The conventional
 //! 0x8000 bias used to centre the addressable TOC window is folded into the `@ha` relocation's
@@ -19,10 +19,6 @@ use crate::elf::RelocationSize;
 use crate::elf::Sign;
 use crate::relaxation::RelocationModifier;
 use crate::utils::u32_from_slice;
-
-// TODO: Upstream to `object` and use constants here once available.
-pub const R_PPC64_PLTSEQ: object::elf::RelocationType = object::elf::RelocationType(119);
-pub const R_PPC64_PLTCALL: object::elf::RelocationType = object::elf::RelocationType(120);
 
 /// `nop` (`ori 0, 0, 0`).
 pub const INSN_NOP: u32 = 0x6000_0000;
@@ -303,6 +299,51 @@ pub const fn relocation_type_from_raw(
             4,
             0,
         ),
+        // GOT-indirect data access. The value is `G - TOC`, the distance of the symbol's GOT entry
+        // from the TOC base. Hand-written assembly (e.g. glibc's `__longjmp`) uses these where
+        // compiled code would use a `.toc` entry.
+        object::elf::R_PPC64_GOT16 => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(0, 16, Ppc64Instruction::D),
+            AllowedRange::from_bit_size(16, Sign::Signed),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_GOT16_LO => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(0, 16, Ppc64Instruction::D),
+            AllowedRange::no_check(),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_GOT16_HI => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(16, 32, Ppc64Instruction::D),
+            AllowedRange::no_check(),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_GOT16_HA => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(16, 32, Ppc64Instruction::D),
+            AllowedRange::no_check(),
+            1,
+            0x8000,
+        ),
+        object::elf::R_PPC64_GOT16_DS => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(0, 16, Ppc64Instruction::Ds),
+            AllowedRange::from_bit_size(16, Sign::Signed),
+            4,
+            0,
+        ),
+        object::elf::R_PPC64_GOT16_LO_DS => (
+            RelocationKind::GotRelGotBase,
+            RelocationSize::bit_mask_ppc64(0, 16, Ppc64Instruction::Ds),
+            AllowedRange::no_check(),
+            4,
+            0,
+        ),
         object::elf::R_PPC64_PLT16_LO => (
             RelocationKind::GotRelGotBase,
             RelocationSize::bit_mask_ppc64(0, 16, Ppc64Instruction::D),
@@ -529,7 +570,7 @@ pub const fn relocation_type_from_raw(
             0,
         ),
         // Non-TLS markers and no-op relocations.
-        object::elf::R_PPC64_NONE | R_PPC64_PLTSEQ | R_PPC64_PLTCALL => (
+        object::elf::R_PPC64_NONE | object::elf::R_PPC64_PLTSEQ | object::elf::R_PPC64_PLTCALL => (
             RelocationKind::None,
             RelocationSize::ByteSize(0),
             AllowedRange::no_check(),

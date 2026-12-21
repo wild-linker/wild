@@ -403,6 +403,12 @@ impl<'db, 'data, P: Platform> SequencedInput<'db, 'data, P> {
         match self {
             SequencedInput::Object(o) => o.input_symbol_strength(symbol_id),
             SequencedInput::StubLibrary(o) => o.input_symbol_strength(symbol_id),
+            SequencedInput::LtoInput(o)
+                if o.symbols[symbol_id.to_input(o.symbol_id_range).0].kind
+                    == Some(crate::lto::SymbolKind::WeakUndef) =>
+            {
+                SymbolStrength::Weak
+            }
             _ => SymbolStrength::Undefined,
         }
     }

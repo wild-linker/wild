@@ -3,6 +3,7 @@
 
 use crate::InputLinkerScript;
 use crate::OutputKind;
+use crate::alignment::Alignment;
 use crate::bail;
 use crate::error;
 use crate::error::Context as _;
@@ -93,6 +94,8 @@ pub struct SymbolDb<'data, P: Platform> {
     pub(crate) version_script: VersionScript<'data>,
     pub(crate) export_list: Option<ExportList<'data>>,
 
+    pub(crate) incremental: bool,
+
     /// When present, only these names are retained by name-based symbol stripping.
     retain_symbols: Option<HashSet<&'data [u8]>>,
 
@@ -100,6 +103,10 @@ pub struct SymbolDb<'data, P: Platform> {
     entry: Option<&'data [u8]>,
 
     pub(crate) output_kind: OutputKind,
+    /// For common symbols whose declarations disagree on alignment, the strictest alignment among
+    /// them, if it's stricter than that of the selected declaration. Keyed by the selected
+    /// declaration.
+    pub(crate) common_alignments: HashMap<SymbolId, Alignment>,
     pub(crate) herd: &'data bumpalo_herd::Herd,
 
     /// The next input section ID to assign. Updated by `create_groups` so that subsequent calls
@@ -371,8 +378,10 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             version_script,
             export_list,
             retain_symbols,
+            incremental: false,
             entry: None,
             output_kind,
+            common_alignments: HashMap::new(),
             herd,
             section_part_ids: Vec::new(),
             next_input_section_id: crate::input_section_id::InputSectionId::from_usize(0),
@@ -712,6 +721,40 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         }
     }
 
+    /// Returns the common-symbol details of the input symbol `symbol_id`, if it's a common symbol.
+    pub(crate) fn input_common_symbol(
+        &self,
+        symbol_id: SymbolId,
+    ) -> Option<platform::CommonSymbol> {
+        let file_id = self.file_id_for_symbol(symbol_id);
+        let Group::Objects(parsed_input_objects) = &self.groups[file_id.group()] else {
+            return None;
+        };
+        let obj = &parsed_input_objects[file_id.file()];
+        let local_index = symbol_id.to_input(obj.symbol_id_range);
+        obj.parsed.object.symbol(local_index).ok()?.as_common()
+    }
+
+    /// Returns `common`, the selected declaration of `symbol_id`, with the strictest alignment
+    /// among all of the symbol's common declarations, if that's stricter than its own.
+    pub(crate) fn merged_common_symbol(
+        &self,
+        symbol_id: SymbolId,
+        common: platform::CommonSymbol,
+    ) -> platform::CommonSymbol {
+        let Some(&alignment) = self.common_alignments.get(&symbol_id) else {
+            return common;
+        };
+        platform::CommonSymbol {
+            size: alignment.align_up(common.size),
+            part_id: common
+                .part_id
+                .output_section_id::<P>()
+                .regular_part_id::<P>(alignment),
+            alignment,
+        }
+    }
+
     /// Returns a struct that can be used to print debug information about the specified symbol.
     pub(crate) fn symbol_debug<'a>(
         &'a self,
@@ -1038,6 +1081,23 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         }
     }
 
+    /// Returns whether the def of `symbol_id` is a thread-local one. Only symbols from
+    /// regular objects are considered.
+    #[inline(always)]
+    fn resolved_symbol_is_tls(
+        &self,
+        symbol_id: SymbolId,
+        resolved: &[ResolvedGroup<'data, P>],
+    ) -> Option<bool> {
+        let file_id = self.file_id_for_symbol(symbol_id);
+        let ResolvedFile::Object(obj) = &resolved[file_id.group()].files[file_id.file()] else {
+            return None;
+        };
+        let index = obj.common.symbol_id_range.id_to_input(symbol_id);
+        let symbol = obj.common.object.symbol(index).ok()?;
+        Some(symbol.is_tls())
+    }
+
     pub(crate) fn entry_point(&self) -> crate::platform::EntryPoint<'_> {
         self.args.entry_point(self.entry)
     }
@@ -1116,6 +1176,130 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
     pub(crate) fn add_group(&mut self, group: Group<'data, P>) {
         self.groups.push(group);
+    }
+
+    /// Inserts a definition only if none of its lookup names are already retained.
+    pub(crate) fn insert_new_symbol(
+        &mut self,
+        name: &P::RawSymbolName<'data>,
+        symbol_id: SymbolId,
+    ) -> Result {
+        let unversioned = UnversionedSymbolName::prehashed(name.name());
+
+        let versioned = name
+            .version_name()
+            .map(|version| VersionedSymbolName::prehashed(unversioned, version));
+
+        let bucket_index = unversioned.hash() as usize % self.buckets.len();
+        let bucket = &mut self.buckets[bucket_index];
+
+        if (name.is_default() && bucket.name_to_id.contains_key(&unversioned))
+            || versioned.is_some_and(|key| bucket.versioned_name_to_id.contains_key(&key))
+        {
+            bail!("New global `{name}` conflicts with a retained symbol");
+        }
+
+        if name.is_default() {
+            bucket.name_to_id.insert(unversioned, symbol_id);
+        }
+
+        if let Some(versioned) = versioned {
+            bucket.versioned_name_to_id.insert(versioned, symbol_id);
+        }
+
+        Ok(())
+    }
+
+    /// Removes a definition's lookup names without selecting alternatives.
+    pub(crate) fn remove_symbol_names(
+        &mut self,
+        name: &P::RawSymbolName<'data>,
+        symbol_id: SymbolId,
+    ) {
+        let unversioned = UnversionedSymbolName::prehashed(name.name());
+
+        let versioned = name
+            .version_name()
+            .map(|version| VersionedSymbolName::prehashed(unversioned, version));
+
+        let remove_unversioned = name.is_default()
+            && self
+                .get_unversioned(&unversioned)
+                .is_some_and(|id| self.definition(id) == symbol_id);
+
+        let remove_versioned = versioned.is_some_and(|key| {
+            self.get(&PreHashedSymbolName::Versioned(key), true)
+                .is_some_and(|id| self.definition(id) == symbol_id)
+        });
+
+        let bucket_index = unversioned.hash() as usize % self.buckets.len();
+        let bucket = &mut self.buckets[bucket_index];
+
+        if remove_unversioned {
+            bucket.name_to_id.remove(&unversioned);
+        }
+
+        if remove_versioned {
+            bucket.versioned_name_to_id.remove(&versioned.unwrap());
+        }
+    }
+
+    /// Registers an object version without inserting competing definitions into the name table.
+    pub(crate) fn add_replacement_object(
+        &mut self,
+        parsed: crate::parsing::ParsedInputObject<'data, P>,
+        per_symbol_flags: &mut PerSymbolFlags,
+    ) -> &'data SequencedInputObject<'data, P> {
+        let symbol_id_range = SymbolIdRange::input(self.next_symbol_id(), parsed.num_symbols());
+        let file_id = FileId::new(self.next_group_index(), 0);
+
+        let section_id_range = crate::input_section_id::SectionIdRange::input(
+            self.next_input_section_id,
+            parsed.object.num_sections(),
+        );
+
+        self.next_input_section_id = self.next_input_section_id.add_usize(section_id_range.len());
+
+        for (index, symbol) in parsed.object.enumerate_symbols() {
+            let id = symbol_id_range.input_to_id(index);
+            self.symbol_definitions.push(id);
+            self.symbol_file_ids.push(file_id);
+
+            per_symbol_flags.push(self.replacement_symbol_flags(
+                &parsed.object,
+                parsed.input.lib_name(),
+                symbol,
+            ));
+        }
+
+        let allocator = self.herd.get();
+
+        let objects = allocator.alloc_slice_fill_iter([SequencedInputObject {
+            parsed: allocator.alloc(parsed),
+            symbol_id_range,
+            section_id_range,
+            file_id,
+        }]);
+
+        self.groups.push(Group::Objects(objects));
+        &objects[0]
+    }
+
+    pub(crate) fn replacement_symbol_flags(
+        &self,
+        object: &P::File<'data>,
+        lib_name: &'data [u8],
+        symbol: &P::SymtabEntry,
+    ) -> ValueFlags {
+        regular_object_symbol_flags::<P>(
+            object,
+            symbol,
+            self.args,
+            self.output_kind,
+            self.export_list.as_ref(),
+            lib_name,
+            false,
+        )
     }
 
     pub(crate) fn disable_lto_inputs(&mut self) {
@@ -1291,6 +1475,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
     let atomic_symbol_db = symbol_db.borrow_atomic();
     let atomic_per_symbol_flags = per_symbol_flags.borrow_atomic();
     let error_queue = SegQueue::new();
+    let common_alignments = SegQueue::new();
 
     buckets.par_iter_mut().for_each(|bucket| {
         verbose_timing_phase!("Resolve alternative for bucket");
@@ -1298,6 +1483,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
         process_alternatives(
             &bucket.alternative_definitions,
             &error_queue,
+            &common_alignments,
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
@@ -1307,6 +1493,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
         process_alternatives(
             &bucket.alternative_versioned_definitions,
             &error_queue,
+            &common_alignments,
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
@@ -1334,6 +1521,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
     }
 
     symbol_db.buckets = buckets;
+    symbol_db.common_alignments = common_alignments.into_iter().collect();
 
     Ok(())
 }
@@ -1348,6 +1536,7 @@ pub(crate) enum Visibility {
 fn process_alternatives<'data, P: Platform>(
     alternative_definitions: &HashMap<SymbolId, Vec<SymbolId>>,
     error_queue: &SegQueue<Error>,
+    common_alignments: &SegQueue<(SymbolId, Alignment)>,
     symbol_db: &AtomicSymbolDb<'data, '_, P>,
     per_symbol_flags: &AtomicPerSymbolFlags,
     resolved: &[ResolvedGroup<'data, P>],
@@ -1381,6 +1570,27 @@ fn process_alternatives<'data, P: Platform>(
 
                 for &alt in alternatives {
                     symbol_db.update_definition(alt, selected);
+                }
+                // Like GNU ld and lld, a common symbol must satisfy the alignment of all its common
+                // declarations, which needn't be the largest one we selected.
+                if let Some(selected_common) = symbol_db.db.input_common_symbol(selected) {
+                    let max_alignment = std::iter::once(first)
+                        .chain(alternatives.iter().copied())
+                        // Only common declarations that are part of the link count. For example, an
+                        // archive member that isn't loaded doesn't constrain the symbol.
+                        .filter(|&id| {
+                            matches!(
+                                symbol_db.resolved_symbol_strength(id, resolved),
+                                SymbolStrength::Common(_)
+                            )
+                        })
+                        .filter_map(|id| symbol_db.db.input_common_symbol(id))
+                        .map(|common| common.alignment)
+                        .max()
+                        .unwrap_or(selected_common.alignment);
+                    if max_alignment > selected_common.alignment {
+                        common_alignments.push((selected, max_alignment));
+                    }
                 }
 
                 if visibility != Visibility::Default {
@@ -1484,6 +1694,8 @@ fn select_symbol<'data, P: Platform>(
     resolved: &[ResolvedGroup<'data, P>],
 ) -> Result<SymbolId> {
     let mut selector = SymbolPrioritySelector::new();
+    let mut first_tls_definition = None;
+    let mut first_non_tls_definition = None;
 
     for id in candidates.clone() {
         let flags = per_symbol_flags.flags_for_symbol(id);
@@ -1513,7 +1725,32 @@ fn select_symbol<'data, P: Platform>(
             );
         }
 
+        // A symbol can't be both thread-local and not, so definitions that disagree can't be
+        // merged. err rather than silently picking one, which would leave some code accessing the
+        // per-thread instance and other code accessing the initialisation image as if it were an
+        // ordinary variable.
+        if strength != SymbolStrength::Undefined {
+            match symbol_db.db.resolved_symbol_is_tls(id, resolved) {
+                Some(true) => {
+                    first_tls_definition.get_or_insert(id);
+                }
+                Some(false) => {
+                    first_non_tls_definition.get_or_insert(id);
+                }
+                None => {}
+            }
+        }
+
         selector.consider(id, strength);
+    }
+
+    if let (Some(tls), Some(non_tls)) = (first_tls_definition, first_non_tls_definition) {
+        bail!(
+            "{}, TLS definition in {} mismatches non-TLS definition in {}",
+            symbol_db.symbol_name_for_display(first_id),
+            symbol_db.file(symbol_db.file_id_for_symbol(tls)),
+            symbol_db.file(symbol_db.file_id_for_symbol(non_tls)),
+        );
     }
 
     if let Some(best) = selector.best::<P>() {
@@ -1991,38 +2228,59 @@ impl<'a, 'data, P: Platform> DynamicObjectSymbolLoader<'a, 'data, P> {
     }
 }
 
+fn regular_object_symbol_flags<'data, P: Platform>(
+    object: &P::File<'data>,
+    sym: &P::SymtabEntry,
+    args: &P::Args,
+    output_kind: OutputKind,
+    export_list: Option<&ExportList<'_>>,
+    lib_name: &'data [u8],
+    archive_semantics: bool,
+) -> ValueFlags {
+    let is_undefined = sym.is_undefined();
+
+    let non_interposable = P::is_symbol_non_interposable(
+        object,
+        args,
+        sym,
+        output_kind,
+        export_list,
+        lib_name,
+        archive_semantics,
+        is_undefined,
+    );
+
+    let mut flags: ValueFlags = if sym.is_absolute() {
+        ValueFlags::ABSOLUTE
+    } else if sym.is_ifunc() {
+        ValueFlags::IFUNC
+    } else if is_undefined {
+        // For undefined symbols, we tweak some of the flags later on in
+        // `canonicalise_undefined_symbols`. We can't make those decisions now because we don't
+        // know whether the symbol will remain undefined.
+        ValueFlags::ABSOLUTE
+    } else {
+        ValueFlags::empty()
+    };
+
+    if non_interposable {
+        flags |= ValueFlags::NON_INTERPOSABLE;
+    }
+
+    flags
+}
+
 impl<'data, P: Platform> SymbolLoader<'data, P> for RegularObjectSymbolLoader<'_, 'data, P> {
     fn compute_value_flags(&self, sym: &P::SymtabEntry) -> ValueFlags {
-        let is_undefined = sym.is_undefined();
-
-        let non_interposable = P::is_symbol_non_interposable(
+        regular_object_symbol_flags::<P>(
             self.object,
-            self.args,
             sym,
+            self.args,
             self.output_kind,
             self.export_list,
             self.lib_name,
             self.archive_semantics,
-            is_undefined,
-        );
-
-        let mut flags: ValueFlags = if sym.is_absolute() {
-            ValueFlags::ABSOLUTE
-        } else if sym.is_ifunc() {
-            ValueFlags::IFUNC
-        } else if is_undefined {
-            // For undefined symbols, we tweak some of the flags later on in
-            // `canonicalise_undefined_symbols`. We can't make those decisions now because we don't
-            // know whether the symbol will remain undefined.
-            ValueFlags::ABSOLUTE
-        } else {
-            ValueFlags::empty()
-        };
-
-        if non_interposable {
-            flags |= ValueFlags::NON_INTERPOSABLE;
-        }
-        flags
+        )
     }
 
     fn should_downgrade_to_local(&self, name: &PreHashed<UnversionedSymbolName>) -> bool {

@@ -147,6 +147,7 @@ pub(crate) enum ContentsCommand<'a> {
     SetLocation(Location<'a>),
     Constructors,
     Assert(AssertCommand<'a>),
+    Fill(Fill<'a>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,6 +248,7 @@ pub(crate) enum Expression<'a> {
 pub(crate) struct SectionPattern<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) sorted: bool,
+    pub(crate) exclude_files: Vec<&'a [u8]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -356,6 +358,20 @@ impl<'data> LinkerScript<'data> {
         Ok(())
     }
 
+    pub(crate) fn is_input_only(&self) -> bool {
+        fn is_input_only(command: &Command) -> bool {
+            match command {
+                Command::Arg(_) | Command::Ignored | Command::OutputFormat(_) => true,
+                Command::Group(commands) | Command::AsNeeded(commands) => {
+                    commands.iter().all(is_input_only)
+                }
+                _ => false,
+            }
+        }
+
+        self.commands.iter().all(is_input_only)
+    }
+
     pub(crate) fn get_version_script_content(&self) -> Option<&'data [u8]> {
         self.commands.iter().find_map(|cmd| match cmd {
             Command::Version(content) => Some(*content),
@@ -376,10 +392,24 @@ fn parse_token<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     }
 }
 
+#[inline]
 pub(crate) fn skip_comments_and_whitespace(input: &mut &BStr) -> winnow::Result<()> {
-    loop {
-        multispace0(input)?;
+    let bytes = &**input;
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    *input = BStr::new(&bytes[i..]);
+    if bytes.get(i) == Some(&b'#') || bytes[i..].starts_with(b"/*") {
+        skip_comments(input)?;
+    }
+    Ok(())
+}
 
+#[cold]
+#[inline(never)]
+fn skip_comments(input: &mut &BStr) -> winnow::Result<()> {
+    loop {
         if input.starts_with(b"#") {
             take_until(1.., "\n").parse_next(input)?;
         } else if input.starts_with(b"/*") {
@@ -392,6 +422,7 @@ pub(crate) fn skip_comments_and_whitespace(input: &mut &BStr) -> winnow::Result<
         } else {
             return Ok(());
         }
+        multispace0(input)?;
     }
 }
 
@@ -1124,6 +1155,8 @@ fn parse_entry<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]>
     let symbol_name = parse_token(input)?;
     skip_comments_and_whitespace(input)?;
     ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
     Ok(symbol_name)
 }
 
@@ -1323,11 +1356,28 @@ fn parse_contents_command<'input>(
     alt((
         parse_contents_provide,
         parse_contents_assert,
+        parse_contents_fill,
         parse_matcher,
         parse_assignment,
         parse_constructors,
     ))
     .parse_next(input)
+}
+
+fn parse_contents_fill<'input>(
+    input: &mut &'input BStr,
+) -> winnow::Result<ContentsCommand<'input>> {
+    "FILL".parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    '('.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    let fill = parse_fill(input)?;
+    skip_comments_and_whitespace(input)?;
+    ')'.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    opt(';').parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    Ok(ContentsCommand::Fill(fill))
 }
 
 fn parse_contents_provide<'input>(
@@ -1421,7 +1471,25 @@ fn parse_sort(input: &mut &BStr) -> winnow::Result<bool> {
     Ok(sort_kw)
 }
 
+fn parse_exclude_file<'input>(input: &mut &'input BStr) -> winnow::Result<Vec<&'input [u8]>> {
+    "EXCLUDE_FILE".parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    '('.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    let (files, _) = repeat_till(
+        1..,
+        winnow::combinator::terminated(parse_token, skip_comments_and_whitespace),
+        ')',
+    )
+    .parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    Ok(files)
+}
+
 fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPattern<'input>> {
+    let mut exclude_files = opt(parse_exclude_file)
+        .parse_next(input)?
+        .unwrap_or_default();
     let sort_kw = opt(parse_sort).parse_next(input)?;
     let sorted = sort_kw.unwrap_or(false);
 
@@ -1433,6 +1501,12 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
             .map_err(|_: ContextError| {
                 ContextError::from_external_error(input, LinkerScriptError::UnsupportedNestedSort)
             })?;
+        skip_comments_and_whitespace(input)?;
+        if exclude_files.is_empty()
+            && let Some(files) = opt(parse_exclude_file).parse_next(input)?
+        {
+            exclude_files = files;
+        }
     }
 
     skip_comments_and_whitespace(input)?;
@@ -1444,7 +1518,11 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
         skip_comments_and_whitespace(input)?;
     }
 
-    Ok(SectionPattern { name, sorted })
+    Ok(SectionPattern {
+        name,
+        sorted,
+        exclude_files,
+    })
 }
 
 fn parse_contents_assert<'input>(
@@ -1468,15 +1546,11 @@ fn foreach_input(
         match command {
             Command::Arg(arg) => {
                 let spec = if let Some(lib_name) = arg.strip_prefix(b"-l") {
-                    InputSpec::Lib(Box::from(to_str(lib_name)?))
+                    InputSpec::from_library_arg(to_str(lib_name)?)
                 } else {
                     InputSpec::File(Box::from(Path::new(to_str(arg)?)))
                 };
-                cb(Input {
-                    spec,
-                    search_first: None,
-                    modifiers,
-                })?;
+                cb(Input { spec, modifiers })?;
             }
             Command::Group(subs) => foreach_input(subs, modifiers, cb)?,
             Command::AsNeeded(subs) => {
@@ -1537,6 +1611,25 @@ mod tests {
             Ok(())
         })?;
         Ok(inputs)
+    }
+
+    #[test]
+    fn test_non_input_only_scripts() {
+        for text in [
+            "SECTIONS { .text : { *(.text) } }",
+            "ENTRY(_start)",
+            "VERSION { { global: foo; local: *; }; }",
+            "foo = 42;",
+            ". = 0x1000;",
+            "PROVIDE(foo = 42);",
+            "PROVIDE_HIDDEN(foo = 42);",
+            "ASSERT(1, \"ok\");",
+            "MEMORY { ram : ORIGIN = 0x1000, LENGTH = 0x1000 }",
+            "PHDRS { text PT_LOAD; }",
+            "GROUP(AS_NEEDED(INPUT(foo = 42;)))",
+        ] {
+            assert!(!parse_script(text).unwrap().is_input_only(), "{text}");
+        }
     }
 
     #[test]
@@ -1672,10 +1765,12 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                         ],
                     }),
@@ -1685,6 +1780,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            exclude_files: Vec::new(),
                         }],
                     }),
                 ],
@@ -1711,6 +1807,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b"___ksymtab+",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: Some(Expression::Number(8)),
@@ -1770,6 +1867,7 @@ mod tests {
                                         input_section_name_patterns: vec![SectionPattern {
                                             name: b".rodata.foo",
                                             sorted: false,
+                                            exclude_files: Vec::new(),
                                         }],
                                     }),
                                     ContentsCommand::SetLocation(Location {
@@ -1920,10 +2018,12 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                exclude_files: Vec::new(),
                             },
                         ],
                     }),
@@ -1933,6 +2033,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            exclude_files: Vec::new(),
                         }],
                     }),
                 ],
@@ -1959,6 +2060,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".ctors",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: None,
@@ -1984,6 +2086,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".init",
                         sorted: false,
+                        exclude_files: Vec::new(),
                     }],
                 })],
                 alignment: None,
@@ -2017,6 +2120,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    exclude_files: Vec::new(),
                                 }],
                             })],
                             alignment: None,
@@ -2062,6 +2166,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    exclude_files: Vec::new(),
                                 }],
                             })],
                             alignment: None,
@@ -2479,5 +2584,11 @@ mod tests {
             ",
         );
         assert!(script.is_err());
+    }
+
+    #[test]
+    fn test_entry_parsing() {
+        let script = parse_script("ENTRY(foo);").unwrap();
+        assert_eq!(script.commands[0], Command::Entry(b"foo"));
     }
 }

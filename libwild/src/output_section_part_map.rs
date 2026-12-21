@@ -343,8 +343,7 @@ fn test_merge_parts() {
     let mut part_map = output_sections.new_part_map::<u32>();
     for (section_id, _) in output_sections.ids_with_info() {
         if section_id.is_custom::<Elf64>() {
-            let _ =
-                part_map.get_mut(section_id.part_id_with_alignment::<Elf64>(crate::alignment::MIN));
+            let _ = part_map.get_mut(section_id.regular_part_id::<Elf64>(crate::alignment::MIN));
         }
     }
 
@@ -464,7 +463,7 @@ fn test_output_order_map_consistent() {
         .collect_vec();
 
     for section_id in custom_sections.into_iter().rev() {
-        let _ = part_map.get_mut(section_id.part_id_with_alignment::<Elf64>(crate::alignment::MIN));
+        let _ = part_map.get_mut(section_id.regular_part_id::<Elf64>(crate::alignment::MIN));
     }
 
     // First, make sure that all our built-in part-ids are here. If they're not, we'd fail anyway,
@@ -525,12 +524,10 @@ fn test_output_order_map() {
         .unwrap();
     let mut part_map = output_sections.new_part_map::<u32>();
 
-    const PART_ID1: PartId =
-        output_section_id::DATA.part_id_with_alignment::<Elf64>(alignment::USIZE);
+    const PART_ID1: PartId = output_section_id::DATA.regular_part_id::<Elf64>(alignment::USIZE);
     *part_map.get_mut(PART_ID1) += 32;
 
-    const PART_ID2: PartId =
-        output_section_id::DATA.part_id_with_alignment::<Elf64>(alignment::MIN);
+    const PART_ID2: PartId = output_section_id::DATA.regular_part_id::<Elf64>(alignment::MIN);
     *part_map.get_mut(PART_ID2) += 5;
 
     part_map.output_order_map(
@@ -574,12 +571,10 @@ fn test_max_alignment() {
         alignment::MIN
     );
 
-    const PART_ID1: PartId =
-        output_section_id::DATA.part_id_with_alignment::<Elf64>(alignment::USIZE);
+    const PART_ID1: PartId = output_section_id::DATA.regular_part_id::<Elf64>(alignment::USIZE);
     *part_map.get_mut(PART_ID1) += 32;
 
-    const PART_ID2: PartId =
-        output_section_id::DATA.part_id_with_alignment::<Elf64>(alignment::MIN);
+    const PART_ID2: PartId = output_section_id::DATA.regular_part_id::<Elf64>(alignment::MIN);
     *part_map.get_mut(PART_ID2) += 5;
 
     assert_eq!(

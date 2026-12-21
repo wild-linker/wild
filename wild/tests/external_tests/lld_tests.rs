@@ -104,8 +104,8 @@ fn run_lit_for_arch(
     let repo_root = crate::base_dir().join("..");
     let cfg_src = repo_root.join("wild/tests/external_tests/wild-lit.site.cfg.py");
     let lit_tmp = tempfile::tempdir()?;
-    std::os::unix::fs::symlink(&cfg_src, lit_tmp.path().join("wild-lit.site.cfg.py"))?;
-    std::os::unix::fs::symlink(test_dir.join("ELF"), lit_tmp.path().join("ELF"))?;
+    crate::create_symlink(&cfg_src, &lit_tmp.path().join("wild-lit.site.cfg.py"))?;
+    crate::create_symlink(&test_dir.join("ELF"), &lit_tmp.path().join("ELF"))?;
 
     let wild_bin = std::path::Path::new(env!("CARGO_BIN_EXE_wild"));
     let llvm_tools_dir = test_config.llvm_tools_dir.to_str().unwrap();
