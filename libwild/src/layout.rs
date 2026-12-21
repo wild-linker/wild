@@ -6817,6 +6817,12 @@ fn find_global_pointer_address<A: Arch>(
         return None;
     };
 
+    // `gp` falls back to file header like lld, but wild can't recheck passes so if `gp` is at the
+    // file header don't relax.
+    if section_id == output_section_id::FILE_HEADER {
+        return None;
+    }
+
     let start = section_id
         .parts::<A::Platform>()
         .map(|part| section_part_layouts.get(part).mem_offset)
