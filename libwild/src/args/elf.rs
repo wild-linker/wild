@@ -152,6 +152,7 @@ pub struct ElfArgs {
     pub(crate) cet_report: CetReport,
     pub(crate) z_stack_size: Option<NonZeroU64>,
     pub(crate) z_pack_relative_relocs: bool,
+    pub(crate) z_memory_seal: bool,
     pub(crate) z_mark_plt: bool,
     pub(crate) z_unique: bool,
     pub(crate) max_page_size: Option<Alignment>,
@@ -490,6 +491,7 @@ impl Default for ElfArgs {
             force_bti: false,
             cet_report: CetReport::None,
             z_pack_relative_relocs: false,
+            z_memory_seal: false,
             z_mark_plt: false,
             z_unique: false,
             max_page_size: None,
@@ -919,6 +921,22 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             Ok(())
         })
         .sub_option("lazy", "Use lazy binding (default)", |_, _| Ok(()))
+        .sub_option(
+            "memory-seal",
+            "Request sealing of all PT_LOAD segments at runtime",
+            |args, _| {
+                args.z_memory_seal = true;
+                Ok(())
+            },
+        )
+        .sub_option(
+            "nomemory-seal",
+            "Do not request memory sealing (default)",
+            |args, _| {
+                args.z_memory_seal = false;
+                Ok(())
+            },
+        )
         .sub_option(
             "mark-plt",
             "Mark x86-64 PLT entries for runtime rewriting",

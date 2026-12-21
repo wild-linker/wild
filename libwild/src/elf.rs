@@ -5582,11 +5582,15 @@ pub(crate) const SYMTAB_SHNDX_ENTRY_SIZE: u64 = size_of::<SymtabShndxEntry>() as
 pub(crate) const GNU_VERSION_ENTRY_SIZE: u64 = size_of::<Versym>() as u64;
 
 pub(crate) const GNU_NOTE_NAME: &[u8] = b"GNU\0";
+
+// Not yet defined by the object crate.
+const GNU_PROPERTY_MEMORY_SEAL: object::elf::GnuPropertyType = object::elf::GnuPropertyType(3);
+
 /// For additional information on Elf_Prop, see
 /// Linux Extensions to gABI at https://gitlab.com/x86-psABIs/Linux-ABI.
 ///
-/// Right now, all properties have pr_datasz equal to 4. Any padding required for the ELF class is
-/// written separately.
+/// This struct represents properties with a 4-byte payload. Any padding required for the ELF
+/// class is written separately.
 ///
 /// typedef struct {
 /// Elf_Word pr_type;
@@ -5761,6 +5765,7 @@ pub(crate) struct AArch64PAuth {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum GnuPropertyData {
+    Empty,
     U32(u32),
     AArch64PAuth(AArch64PAuth),
 }
@@ -5769,19 +5774,20 @@ impl GnuPropertyData {
     pub(crate) fn as_u32(&self) -> Option<u32> {
         match self {
             Self::U32(data) => Some(*data),
-            Self::AArch64PAuth(_) => None,
+            Self::Empty | Self::AArch64PAuth(_) => None,
         }
     }
 
     pub(crate) fn as_u32_mut(&mut self) -> Option<&mut u32> {
         match self {
             Self::U32(data) => Some(data),
-            Self::AArch64PAuth(_) => None,
+            Self::Empty | Self::AArch64PAuth(_) => None,
         }
     }
 
     pub(crate) fn data_size(&self) -> u64 {
         match self {
+            Self::Empty => 0,
             Self::U32(_) => size_of::<u32>() as u64,
             Self::AArch64PAuth(_) => 2 * size_of::<u64>() as u64,
         }
@@ -5924,6 +5930,14 @@ impl LayoutExt {
 
         if args.force_bti {
             apply_force_bti::<C, A>(groups, args, &mut gnu_property_notes)?;
+        }
+
+        if args.z_memory_seal {
+            gnu_property_notes.push(GnuProperty {
+                ptype: GNU_PROPERTY_MEMORY_SEAL,
+                data: GnuPropertyData::Empty,
+            });
+            gnu_property_notes.sort_by_key(|property| property.ptype);
         }
 
         if is_x86_64 && (args.force_ibt || args.cet_report != crate::args::elf::CetReport::None) {
