@@ -5884,23 +5884,17 @@ fn write_verdef<C: ElfClass>(
         };
         verdef_out.vd_next.set(e, offset);
 
-        let verdaux = table_writer.version_writer.take_verdaux()?;
+        let mut verdaux = table_writer.version_writer.take_verdaux()?;
         verdaux.vda_name.set(e, name_offset);
-        let next_vda = if verdef.parent_index.is_some() {
-            size_of::<crate::elf::Verdaux>() as u32
-        } else {
-            0
-        };
-        verdaux.vda_next.set(e, next_vda);
-
-        if let Some(parent_index) = &verdef.parent_index {
-            let name_offset = *version_string_offsets
-                .get(*parent_index as usize - 1)
-                .unwrap();
-            let verdaux = table_writer.version_writer.take_verdaux()?;
-            verdaux.vda_name.set(e, name_offset);
-            verdaux.vda_next.set(e, 0);
+        // GNU ld emits the parents in reverse script order.
+        for &parent in verdef.parent_indices.iter().rev() {
+            verdaux
+                .vda_next
+                .set(e, size_of::<crate::elf::Verdaux>() as u32);
+            verdaux = table_writer.version_writer.take_verdaux()?;
+            verdaux.vda_name.set(e, version_string_offsets[parent - 1]);
         }
+        verdaux.vda_next.set(e, 0);
     }
 
     Ok(())

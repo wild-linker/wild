@@ -21,6 +21,7 @@ use crate::symbol::UnversionedSymbolName;
 use crate::timing_phase;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
+use smallvec::SmallVec;
 use symbolic_demangle::Demangle;
 use symbolic_demangle::DemangleOptions;
 use winnow::BStr;
@@ -45,7 +46,7 @@ pub(crate) struct VersionBody<'data> {
 #[derive(Debug, Default)]
 pub(crate) struct Version<'data> {
     pub(crate) name: &'data [u8],
-    pub(crate) parent_index: Option<u16>,
+    pub(crate) parent_indices: SmallVec<[usize; 1]>,
     pub(crate) version_body: VersionBody<'data>,
 }
 
@@ -345,9 +346,6 @@ impl<'data> RegularVersionScript<'data> {
 }
 
 fn parse_version_script<'input>(input: &mut &'input BStr) -> winnow::Result<VersionScript<'input>> {
-    // List of version names in the script, used to map parent version to version indexes
-    let mut version_names: Vec<&[u8]> = Vec::new();
-
     skip_comments_and_whitespace(input)?;
 
     // Simple version script, only defines symbols visibility
@@ -366,7 +364,6 @@ fn parse_version_script<'input>(input: &mut &'input BStr) -> winnow::Result<Vers
     let mut version_script = RegularVersionScript::default();
 
     // Base version placeholder
-    version_names.push(b"");
     version_script.versions.push(Version::default());
 
     while !input.is_empty() {
@@ -376,33 +373,33 @@ fn parse_version_script<'input>(input: &mut &'input BStr) -> winnow::Result<Vers
 
         let version_body = parse_version_section(input)?.into();
 
-        let parent_name = take_until(0.., b';').parse_next(input)?;
-
-        let parent_index = if parent_name.is_empty() {
-            None
-        } else {
-            // We don't expect lots of versions, so a linear scan seems reasonable.
-            Some(
-                version_names
-                    .iter()
-                    .position(|v| v == &parent_name)
-                    .ok_or_else(|| {
-                        ContextError::from_external_error(
-                            input,
-                            VersionScriptError::UnknownParentVersion,
-                        )
-                    })? as u16,
-            )
-        };
-
-        ";".parse_next(input)?;
-
+        let mut parent_indices = SmallVec::new();
+        while !try_take(input, b";") {
+            let parent_name = parse_token(input)?;
+            let &index = version_script
+                .version_name_mapping
+                .get(parent_name)
+                .ok_or_else(|| {
+                    ContextError::from_external_error(
+                        input,
+                        VersionScriptError::UnknownParentVersion,
+                    )
+                })?;
+            // vd_cnt also includes the version's own name.
+            if parent_indices.len() == usize::from(u16::MAX) - 1 {
+                return Err(ContextError::from_external_error(
+                    input,
+                    VersionScriptError::TooManyParents,
+                ));
+            }
+            parent_indices.push(index);
+            skip_comments_and_whitespace(input)?;
+        }
         skip_comments_and_whitespace(input)?;
 
-        version_names.push(name);
         version_script.versions.push(Version {
             name,
-            parent_index,
+            parent_indices,
             version_body,
         });
         version_script
@@ -743,12 +740,13 @@ fn try_take(input: &mut &BStr, mut exact: &[u8]) -> bool {
 }
 
 fn parse_token<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]> {
-    take_while(1.., |b| !b" (){}\n\t".contains(&b)).parse_next(input)
+    take_while(1.., |b| !b" (){};#/\r\n\t".contains(&b)).parse_next(input)
 }
 
 #[derive(Debug)]
 enum VersionScriptError {
     UnknownParentVersion,
+    TooManyParents,
     InvalidGlobPattern(&'static str),
     UnexpectedExtern(String),
     UnsupportedExtern(String),
@@ -763,6 +761,7 @@ impl std::fmt::Display for VersionScriptError {
                 write!(f, "Invalid glob pattern: {reason}")
             }
             VersionScriptError::UnknownParentVersion => write!(f, "Unknown parent version"),
+            VersionScriptError::TooManyParents => write!(f, "Too many parent versions"),
             VersionScriptError::UnexpectedExtern(s) => {
                 write!(f, "Unexpected extern \"{s}\" in parsing")
             }
@@ -874,7 +873,7 @@ mod tests {
 
         let version = &script.versions[1];
         assert_eq!(version.name, b"VERS_1.1");
-        assert_eq!(version.parent_index, None);
+        assert!(version.parent_indices.is_empty());
         assert_equal(
             version
                 .version_body
@@ -898,7 +897,7 @@ mod tests {
 
         let version = &script.versions[2];
         assert_eq!(version.name, b"VERS_1.2");
-        assert_eq!(version.parent_index, Some(1));
+        assert_eq!(&version.parent_indices[..], &[1]);
         assert_equal(
             version
                 .version_body
@@ -1079,6 +1078,16 @@ mod tests {
 
         // Missing parent version
         assert_invalid("VER2 {bar;} VER1;");
+        assert_invalid("A {}; B {} A UNKNOWN;");
+    }
+
+    #[test]
+    fn multiple_parent_versions() {
+        let data = ScriptData {
+            raw: b"A {}; B {}; C {} B/* comment */ A\n A ;",
+        };
+        let script = RegularVersionScript::parse(data).unwrap();
+        assert_eq!(&script.versions[3].parent_indices[..], &[2, 1, 1]);
     }
 
     #[test]

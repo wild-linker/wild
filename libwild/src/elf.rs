@@ -2071,7 +2071,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             // Base version
             verdefs.push(VersionDef {
                 name: base_version_name.into_bytes(),
-                parent_index: None,
+                parent_indices: SmallVec::new(),
             });
 
             match &symbol_db.version_script {
@@ -2080,7 +2080,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     for version in version_script.version_iter().skip(1) {
                         verdefs.push(VersionDef {
                             name: version.name.to_vec(),
-                            parent_index: version.parent_index,
+                            parent_indices: version.parent_indices.clone(),
                         });
                         mem_sizes.increment(part_id::DYNSTR, version.name.len() as u64 + 1);
                     }
@@ -7205,12 +7205,12 @@ pub(crate) struct SysvHashLayout {
 pub(crate) struct VersionDef {
     #[debug("{}", String::from_utf8_lossy(name))]
     pub(crate) name: Vec<u8>,
-    pub(crate) parent_index: Option<u16>,
+    pub(crate) parent_indices: SmallVec<[usize; 1]>,
 }
 
 impl VersionDef {
     pub(crate) fn aux_count(&self) -> u16 {
-        if self.parent_index.is_some() { 2 } else { 1 }
+        1 + self.parent_indices.len() as u16
     }
 
     pub(crate) fn byte_size(&self) -> u64 {
