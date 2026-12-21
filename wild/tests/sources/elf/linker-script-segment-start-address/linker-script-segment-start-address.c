@@ -1,12 +1,14 @@
-//#AbstractConfig:common
+//#AbstractConfig:base
 //#Mode:static
 //#CompArgs:-fno-pie
 //#LinkArgs:-no-pie
 //#Object:runtime.c
 //#ReferenceLinkers:bfd,lld
 //#DiffEnabled:false
-//#ExpectSym:text_start address=0x404100
 //#SkipArch:riscv64,riscv32
+
+//#AbstractConfig:common:base
+//#ExpectSym:text_start address=0x404100
 
 //#Config:default:common
 //#LinkerScript:linker-script-segment-start-address.ld
@@ -22,6 +24,13 @@
 //#Config:unused-first:common
 //#LinkerScript:unused-first.ld
 //#NoSection:.init
+
+// The section's address is far above the location counter. The segment starts on the page after
+// the headers in the file, rather than leaving a hole the size of the gap.
+//#Config:far-above:base
+//#LinkerScript:far-above.ld
+//#ExpectSym:text_start address=0x1000100
+//#MaxFileSize:1048576
 
 // The linker script moves the location counter and then gives the first section of a load segment
 // a different, explicit address. The segment's file offset needs to be congruent, modulo the page
