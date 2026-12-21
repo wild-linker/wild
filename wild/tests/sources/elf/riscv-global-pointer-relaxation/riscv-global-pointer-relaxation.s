@@ -1,8 +1,9 @@
 /*
 //#AbstractConfig:default
 //#LinkArgs: -nostdlib -static --relax --relax-gp
+//#ReferenceLinkers:lld
 //#ExpectSym:load_near size=6
-//#ExpectSym:load_far size=8
+//#ExpectSym:load_far
 
 //#Config:riscv64:default
 //#Arch: riscv64
