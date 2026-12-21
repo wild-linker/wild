@@ -7227,7 +7227,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         // counter, e.g. `. = ALIGN(0x10000); .text 0x404000 : {...}`. Redo it for
                         // the address we're actually using.
                         file_offset =
-                            segment_alignment.align_modulo(offset, unaligned as u64) as usize;
+                            align_file_offset_to_mem(segment_alignment, offset, unaligned);
                         current_load_segment_delta =
                             Some(offset.saturating_sub(file_offset as u64));
                     }
