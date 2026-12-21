@@ -84,6 +84,11 @@ pub(crate) trait WritableRela {
     fn set_info(&mut self, symbol: u32, r_type: object::elf::RelocationType) -> Result;
 }
 
+pub(crate) trait WritableRel {
+    fn set_offset(&mut self, value: u64) -> Result;
+    fn set_info(&mut self, symbol: u32, r_type: object::elf::RelocationType) -> Result;
+}
+
 pub(crate) trait WritableRelr: Send + Sync {
     fn set_value(&mut self, value: u64) -> Result;
 }
@@ -452,6 +457,34 @@ impl WritableRela for object::elf::Rela64<LittleEndian> {
     }
     fn set_info(&mut self, symbol: u32, r_type: object::elf::RelocationType) -> Result {
         self.set_r_info(LittleEndian, false, symbol, r_type);
+        Ok(())
+    }
+}
+
+impl WritableRel for object::elf::Rel32<LittleEndian> {
+    fn set_offset(&mut self, value: u64) -> Result {
+        self.r_offset
+            .set(LittleEndian, narrow_u32(value, "r_offset")?);
+        Ok(())
+    }
+    fn set_info(&mut self, symbol: u32, r_type: object::elf::RelocationType) -> Result {
+        if symbol > 0x00ff_ffff {
+            bail!("relocation symbol index {symbol} does not fit in ELF32");
+        }
+        u8::try_from(r_type.0)
+            .with_context(|| format!("relocation type {r_type} does not fit in ELF32"))?;
+        self.set_r_info(LittleEndian, symbol, r_type);
+        Ok(())
+    }
+}
+
+impl WritableRel for object::elf::Rel64<LittleEndian> {
+    fn set_offset(&mut self, value: u64) -> Result {
+        self.r_offset.set(LittleEndian, value);
+        Ok(())
+    }
+    fn set_info(&mut self, symbol: u32, r_type: object::elf::RelocationType) -> Result {
+        self.set_r_info(LittleEndian, symbol, r_type);
         Ok(())
     }
 }

@@ -214,7 +214,11 @@ impl Relocation for CoffRelocation {
         self.raw.virtual_address.get(LittleEndian).into()
     }
 
-    fn addend(&self) -> i64 {
+    fn addend_at_offset<A: crate::platform::Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
         unreachable!("COFF only uses implicit addends")
     }
 }
@@ -366,7 +370,7 @@ impl Platform for Coff {
         todo!()
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: crate::platform::Arch<Platform = Self>>(
         _prelude: &mut layout::PreludeLayoutState<'data, Self>,
         common: &mut layout::CommonGroupState<'data, Self>,
         resources: &layout::GraphResources<'data, 'scope, Self>,

@@ -34,15 +34,26 @@ impl Arch for I386 {
     }
 
     fn relaxation_byte_range(_relaxation: Relaxation<Self>) -> RelaxationByteRange {
-        todo!()
+        RelaxationByteRange {
+            offset_shift: 0,
+            num_bytes: 0,
+        }
     }
 
     fn possible_relaxations_do(
-        _r_type: Self::RType,
+        r_type: Self::RType,
         _section_kind: object::SectionKind,
-        _cb: impl FnMut(Relaxation<Self>),
+        mut cb: impl FnMut(Relaxation<Self>),
     ) {
-        todo!()
+        let mut relax = |relaxation_kind, new_r_type| {
+            cb(Relaxation {
+                relaxation_kind,
+                new_r_type: RType(new_r_type),
+                alt_r_type: None,
+            });
+        };
+
+        relax(RelaxationKind::NoOp, r_type.0);
     }
 
     fn apply_relaxation(
@@ -211,10 +222,10 @@ impl Display for RType {
 
 impl crate::arch::RelaxationKind for RelaxationKind {
     fn is_no_op(self) -> bool {
-        todo!()
+        matches!(self, RelaxationKind::NoOp)
     }
 
     fn is_replace_with_no_op(self) -> bool {
-        todo!()
+        false
     }
 }

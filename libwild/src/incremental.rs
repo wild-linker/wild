@@ -38,6 +38,7 @@
 //! - Non-mmapped output.
 //! - RELR packing. Runtime relocations use reusable slots in the existing RELA table.
 //! - Changes to non-allocated comments.
+//! - Identical code folding (`--icf=all`).
 //!
 //! Some things are done differently when incremental linking is active:
 //!

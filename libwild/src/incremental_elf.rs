@@ -13,6 +13,7 @@ use crate::arch::Architecture;
 use crate::args::RelocationModel;
 use crate::args::elf::BuildIdOption;
 use crate::args::elf::ElfArgs;
+use crate::args::elf::IcfMode;
 use crate::args::elf::Strip;
 use crate::bail;
 use crate::comdat::ObjectSectionGroups;
@@ -813,6 +814,11 @@ fn validate_incremental_args(args: &ElfArgs) -> Result {
     );
 
     ensure!(
+        args.icf == IcfMode::None,
+        "Incremental linking requires --icf=none (default)"
+    );
+
+    ensure!(
         matches!(args.build_id, BuildIdOption::None),
         "Incremental linking requires --build-id=none"
     );
@@ -1476,7 +1482,7 @@ impl<'data> PreparedObject<'data> {
             RetainedRelocations::new(
                 object,
                 index,
-                &self.sections[index.0],
+                &self.sections,
                 &self.section_resolutions,
                 &self.relocations,
             )?
@@ -1946,7 +1952,7 @@ impl<'data> ObjectReferences<'data> {
             RetainedRelocations::new(
                 object.object,
                 index,
-                &object.sections[index.0],
+                &object.sections,
                 &object.section_resolutions,
                 &object.relocations,
             )?
@@ -1972,16 +1978,16 @@ impl<'data> RetainedRelocations<'data> {
     fn new(
         object: &File<'data, Class64>,
         index: SectionIndex,
-        slot: &SectionSlot,
+        sections: &[SectionSlot],
         resolutions: &[SectionResolution],
         relocations: &object::read::elf::RelocationSections,
     ) -> Result<Self> {
-        let frame_ranges = if matches!(slot, SectionSlot::FrameData(_)) {
-            Some(crate::elf_writer::retained_frame_ranges(
-                object,
-                resolutions,
-                index,
-                relocations,
+        let frame_ranges = if matches!(sections[index.0], SectionSlot::FrameData(_)) {
+            Some(crate::elf_writer::retained_frame_ranges::<
+                Class64,
+                crate::elf_x86_64::ElfX86_64,
+            >(
+                object, sections, resolutions, index, relocations
             )?)
         } else {
             None
@@ -1997,20 +2003,21 @@ impl<'data> RetainedRelocations<'data> {
         self,
         mut process: impl FnMut(ElfCrel<Class64>) -> Result<RelocationModifier>,
     ) -> Result {
-        self.relocations.for_each(|relocation| {
-            if let Some(ranges) = &self.frame_ranges {
-                let position = ranges.partition_point(|range| range.end <= relocation.offset());
+        self.relocations
+            .for_each::<crate::elf_x86_64::ElfX86_64>(&[], |relocation| {
+                if let Some(ranges) = &self.frame_ranges {
+                    let position = ranges.partition_point(|range| range.end <= relocation.offset());
 
-                if !ranges
-                    .get(position)
-                    .is_some_and(|range| range.contains(&relocation.offset()))
-                {
-                    return Ok(RelocationModifier::Normal);
+                    if !ranges
+                        .get(position)
+                        .is_some_and(|range| range.contains(&relocation.offset()))
+                    {
+                        return Ok(RelocationModifier::Normal);
+                    }
                 }
-            }
 
-            process(relocation)
-        })
+                process(relocation)
+            })
     }
 }
 
@@ -2981,15 +2988,17 @@ impl Frames {
             }
 
             let index = SectionIndex(index);
-            let size = crate::elf_writer::retained_frame_ranges(
-                object.object,
-                &object.section_resolutions,
-                index,
-                &object.relocations,
-            )?
-            .iter()
-            .map(|range| (range.end - range.start) as usize)
-            .sum::<usize>();
+            let size =
+                crate::elf_writer::retained_frame_ranges::<Class64, crate::elf_x86_64::ElfX86_64>(
+                    object.object,
+                    &object.sections,
+                    &object.section_resolutions,
+                    index,
+                    &object.relocations,
+                )?
+                .iter()
+                .map(|range| (range.end - range.start) as usize)
+                .sum::<usize>();
 
             if size == 0 {
                 continue;

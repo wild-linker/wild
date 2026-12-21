@@ -69,6 +69,8 @@ pub struct ElfArgs {
     pub(crate) soname: Option<String>,
     pub(crate) exclude_libs: ExcludeLibs,
     pub(crate) gc_sections: bool,
+    pub(crate) icf: IcfMode,
+    pub(crate) print_icf_sections: bool,
     pub(crate) build_id: BuildIdOption,
 
     // Whether to emit errors if our input objects have undefined symbols that we can't resolve. If
@@ -150,6 +152,7 @@ pub struct ElfArgs {
     pub(crate) cet_report: CetReport,
     pub(crate) z_stack_size: Option<NonZeroU64>,
     pub(crate) z_pack_relative_relocs: bool,
+    pub(crate) z_memory_seal: bool,
     pub(crate) z_mark_plt: bool,
     pub(crate) z_unique: bool,
     pub(crate) max_page_size: Option<Alignment>,
@@ -178,6 +181,14 @@ pub struct ElfArgs {
 
     pub(crate) only_keep_debug_requested: bool,
     pub(crate) strip_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IcfMode {
+    #[default]
+    None,
+    All,
+    // TODO: `--icf=safe`
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +419,8 @@ impl Default for ElfArgs {
             // slow or slower than --gc-sections. For that reason, the latter is
             // probably a good default.
             gc_sections: true,
+            icf: IcfMode::None,
+            print_icf_sections: false,
             merge_sections: true,
             copy_relocations: CopyRelocations::Allowed,
             version_script_path: None,
@@ -478,6 +491,7 @@ impl Default for ElfArgs {
             force_bti: false,
             cet_report: CetReport::None,
             z_pack_relative_relocs: false,
+            z_memory_seal: false,
             z_mark_plt: false,
             z_unique: false,
             max_page_size: None,
@@ -907,6 +921,22 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
             Ok(())
         })
         .sub_option("lazy", "Use lazy binding (default)", |_, _| Ok(()))
+        .sub_option(
+            "memory-seal",
+            "Request sealing of all PT_LOAD segments at runtime",
+            |args, _| {
+                args.z_memory_seal = true;
+                Ok(())
+            },
+        )
+        .sub_option(
+            "nomemory-seal",
+            "Do not request memory sealing (default)",
+            |args, _| {
+                args.z_memory_seal = false;
+                Ok(())
+            },
+        )
         .sub_option(
             "mark-plt",
             "Mark x86-64 PLT entries for runtime rewriting",
@@ -1929,9 +1959,28 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
         .help("Enable identical code folding (merge duplicate functions)")
         .execute(|args, _modifier_stack, value| {
             match value {
-                "none" => {}
+                "none" => args.icf = IcfMode::None,
+                "all" => args.icf = IcfMode::All,
                 other => args.warn_unsupported(&format!("--icf={other}"))?,
             }
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("print-icf-sections")
+        .help("List identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no-print-icf-sections")
+        .help("Do not list identical sections folded by ICF")
+        .execute(|args, _modifier_stack| {
+            args.print_icf_sections = false;
             Ok(())
         });
 

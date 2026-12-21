@@ -1,0 +1,4 @@
+VER_1 { bar_global; };
+VER_2 { bar_local; };
+VER_3 { bar_v2; } VER_1 VER_2;
+VER_4 { bar_v2_1; } VER_3;

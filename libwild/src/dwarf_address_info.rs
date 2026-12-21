@@ -4,6 +4,7 @@
 use crate::elf::Elf;
 use crate::elf::ElfClass;
 use crate::elf::ElfCrel;
+use crate::elf::ElfRel;
 use crate::elf::ElfRela;
 use crate::elf::File;
 use crate::elf::SectionHeader;
@@ -107,6 +108,14 @@ fn section_data_with_relocations<C: ElfClass, A: Arch<Platform = Elf<C>>>(
 
             // Apply relocations.
             match object.relocations(index, relocations)? {
+                crate::elf::RelocationList::Rel(relocations) => {
+                    apply_section_relocations::<C, A, ElfRel<C>>(
+                        object,
+                        section_of_interest,
+                        &mut section_data,
+                        relocations.iter().copied().map(ElfRel::new),
+                    )?;
+                }
                 crate::elf::RelocationList::Rela(relocations) => {
                     apply_section_relocations::<C, A, ElfRela<C>>(
                         object,
@@ -150,7 +159,7 @@ fn apply_section_relocations<
         let mut value = symbol
             .st_value(LittleEndian)
             .into()
-            .wrapping_add(rel.addend() as u64);
+            .wrapping_add(rel.addend::<A>(section_data)? as u64);
 
         let Some(section_index) = object.symbol_section(symbol, sym_index)? else {
             // Ignore undefined symbols.

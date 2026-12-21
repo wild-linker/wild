@@ -58,6 +58,7 @@ use crate::platform::Symbol as _;
 use crate::program_segments::ProgramSegmentId;
 use crate::program_segments::ProgramSegments;
 use crate::resolution;
+use crate::resolution::IcfLeader;
 use crate::resolution::NotLoaded;
 use crate::resolution::ResolvedGroup;
 use crate::resolution::ScriptSortedSectionDetail;
@@ -165,6 +166,15 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
     let mut group_states = gc_outputs.group_states;
     let thunk_layout_builder = gc_outputs.thunk_layout_builder;
 
+    let has_icf_folded = P::icf_sections::<A>(
+        &mut group_states,
+        &symbol_db,
+        &per_symbol_flags,
+        &output_sections,
+        &merged_strings,
+        thunk_layout_builder.as_ref(),
+    )?;
+
     let epilogue_file_id = FileId::new(group_states.len() as u32, 0);
 
     let atomic_per_symbol_flags = per_symbol_flags.borrow_atomic();
@@ -221,6 +231,7 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
                 gc_outputs.must_keep_sections,
                 thunk_layout_builder,
                 symbol_info_printer,
+                has_icf_folded,
                 reserve_capacity,
             )
         },
@@ -327,6 +338,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
     must_keep_sections: OutputSectionMap<bool>,
     thunk_layout_builder: Option<ThunkLayoutBuilder>,
     mut symbol_info_printer: SymbolInfoPrinter,
+    has_icf_folded: bool,
     reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<AddressLayout<'data, P>> {
     let atomic_per_symbol_flags = per_symbol_flags.borrow_atomic();
@@ -337,12 +349,16 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         merged_strings,
         format_specific: finalise_sizes_ext,
         script_sorted_sections: &script_sorted_sections,
+        thunk_primary_part_id: thunk_layout_builder
+            .as_ref()
+            .map(ThunkLayoutBuilder::primary_function_part_id),
     };
 
-    finalise_all_sizes::<P>(
+    finalise_all_sizes::<P, A>(
         &mut group_states,
         &atomic_per_symbol_flags,
         &finalise_sizes_resources,
+        &output_sections,
     )?;
 
     let partial_link_plan =
@@ -466,17 +482,16 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
 
     P::finalise_output_section_alignments(&section_part_sizes, &mut output_sections);
 
-    let (mut section_part_layouts, mut section_layouts, mut resolved_location_counters) =
-        compute_layout_sections::<A::Platform>(
-            &group_states,
-            &section_part_sizes,
-            &output_sections,
-            &program_segments,
-            &output_order,
-            symbol_db,
-            &mut memory_regions,
-            sizeof_headers,
-        )?;
+    let mut computed = compute_layout_sections::<A::Platform>(
+        &group_states,
+        &section_part_sizes,
+        &output_sections,
+        &program_segments,
+        &output_order,
+        symbol_db,
+        &mut memory_regions,
+        sizeof_headers,
+    )?;
 
     if symbol_db.args.should_relax()
         && !symbol_db.args.should_output_partial_object()
@@ -485,8 +500,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         perform_iterative_relaxation::<A>(
             &mut group_states,
             &mut section_part_sizes,
-            &mut section_part_layouts,
-            &mut section_layouts,
+            &mut computed,
             &output_sections,
             &program_segments,
             &output_order,
@@ -494,18 +508,25 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             per_symbol_flags,
             &mut memory_regions,
             sizeof_headers,
-            &mut resolved_location_counters,
         )?;
     }
+
+    let ComputedSectionLayouts {
+        part_layouts: section_part_layouts,
+        section_layouts,
+        resolved_location_counters,
+        should_load_headers,
+    } = computed;
 
     let merged_section_layouts = merge_secondary_parts(&output_sections, &section_layouts);
 
     let Some(FileLayoutState::Prelude(internal)) =
-        &group_states.first().and_then(|g| g.files.first())
+        group_states.first_mut().and_then(|g| g.files.first_mut())
     else {
         unreachable!();
     };
-    let header_info = internal.header_info.as_ref().unwrap();
+    let header_info = internal.header_info.as_mut().unwrap();
+    header_info.should_load_headers = should_load_headers;
     let segment_layouts = compute_segment_layout::<A::Platform>(
         &section_layouts,
         &output_sections,
@@ -583,6 +604,14 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             .context("Group resolutions not filled")?;
     }
 
+    if has_icf_folded {
+        resolve_icf_folded_layouts(
+            symbol_db,
+            &mut group_layouts,
+            &mut symbol_resolutions.resolutions,
+        )?;
+    }
+
     update_dynamic_symbol_resolutions(
         &resources,
         &group_layouts,
@@ -639,6 +668,105 @@ pub(crate) struct FinaliseSizesResources<'data, 'scope, P: Platform> {
     merged_strings: &'scope OutputSectionMap<MergedStringsSection<'data>>,
     pub(crate) format_specific: &'scope P::FinaliseSizesExt<'data>,
     script_sorted_sections: &'scope [InputSortedSection],
+
+    /// The part that holds the functions that range-extension thunks are laid out relative to, if
+    /// we might need thunks.
+    thunk_primary_part_id: Option<PartId>,
+}
+
+/// Populate section and symbol resolutions for sections folded by ICF.
+fn resolve_icf_folded_layouts<'data, P: Platform>(
+    symbol_db: &SymbolDb<'data, P>,
+    group_layouts: &mut [GroupLayout<'data, P>],
+    resolutions: &mut [Option<Resolution<P>>],
+) -> Result {
+    verbose_timing_phase!("Resolve ICF folded layouts");
+
+    let leader_layout = |leader: IcfLeader| {
+        let FileLayout::Object(obj) =
+            &group_layouts[leader.file_id.group()].files[leader.file_id.file()]
+        else {
+            unreachable!("ICF leader must be in an object");
+        };
+        let index = leader.section_index.as_usize();
+        (
+            obj.section_resolutions[index],
+            obj.section_relax_deltas.get(index),
+        )
+    };
+
+    let updates = group_layouts
+        .par_iter()
+        .flat_map_iter(|group| &group.files)
+        .filter_map(|file| match file {
+            FileLayout::Object(obj) => Some(obj),
+            _ => None,
+        })
+        .map(|obj| {
+            let sections: Vec<(usize, SectionResolution)> = obj
+                .sections
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| match slot {
+                    SectionSlot::IcfFolded(leader) => Some((index, leader_layout(*leader).0)),
+                    _ => None,
+                })
+                .collect();
+
+            let mut symbols = Vec::new();
+            if !sections.is_empty() {
+                for (symbol_index, symbol) in obj.object.enumerate_symbols() {
+                    let symbol_id = obj.symbol_id_range.input_to_id(symbol_index);
+                    if symbol_db.is_canonical(symbol_id)
+                        && let Some(section_index) =
+                            obj.object.symbol_section(symbol, symbol_index)?
+                        && let SectionSlot::IcfFolded(leader) = obj.sections[section_index.0]
+                    {
+                        let (resolution, deltas) = leader_layout(leader);
+                        let address = resolution
+                            .address()
+                            .context("ICF leader section missing address")?;
+                        let offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
+                        symbols.push((symbol_id, address + opt_input_to_output(deltas, offset)));
+                    }
+                }
+            }
+
+            Ok((obj.file_id, sections, symbols))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for (file_id, sections, symbols) in updates {
+        if let FileLayout::Object(obj) = &mut group_layouts[file_id.group()].files[file_id.file()] {
+            for (index, resolution) in sections {
+                obj.section_resolutions[index] = resolution;
+            }
+        }
+        for (symbol_id, address) in symbols {
+            if let Some(resolution) = &mut resolutions[symbol_id.as_usize()] {
+                resolution.raw_value = address;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns the object and section that contain the code of a section, which is a different section
+/// if ICF folded it.
+pub(crate) fn section_after_folding<'a, 'data, P: Platform>(
+    group_states: &'a [GroupState<'data, P>],
+    obj: &'a ObjectLayoutState<'data, P>,
+    section_index: object::SectionIndex,
+) -> (&'a ObjectLayoutState<'data, P>, object::SectionIndex) {
+    if let SectionSlot::IcfFolded(leader) = obj.sections[section_index.0]
+        && let FileLayoutState::Object(leader_obj) =
+            &group_states[leader.file_id.group()].files[leader.file_id.file()]
+    {
+        (leader_obj, leader.section_index.into())
+    } else {
+        (obj, section_index)
+    }
 }
 
 /// Update resolutions for symbol redirects.
@@ -827,16 +955,17 @@ fn update_dynamic_symbol_resolutions<'data, P: Platform>(
     }
 }
 
-fn finalise_all_sizes<'data, P: Platform>(
+fn finalise_all_sizes<'data, P: Platform, A: Arch<Platform = P>>(
     group_states: &mut [GroupState<'data, P>],
     per_symbol_flags: &AtomicPerSymbolFlags,
     resources: &FinaliseSizesResources<'data, '_, P>,
+    output_sections: &OutputSections<P>,
 ) -> Result {
     verbose_timing_phase!("Finalise per-object sizes");
 
     group_states.par_iter_mut().try_for_each(|state| {
         verbose_timing_phase!("Finalise sizes for group");
-        state.finalise_sizes(per_symbol_flags, resources)
+        state.finalise_sizes::<A>(per_symbol_flags, resources, output_sections)
     })
 }
 
@@ -1434,7 +1563,7 @@ pub(crate) trait HandlerData {
 }
 
 trait SymbolRequestHandler<'data, P: Platform>: std::fmt::Display + HandlerData {
-    fn finalise_symbol_sizes(
+    fn finalise_symbol_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         symbol_flags: &AtomicPerSymbolFlags,
@@ -1454,7 +1583,7 @@ trait SymbolRequestHandler<'data, P: Platform>: std::fmt::Display + HandlerData 
 
             P::finalise_sizes_for_symbol(common, symbol_db, symbol_id, flags)?;
 
-            P::allocate_resolution(
+            P::allocate_resolution::<A>(
                 flags,
                 &mut common.mem_sizes,
                 symbol_db.output_kind,
@@ -1490,14 +1619,14 @@ pub(crate) fn export_dynamic<'data, P: Platform>(
 
 /// Computes how much to allocate for a particular resolution. This is intended for debug assertions
 /// when we're writing, to make sure that we would have allocated memory before we write.
-pub(crate) fn compute_allocations<P: Platform>(
+pub(crate) fn compute_allocations<P: Platform, A: Arch<Platform = P>>(
     resolution: &Resolution<P>,
     output_kind: OutputKind,
     args: &P::Args,
 ) -> OutputSectionPartMap<u64> {
     let mut sizes =
         OutputSectionPartMap::with_dense_size(crate::part_id::regular_part_base::<P>().as_usize());
-    P::allocate_resolution(resolution.flags, &mut sizes, output_kind, args, false);
+    P::allocate_resolution::<A>(resolution.flags, &mut sizes, output_kind, args, false);
     sizes
 }
 
@@ -1539,15 +1668,26 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
                     gc_unit,
                 )));
         } else if let Some(common_symbol) = local_symbol.as_common() {
-            let common_symbol = resources
-                .symbol_db
-                .merged_common_symbol(symbol_id, common_symbol);
-            // The size comes from the input file, can't be trusted.
-            common
-                .allocated(common_symbol.part_id)
-                .checked_add(common_symbol.size)
-                .context("The combined size of COMMON symbols is too large")?;
-            common.allocate(common_symbol.part_id, common_symbol.size);
+            // A relocation that needs nothing from the symbol (e.g. one that's been relaxed to a
+            // no-op) still requests it, so we can get here before the symbol has a resolution, or
+            // more than once. Space is only assigned to COMMON symbols that have a resolution, so
+            // that's when we allocate, and we do so only once.
+            if resources
+                .per_symbol_flags
+                .flags_for_symbol(symbol_id)
+                .has_resolution()
+                && self.allocated_common_symbols.insert(symbol_id)
+            {
+                let common_symbol = resources
+                    .symbol_db
+                    .merged_common_symbol(symbol_id, common_symbol);
+                // The size comes from the input file, can't be trusted.
+                common
+                    .allocated(common_symbol.part_id)
+                    .checked_add(common_symbol.size)
+                    .context("The combined size of COMMON symbols is too large")?;
+                common.allocate(common_symbol.part_id, common_symbol.size);
+            }
         }
 
         Ok(())
@@ -1895,6 +2035,9 @@ pub(crate) struct ObjectLayoutState<'data, P: Platform> {
 
     // Sections with erratum sequences are rare, so use a sparse map.
     pub(crate) erratum_sections: HashMap<usize, ErratumSectionInfo>,
+
+    /// COMMON symbols that we've allocated space for. These are rare, so use a sparse set.
+    allocated_common_symbols: HashSet<SymbolId>,
 }
 
 #[derive(Debug, Default)]
@@ -2107,20 +2250,13 @@ impl<'data, P: Platform> Layout<'data, P> {
         self.merged_section_layouts =
             merge_secondary_parts(&self.output_sections, &self.section_layouts);
 
-        let header_info = {
-            let header_info = &self.prelude().header_info;
-            HeaderInfo {
-                num_output_sections_with_content: header_info.num_output_sections_with_content,
-                partial_link_section_name_bytes: header_info.partial_link_section_name_bytes,
-                active_segment_ids: header_info.active_segment_ids.clone(),
-            }
-        };
+        let mut header_info = self.prelude().header_info.clone();
         self.segment_layouts = compute_segment_layout::<P>(
             &self.section_layouts,
             &self.output_sections,
             &self.output_order,
             &self.program_segments,
-            &header_info,
+            &mut header_info,
             self.args(),
             file_layout,
         )?;
@@ -2303,6 +2439,22 @@ impl<'data, P: Platform> Layout<'data, P> {
     pub(crate) fn file_layout(&self, file_id: FileId) -> &FileLayout<'data, P> {
         let group_layout = &self.group_layouts[file_id.group()];
         &group_layout.files[file_id.file()]
+    }
+
+    pub(crate) fn section_relax_deltas<'a>(
+        &'a self,
+        object: &'a ObjectLayout<'_, P>,
+        section_index: object::SectionIndex,
+    ) -> Option<&'a SectionRelaxDeltas> {
+        match object.sections[section_index.0] {
+            SectionSlot::IcfFolded(leader) => match self.file_layout(leader.file_id) {
+                FileLayout::Object(leader_obj) => leader_obj
+                    .section_relax_deltas
+                    .get(leader.section_index.as_usize()),
+                _ => None,
+            },
+            _ => object.section_relax_deltas.get(section_index.0),
+        }
     }
 
     /// Returns the base address of the global offset table. This needs to be consistent with the
@@ -2496,7 +2648,7 @@ fn compute_segment_layout<'data, P: Platform>(
     output_sections: &OutputSections<P>,
     output_order: &OutputOrder<'data>,
     program_segments: &ProgramSegments<P::ProgramSegmentDef>,
-    header_info: &HeaderInfo,
+    header_info: &mut HeaderInfo,
     args: &P::Args,
     file_layout: SegmentFileLayout,
 ) -> Result<SegmentLayouts> {
@@ -2584,6 +2736,10 @@ fn compute_segment_layout<'data, P: Platform>(
                 let section_flags = output_sections.section_flags(merge_target);
                 let section_info = output_sections.output_info(section_id);
 
+                if !header_info.should_load_headers && section_id.is_header::<P>() {
+                    continue;
+                }
+
                 if active_segments.iter().all(|s| s.is_none()) {
                     if output_order.has_custom_phdrs() || section_id.is_header::<P>() {
                         continue;
@@ -2606,6 +2762,7 @@ fn compute_segment_layout<'data, P: Platform>(
                         merge_target,
                         output_sections,
                         section_id,
+                        header_info.should_load_headers,
                     )?;
 
                     for opt_rec in &mut active_segments {
@@ -2659,6 +2816,12 @@ fn compute_segment_layout<'data, P: Platform>(
     complete.sort_by_key(|r| r.segment_id);
 
     assert_eq!(complete.len(), program_segments.len());
+    if !header_info.should_load_headers {
+        header_info.active_segment_ids.retain(|&id| {
+            program_segments.is_stack_segment(id)
+                || complete[id.as_usize()].mem_start <= complete[id.as_usize()].mem_end
+        });
+    }
     let mut tls_layout = None;
 
     let mut segments = header_info
@@ -2980,13 +3143,23 @@ impl<'data, P: Platform> GroupActivationInputs<'data, P> {
             common: CommonGroupState::new(resources.output_sections),
         };
 
+        let mut all_activated = true;
+
         for file in &mut group.files {
             let r = activate::<A>(&mut group.common, file, &mut group.queue, resources, scope)
                 .with_context(|| format!("Failed to activate {file}"));
 
             if let Err(error) = r {
                 resources.report_error(error);
+                all_activated = false;
             }
+        }
+
+        // An object that failed to activate might be only partially initialised, so it isn't safe
+        // to process work for it. We skip all pending work for this group. The reported error stops
+        // the link once the graph traversal finishes.
+        if !all_activated {
+            return;
         }
 
         group.do_pending_work::<A>(resources, scope);
@@ -3049,7 +3222,7 @@ fn traverse_reference_graph<'data, A: Arch>(
         unreachable!("Prelude must be first");
     };
 
-    <A::Platform as Platform>::pre_finalise_sizes_prelude(
+    <A::Platform as Platform>::pre_finalise_sizes_prelude::<A>(
         prelude,
         &mut prelude_group.common,
         &resources,
@@ -3137,13 +3310,19 @@ impl<'data, P: Platform> GroupState<'data, P> {
         }
     }
 
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         for file_state in &mut self.files {
-            file_state.finalise_sizes(&mut self.common, per_symbol_flags, resources)?;
+            file_state.finalise_sizes::<A>(
+                &mut self.common,
+                per_symbol_flags,
+                resources,
+                output_sections,
+            )?;
         }
 
         self.common.validate_sizes()?;
@@ -3355,38 +3534,39 @@ impl<'data, P: Platform> GraphResources<'data, '_, P> {
 }
 
 impl<'data, P: Platform> FileLayoutState<'data, P> {
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         match self {
             FileLayoutState::Object(s) => {
-                s.finalise_sizes(common, per_symbol_flags, resources)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_sizes::<A>(common, per_symbol_flags, resources, output_sections)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Dynamic(s) => {
-                s.finalise_sizes(common)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_sizes::<A>(common)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Prelude(s) => {
                 PreludeLayoutState::finalise_sizes(common, resources.merged_strings);
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::SyntheticSymbols(s) => {
                 s.finalise_sizes(common, per_symbol_flags, resources)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::Epilogue(s) => {
                 s.finalise_sizes(common, resources)?;
             }
             FileLayoutState::LinkerScript(s) => {
                 s.finalise_sizes(common, per_symbol_flags, resources)?;
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::StubLibrary(s) => {
-                s.finalise_symbol_sizes(common, per_symbol_flags, resources)?;
+                s.finalise_symbol_sizes::<A>(common, per_symbol_flags, resources)?;
             }
             FileLayoutState::NotLoaded(_) => {}
         }
@@ -4269,6 +4449,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                 .map_or(0, |plan| plan.section_name_bytes),
 
             active_segment_ids,
+            should_load_headers: true,
         };
 
         // Allocate space for headers based on segment and section counts.
@@ -4602,9 +4783,10 @@ pub(crate) fn check_for_undefined<A: Arch>(
         .context("Failed to get source info")?;
 
     if symbol_db.args.should_error_on_unresolved_symbols() {
-        resources.report_error(error!(
-            "Undefined symbol {symbol_name}, referenced by {}\n    {}",
-            source_info, object.input,
+        resources.report_error(crate::error::Error::undefined_symbol(
+            symbol_name.to_string(),
+            source_info,
+            object.input.to_string(),
         ));
     } else {
         resources.symbol_db.warning(format!(
@@ -4806,11 +4988,12 @@ impl<'data, P: Platform> EpilogueLayoutState<P> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct HeaderInfo {
     pub(crate) num_output_sections_with_content: u32,
     pub(crate) partial_link_section_name_bytes: u64,
     pub(crate) active_segment_ids: Vec<ProgramSegmentId>,
+    pub(crate) should_load_headers: bool,
 }
 
 /// Construct a new inactive instance, which means we don't yet load non-GC sections and only
@@ -4839,6 +5022,7 @@ fn new_object_layout_state<P: Platform>(
         owns_thunk_block: false,
         post_gc_primary_bytes: 0,
         erratum_sections: HashMap::new(),
+        allocated_common_symbols: HashSet::new(),
     })
 }
 
@@ -4950,7 +5134,7 @@ impl<'data, P: Platform<GcUnit = SectionGcUnit>> ObjectLayoutState<'data, P> {
                             && self
                                 .object
                                 .section(object::SectionIndex(i))
-                                .is_ok_and(|s| s.is_rela()))
+                                .is_ok_and(|s| s.is_rela() || s.is_rel()))
                     {
                         queue.send_gc_unit_request::<A>(
                             self.file_id,
@@ -5145,6 +5329,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 );
             }
             SectionSlot::Loaded(_)
+            | SectionSlot::IcfFolded(_)
             | SectionSlot::Sorted(_)
             | SectionSlot::PartialLinkSingleton(_)
             | SectionSlot::FrameData(..)
@@ -5216,10 +5401,8 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 is_debug_info: false,
             })
         } else {
-            common.allocate(
-                part_id,
-                section.capacity(part_id, resources.output_sections),
-            );
+            // Space for the section is allocated by `finalise_sizes`, once we know that the section
+            // is still loaded. See `allocate_loaded_sections`.
             SectionSlot::Loaded(section)
         };
 
@@ -5242,14 +5425,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                     P::gc_unit_for_section(rela_index),
                 )));
         }
-
-        if let Some(config) = A::thunk_config()
-            && resources.thunk_layout_builder.is_some()
-            && part_id == config.primary_function_part_id
-        {
-            self.post_gc_primary_bytes += section.size;
-        }
-
         let section_id = part_id.output_section_id::<P>();
 
         if section.size > 0 {
@@ -5276,10 +5451,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             if rela_part_id != crate::part_id::UNMAPPED {
                 let rela_header = self.object.section(rela_sec_idx)?;
                 let rela_section = Section::create(rela_header, self, rela_part_id)?;
-                common.allocate(
-                    rela_part_id,
-                    rela_section.capacity(rela_part_id, resources.output_sections),
-                );
                 common.store_section_attributes(
                     rela_part_id,
                     rela_header,
@@ -5322,10 +5493,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 is_debug_info: true,
             })
         } else {
-            common.allocate(
-                part_id,
-                section.capacity(part_id, resources.output_sections),
-            );
             SectionSlot::LoadedDebugInfo(section)
         };
         common.store_section_attributes(part_id, header, resources.output_sections);
@@ -5334,31 +5501,68 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         Ok(())
     }
 
-    fn finalise_sizes(
+    fn finalise_sizes<A: Arch<Platform = P>>(
         &mut self,
         common: &mut CommonGroupState<'data, P>,
         per_symbol_flags: &AtomicPerSymbolFlags,
         resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
     ) -> Result {
         if !resources.symbol_db.args.should_strip_all() {
             self.allocate_symtab_space(common, resources.symbol_db, per_symbol_flags)?;
         }
-        let output_kind = resources.symbol_db.output_kind;
-        for slot in &mut self.sections {
-            if let SectionSlot::Loaded(_) = slot {
-                P::allocate_resolution(
-                    ValueFlags::empty(),
-                    &mut common.mem_sizes,
-                    output_kind,
-                    resources.symbol_db.args,
-                    false,
-                );
-            }
-        }
+        self.allocate_loaded_sections::<A>(common, resources, output_sections);
 
         P::finalise_object_sizes(self, common);
 
         Ok(())
+    }
+
+    /// Allocates space for each of our sections that is still loaded. We do this here rather than
+    /// when each section is loaded so that anything that runs between graph traversal and size
+    /// finalisation (e.g. identical code folding) can drop a section without needing to undo an
+    /// earlier allocation.
+    fn allocate_loaded_sections<A: Arch<Platform = P>>(
+        &mut self,
+        common: &mut CommonGroupState<'data, P>,
+        resources: &FinaliseSizesResources<'data, '_, P>,
+        output_sections: &OutputSections<P>,
+    ) {
+        let symbol_db = resources.symbol_db;
+        let part_ids = &symbol_db.section_part_ids[self.section_id_range.as_usize()];
+        let mut primary_bytes = 0;
+
+        for (slot, &part_id) in self.sections.iter().zip(part_ids) {
+            match slot {
+                SectionSlot::Loaded(section) => {
+                    common.allocate(part_id, section.capacity(part_id, output_sections));
+
+                    P::allocate_resolution::<A>(
+                        ValueFlags::empty(),
+                        &mut common.mem_sizes,
+                        symbol_db.output_kind,
+                        symbol_db.args,
+                        false,
+                    );
+
+                    if Some(part_id) == resources.thunk_primary_part_id {
+                        primary_bytes += section.size;
+                    }
+                }
+                // Space for sorted sections is allocated by the epilogue.
+                SectionSlot::Sorted(sorted) => {
+                    if Some(part_id) == resources.thunk_primary_part_id {
+                        primary_bytes += sorted.section.size;
+                    }
+                }
+                SectionSlot::LoadedDebugInfo(section) => {
+                    common.allocate(part_id, section.capacity(part_id, output_sections));
+                }
+                _ => {}
+            }
+        }
+
+        self.post_gc_primary_bytes = primary_bytes;
     }
 
     fn allocate_symtab_space(
@@ -5541,20 +5745,6 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         resolutions_out.write(resolution)
     }
 
-    fn symbol_output_offset(
-        &self,
-        symbol: &P::SymtabEntry,
-        section_index: object::SectionIndex,
-    ) -> Result<u64> {
-        let input_offset = self
-            .object
-            .symbol_offset_in_section(symbol, section_index)?;
-        Ok(opt_input_to_output(
-            self.section_relax_deltas.get(section_index.0),
-            input_offset,
-        ))
-    }
-
     fn create_symbol_resolution<'scope>(
         &self,
         resources: &FinaliseLayoutResources<'scope, 'data, P>,
@@ -5587,7 +5777,11 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 address
             }
             ObjectSymbolValue::UnloadedSection(section_index) => {
-                if let Some(value) = get_merged_string_output_address::<P>(
+                if matches!(self.sections[section_index.0], SectionSlot::IcfFolded(_)) {
+                    // Actual value is populated by resolve_icf_folded_layouts once all leaders
+                    // have their final addresses.
+                    0
+                } else if let Some(value) = get_merged_string_output_address::<P>(
                     local_symbol_index,
                     0,
                     self.object,
@@ -6135,8 +6329,7 @@ pub(crate) fn compute_input_section_positions<'data, P: Platform>(
         .collect()
 }
 
-/// Compute the output address of every loaded input section and every symbol in a single parallel
-/// pass over groups.
+/// Compute the output address of every loaded input section and every symbol.
 fn compute_section_and_symbol_addresses<'data, P: Platform>(
     group_states: &[GroupState<'data, P>],
     section_part_layouts: &OutputSectionPartMap<OutputRecordLayout>,
@@ -6146,75 +6339,74 @@ fn compute_section_and_symbol_addresses<'data, P: Platform>(
 ) -> (InputSectionPositions, SymbolOutputInfos) {
     verbose_timing_phase!("Compute section and symbol addresses");
     let mem_offsets: OutputSectionPartMap<u64> = starting_memory_offsets(section_part_layouts);
-    let starting_offsets = compute_start_offsets_by_group(group_states, mem_offsets);
+    let section_positions =
+        compute_input_section_positions(group_states, mem_offsets, symbol_db, output_sections);
 
     let mut addresses = std::mem::take(address_buf);
     addresses.clear();
     addresses.resize(symbol_db.num_symbols(), SYMBOL_ADDRESS_UNRESOLVED);
 
-    let section_positions = {
-        let shards = split_symbol_addresses_by_group(&mut addresses, symbol_db, group_states.len());
-
-        group_states
-            .par_iter()
-            .zip(shards.into_par_iter())
-            .enumerate()
-            .map(|(group_idx, (group, (range_start, shard)))| {
-                verbose_timing_phase!("Compute addresses for group");
-                let mut offsets = starting_offsets[group_idx].clone();
-
-                group
-                    .files
-                    .iter()
-                    .map(|file| match file {
-                        FileLayoutState::Object(obj) => {
-                            let positions = compute_object_section_positions(
-                                obj,
-                                &mut offsets,
-                                symbol_db,
-                                output_sections,
-                            );
-
-                            // While we have the section addresses, also resolve symbol
-                            // output addresses for this file's canonical definitions.
-                            for sym_offset in 0..obj.symbol_id_range.len() {
-                                let sym_id = obj
-                                    .symbol_id_range
-                                    .input_to_id(object::SymbolIndex(sym_offset));
-                                if symbol_db.definition(sym_id) != sym_id {
-                                    continue;
-                                }
-                                if let Some(addr) =
-                                    canonical_symbol_output_address(obj, sym_id, &positions)
-                                {
-                                    shard[sym_id.as_usize() - range_start] = addr;
-                                }
-                            }
-
-                            positions
-                        }
-                        _ => vec![],
-                    })
-                    .collect()
-            })
-            .collect()
-    };
+    let shards = split_symbol_addresses_by_group(&mut addresses, symbol_db, group_states.len());
+    group_states
+        .par_iter()
+        .zip(shards.into_par_iter())
+        .for_each(|(group, (range_start, shard))| {
+            verbose_timing_phase!("Compute addresses for group");
+            for file in &group.files {
+                let FileLayoutState::Object(obj) = file else {
+                    continue;
+                };
+                for sym_offset in 0..obj.symbol_id_range.len() {
+                    let sym_id = obj
+                        .symbol_id_range
+                        .input_to_id(object::SymbolIndex(sym_offset));
+                    if symbol_db.definition(sym_id) == sym_id
+                        && let Some(addr) = canonical_symbol_output_address(
+                            group_states,
+                            obj,
+                            sym_id,
+                            &section_positions,
+                        )
+                    {
+                        shard[sym_id.as_usize() - range_start] = addr;
+                    }
+                }
+            }
+        });
 
     (section_positions, SymbolOutputInfos { addresses })
 }
 
-fn canonical_symbol_output_address<P: Platform>(
-    obj: &ObjectLayoutState<P>,
+/// Returns the position of the section that contains the code of a symbol, if it has one, and the
+/// output offset of the symbol in that section.
+fn symbol_output_position<'data, P: Platform>(
+    group_states: &[GroupState<'data, P>],
+    obj: &ObjectLayoutState<'data, P>,
+    symbol: &P::SymtabEntry,
+    section_index: object::SectionIndex,
+    section_positions: &InputSectionPositions,
+) -> Result<(Option<InputSectionPosition>, u64)> {
+    let input_offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
+    let (obj, section_index) = section_after_folding(group_states, obj, section_index);
+    let position = section_positions[obj.file_id.group()][obj.file_id.file()][section_index.0];
+    let output_offset =
+        opt_input_to_output(obj.section_relax_deltas.get(section_index.0), input_offset);
+    Ok((position, output_offset))
+}
+
+fn canonical_symbol_output_address<'data, P: Platform>(
+    group_states: &[GroupState<'data, P>],
+    obj: &ObjectLayoutState<'data, P>,
     canonical_id: SymbolId,
-    positions: &[Option<InputSectionPosition>],
+    section_positions: &InputSectionPositions,
 ) -> Option<u64> {
     let local = canonical_id.to_input(obj.symbol_id_range);
     let sym = obj.object.symbol(local).ok()?;
     match obj.object.symbol_section(sym, local) {
         Ok(Some(section)) => {
-            let sec_addr = positions.get(section.0).copied().flatten()?;
-            let output_offset = obj.symbol_output_offset(sym, section).ok()?;
-            Some(sec_addr.address + output_offset)
+            let (position, output_offset) =
+                symbol_output_position(group_states, obj, sym, section, section_positions).ok()?;
+            Some(position?.address + output_offset)
         }
         Ok(None) if sym.is_absolute() => Some(sym.value()),
         _ => None,
@@ -6299,13 +6491,9 @@ fn compute_selected_symbol_addresses<'data, P: Platform>(
                 let Some(FileLayoutState::Object(obj)) = group.files.get(file_id.file()) else {
                     continue;
                 };
-                let Some(positions) = section_positions
-                    .get(file_id.group())
-                    .and_then(|files| files.get(file_id.file()))
-                else {
-                    continue;
-                };
-                if let Some(addr) = canonical_symbol_output_address(obj, sym_id, positions) {
+                if let Some(addr) =
+                    canonical_symbol_output_address(group_states, obj, sym_id, &section_positions)
+                {
                     debug_assert!(sym_id.as_usize() >= range_start);
                     let idx = sym_id.as_usize() - range_start;
                     shard[idx] = addr;
@@ -6375,12 +6563,12 @@ fn split_ordered_symbol_ranges<'a>(
 }
 
 pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
+    group_states: &[GroupState<'data, P>],
     canonical_id: SymbolId,
     obj: &ObjectLayoutState<'data, P>,
     section_positions: &InputSectionPositions,
     symbol_db: &SymbolDb<'data, P>,
 ) -> Result<SymbolValue> {
-    let file_id = symbol_db.file_id_for_symbol(canonical_id);
     let local_index = canonical_id.to_input(obj.symbol_id_range);
     let symbol = obj.object.symbol(local_index)?;
     let Some(section_index) = obj.object.symbol_section(symbol, local_index)? else {
@@ -6393,12 +6581,8 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
         );
     };
 
-    let section_position = section_positions
-        .get(file_id.group())
-        .and_then(|group| group.get(file_id.file()))
-        .and_then(|file| file.get(section_index.0))
-        .copied()
-        .flatten();
+    let (section_position, output_offset) =
+        symbol_output_position(group_states, obj, symbol, section_index, section_positions)?;
 
     let Some(section_position) = section_position else {
         if matches!(
@@ -6416,7 +6600,6 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
         );
     };
 
-    let output_offset = obj.symbol_output_offset(symbol, section_index)?;
     Ok(SymbolValue::PartRelative {
         part_id: section_position.part_id,
         offset: section_position.address + output_offset,
@@ -6444,7 +6627,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
     prev_rescan: Option<&RescanSections>,
     output_sections: &OutputSections<'data, A::Platform>,
     address_buf: &mut Vec<u64>,
-) -> (u64, RescanCandidates) {
+) -> Result<(u64, RescanCandidates)> {
     verbose_timing_phase!("Relaxation scan pass");
 
     let (section_addresses, symbol_infos) = if let Some(rescan) = prev_rescan {
@@ -6564,6 +6747,30 @@ fn relaxation_scan_pass<'data, A: Arch>(
                         let new_total_deleted: u64 =
                             raw_deltas.iter().map(|(_, b)| u64::from(*b)).sum();
 
+                        if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
+                            existing.merge_additional(raw_deltas);
+                        } else {
+                            obj.section_relax_deltas
+                                .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
+                        }
+
+                        // Check before shrinking the section, whose size could otherwise underflow.
+                        if let Some(bad) = obj
+                            .section_relax_deltas
+                            .get(sec_idx)
+                            .and_then(|d| d.find_invalid(section_bytes.len() as u64))
+                        {
+                            bail!(
+                                "Invalid relaxation relocations in section `{}` of {}: deleting \
+                                 {} bytes at offset {:#x} would overlap another deletion or pass \
+                                 the end of the section",
+                                obj.object.section_display_name(section_index),
+                                obj.input,
+                                bad.bytes_deleted,
+                                bad.input_offset,
+                            );
+                        }
+
                         if let SectionSlot::Loaded(sec) = &mut obj.sections[sec_idx] {
                             let part_id = symbol_db.section_part_ids
                                 [obj.section_id_range.start().as_usize() + sec_idx];
@@ -6580,21 +6787,14 @@ fn relaxation_scan_pass<'data, A: Arch>(
                                 *reductions.get_mut(part_id) += capacity_reduction;
                             }
                         }
-
-                        if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
-                            existing.merge_additional(raw_deltas);
-                        } else {
-                            obj.section_relax_deltas
-                                .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
-                        }
                     }
 
                     file_rescans.push(next_rescan);
                 }
 
-                (reductions, file_rescans)
+                Ok((reductions, file_rescans))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
     let mut total_deleted = 0u64;
     let mut next_rescan_candidates: RescanCandidates = Vec::with_capacity(group_results.len());
@@ -6611,14 +6811,13 @@ fn relaxation_scan_pass<'data, A: Arch>(
     // Give the allocation back so the next relaxation pass can reuse it.
     *address_buf = symbol_infos.addresses;
 
-    (total_deleted, next_rescan_candidates)
+    Ok((total_deleted, next_rescan_candidates))
 }
 
 fn perform_iterative_relaxation<'data, A: Arch>(
     group_states: &mut [GroupState<'data, A::Platform>],
     section_part_sizes: &mut OutputSectionPartMap<u64>,
-    section_part_layouts: &mut OutputSectionPartMap<OutputRecordLayout>,
-    section_layouts: &mut OutputSectionMap<OutputRecordLayout>,
+    computed: &mut ComputedSectionLayouts,
     output_sections: &OutputSections<'data, A::Platform>,
     program_segments: &ProgramSegments<<A::Platform as Platform>::ProgramSegmentDef>,
     output_order: &OutputOrder<'data>,
@@ -6626,7 +6825,6 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     per_symbol_flags: &PerSymbolFlags,
     memory_regions: &mut HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
-    resolved_location_counters: &mut Vec<ResolvedLocationCounter>,
 ) -> Result {
     verbose_timing_phase!("Iterative relaxation");
 
@@ -6644,14 +6842,14 @@ fn perform_iterative_relaxation<'data, A: Arch>(
 
         let (deleted, next_candidates) = relaxation_scan_pass::<A>(
             group_states,
-            section_part_layouts,
+            &computed.part_layouts,
             symbol_db,
             per_symbol_flags,
             section_part_sizes,
             rescan_sections.as_ref(),
             output_sections,
             &mut address_buf,
-        );
+        )?;
 
         if deleted == 0 {
             break;
@@ -6678,11 +6876,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
                 .collect(),
         );
 
-        (
-            *section_part_layouts,
-            *section_layouts,
-            *resolved_location_counters,
-        ) = compute_layout_sections::<A::Platform>(
+        *computed = compute_layout_sections::<A::Platform>(
             group_states,
             section_part_sizes,
             output_sections,
@@ -6696,6 +6890,13 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     Ok(())
 }
 
+struct ComputedSectionLayouts {
+    part_layouts: OutputSectionPartMap<OutputRecordLayout>,
+    section_layouts: OutputSectionMap<OutputRecordLayout>,
+    resolved_location_counters: Vec<ResolvedLocationCounter>,
+    should_load_headers: bool,
+}
+
 fn compute_layout_sections<'data, P: Platform>(
     group_states: &[GroupState<'data, P>],
     sizes: &OutputSectionPartMap<u64>,
@@ -6705,11 +6906,7 @@ fn compute_layout_sections<'data, P: Platform>(
     symbol_db: &SymbolDb<'data, P>,
     memory_regions: &mut HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
-) -> Result<(
-    OutputSectionPartMap<OutputRecordLayout>,
-    OutputSectionMap<OutputRecordLayout>,
-    Vec<ResolvedLocationCounter>,
-)> {
+) -> Result<ComputedSectionLayouts> {
     let args = symbol_db.args;
     let segment_alignments = compute_segment_alignments::<P>(
         sizes,
@@ -6789,8 +6986,10 @@ fn compute_layout_sections<'data, P: Platform>(
         )?;
     }
     let alignment = args.loadable_segment_alignment().value();
+    let custom_layout_without_phdrs =
+        output_order.has_custom_layout() && !output_order.has_custom_phdrs();
 
-    if (output_order.custom_phdrs_include_headers() || !output_order.has_custom_phdrs())
+    if output_order.custom_phdrs_include_headers()
         && has_custom_base_address
         && base_address < sizeof_headers
     {
@@ -6798,9 +6997,13 @@ fn compute_layout_sections<'data, P: Platform>(
             "base address ({base_address:#x}) is less than the size of headers ({sizeof_headers:#x})"
         );
     }
-    let mut mem_offset = base_address;
-    let header_start_mem_offset = if output_order.custom_phdrs_include_headers()
-        || has_custom_base_address
+    let mut mem_offset = if custom_layout_without_phdrs && has_custom_base_address {
+        0
+    } else {
+        base_address
+    };
+    let header_start_mem_offset = if !custom_layout_without_phdrs
+        && (output_order.custom_phdrs_include_headers() || has_custom_base_address)
     {
         let offset_in_page = mem_offset % alignment;
         if offset_in_page >= sizeof_headers {
@@ -6815,6 +7018,8 @@ fn compute_layout_sections<'data, P: Platform>(
     } else {
         None
     };
+    let mut headers_segment_active = custom_layout_without_phdrs;
+    let mut min_alloc_vaddr_and_file: Option<(u64, u64)> = None;
     let mut lma_offset = mem_offset;
     let mut nonalloc_mem_offsets: OutputSectionMap<u64> =
         OutputSectionMap::with_size(output_sections.num_sections());
@@ -6910,7 +7115,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         mem_offset = addr;
                         lma_offset = mem_offset;
                         file_offset =
-                            segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
+                            align_file_offset_to_mem(segment_alignment, mem_offset, file_offset);
                     } else {
                         let segment_def = *program_segments.segment_def(segment_id);
                         P::align_load_segment_start(
@@ -6934,6 +7139,7 @@ fn compute_layout_sections<'data, P: Platform>(
                 if program_segments.is_load_segment(segment_id) {
                     current_load_segment_alignment = None;
                     current_load_segment_delta = None;
+                    headers_segment_active = false;
                 }
             }
             OrderEvent::Section(section_id) => {
@@ -7000,7 +7206,7 @@ fn compute_layout_sections<'data, P: Platform>(
                             );
                         }
                     }
-                    if !is_top_level {
+                    if !is_top_level && !headers_segment_active {
                         let merge_target = output_sections.primary_output_section(section_id);
                         let section_flags = output_sections.section_flags(merge_target);
                         if section_flags.is_alloc()
@@ -7017,14 +7223,19 @@ fn compute_layout_sections<'data, P: Platform>(
                     mem_offset = offset;
                 } else if let Some(region) = region {
                     mem_offset = region.origin + region.used;
-                    if current_region != section_info.region_name && is_alloc {
-                        let segment_alignment = current_load_segment_alignment
-                            .unwrap_or_else(|| args.loadable_segment_alignment());
-                        file_offset =
-                            segment_alignment.align_modulo(mem_offset, file_offset as u64) as usize;
-                        current_load_segment_delta =
-                            Some(mem_offset.saturating_sub(file_offset as u64));
-                    }
+                }
+                if is_alloc
+                    && !section_id.is_header::<P>()
+                    && (headers_segment_active
+                        || (region.is_some() && current_region != section_info.region_name))
+                {
+                    let segment_alignment = current_load_segment_alignment
+                        .unwrap_or_else(|| args.loadable_segment_alignment());
+                    file_offset =
+                        align_file_offset_to_mem(segment_alignment, mem_offset, file_offset);
+                    current_load_segment_delta =
+                        Some(mem_offset.saturating_sub(file_offset as u64));
+                    headers_segment_active = false;
                 }
                 current_region = section_info.region_name;
 
@@ -7190,6 +7401,17 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     region.used = mem_offset - region.origin;
                 }
+
+                if custom_layout_without_phdrs && !section_id.is_header::<P>() && is_alloc {
+                    let sec_layout = section_layouts.get(section_id);
+                    if sec_layout.mem_size > 0
+                        && min_alloc_vaddr_and_file
+                            .is_none_or(|(min_vaddr, _)| sec_layout.mem_offset < min_vaddr)
+                    {
+                        min_alloc_vaddr_and_file =
+                            Some((sec_layout.mem_offset, sec_layout.file_offset as u64));
+                    }
+                }
             }
         }
     }
@@ -7205,9 +7427,67 @@ fn compute_layout_sections<'data, P: Platform>(
         );
     }
 
+    let should_load_headers = if custom_layout_without_phdrs {
+        let header_vaddr = min_alloc_vaddr_and_file.and_then(|(min_vaddr, min_file_offset)| {
+            let offset_in_page = min_vaddr % alignment;
+            (offset_in_page >= sizeof_headers && min_file_offset == offset_in_page)
+                .then_some(min_vaddr - offset_in_page)
+        });
+        let mapped = header_vaddr.is_some();
+        let vaddr = header_vaddr.unwrap_or(0);
+        set_header_mem_offset::<P>(
+            crate::output_section_id::FILE_HEADER,
+            vaddr,
+            &mut records_out,
+            &mut section_layouts,
+        );
+        for &header_sec in P::CUSTOM_PHDR_EXCLUDED_SECTION_IDS {
+            let offset = vaddr + section_layouts.get(header_sec).file_offset as u64;
+            set_header_mem_offset::<P>(header_sec, offset, &mut records_out, &mut section_layouts);
+        }
+        mapped
+    } else {
+        true
+    };
+
     validate_all_non_empty_sections_emitted(sizes, output_sections, output_order)?;
 
-    Ok((records_out, section_layouts, resolved_lc))
+    Ok(ComputedSectionLayouts {
+        part_layouts: records_out,
+        section_layouts,
+        resolved_location_counters: resolved_lc,
+        should_load_headers,
+    })
+}
+
+fn align_file_offset_to_mem(
+    segment_alignment: Alignment,
+    mem_offset: u64,
+    file_offset: usize,
+) -> usize {
+    let mask = segment_alignment.mask();
+    let file_offset_u64 = file_offset as u64;
+    let aligned = (file_offset_u64 & !mask) | (mem_offset & mask);
+    if aligned >= file_offset_u64 {
+        aligned as usize
+    } else {
+        (aligned + segment_alignment.value()) as usize
+    }
+}
+
+fn set_header_mem_offset<P: Platform>(
+    section_id: OutputSectionId,
+    mem_offset: u64,
+    records_out: &mut OutputSectionPartMap<OutputRecordLayout>,
+    section_layouts: &mut OutputSectionMap<OutputRecordLayout>,
+) {
+    let sec = section_layouts.get_mut(section_id);
+    sec.mem_offset = mem_offset;
+    sec.lma_offset = mem_offset;
+    let part_id = section_id.part_id_range::<P>().start;
+    let part = records_out.get_mut(part_id);
+    part.mem_offset = mem_offset;
+    part.lma_offset = mem_offset;
 }
 
 /// Checks if we've allocated space to any sections which aren't listed in our output ordering.
@@ -7369,8 +7649,11 @@ impl<'data, P: Platform> DynamicLayoutState<'data, P> {
         Ok(())
     }
 
-    fn finalise_sizes(&mut self, common: &mut CommonGroupState<'data, P>) -> Result {
-        P::finalise_sizes_dynamic(self, common)?;
+    fn finalise_sizes<A: Arch<Platform = P>>(
+        &mut self,
+        common: &mut CommonGroupState<'data, P>,
+    ) -> Result {
+        P::finalise_sizes_dynamic::<A>(self, common)?;
 
         self.object.finalise_sizes_dynamic(
             self.lib_name,
@@ -7592,7 +7875,11 @@ fn test_no_disallowed_overlaps() {
     let symbol_db =
         crate::symbol_db::SymbolDb::<Elf64>::new(&args, output_kind, &auxiliary, &herd).unwrap();
 
-    let (_, section_layouts, _) = compute_layout_sections::<Elf64>(
+    let ComputedSectionLayouts {
+        section_layouts,
+        should_load_headers,
+        ..
+    } = compute_layout_sections::<Elf64>(
         &[],
         &section_part_sizes,
         &output_sections,
@@ -7641,12 +7928,13 @@ fn test_no_disallowed_overlaps() {
         last_section_id = section_id;
     }
 
-    let header_info = HeaderInfo {
+    let mut header_info = HeaderInfo {
         num_output_sections_with_content: 0,
         partial_link_section_name_bytes: 0,
         active_segment_ids: (0..program_segments.len())
             .map(ProgramSegmentId::new)
             .collect(),
+        should_load_headers,
     };
 
     let mut section_index = 0;
@@ -7666,7 +7954,7 @@ fn test_no_disallowed_overlaps() {
         &output_sections,
         &output_order,
         &program_segments,
-        &header_info,
+        &mut header_info,
         &args,
         SegmentFileLayout::FromSections,
     )

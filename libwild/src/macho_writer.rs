@@ -98,6 +98,7 @@ use object::macho::CS_LINKER_SIGNED;
 use object::macho::CS_SUPPORTSEXECSEG;
 use object::macho::CSSLOT_CODEDIRECTORY;
 use object::macho::DYLD_CHAINED_IMPORT;
+use object::macho::DYLD_CHAINED_IMPORT_ADDEND;
 use object::macho::DYLD_CHAINED_PTR_64_OFFSET;
 use object::macho::DYLD_CHAINED_PTR_START_NONE;
 use object::macho::LC_BUILD_VERSION;
@@ -554,18 +555,8 @@ fn write_chained_fixups(layout: &MachOLayout<'_>, out: &mut [u8]) -> Result {
                 }
                 FixupKind::Bind {
                     ordinal,
-                    relocation_base,
-                } => {
-                    // Relocations have already written S + A.
-                    let addend = match relocation_base {
-                        Some(base) => {
-                            u64::from_le_bytes(out[file_offset..file_offset + 8].try_into()?)
-                                .wrapping_sub(base)
-                        }
-                        None => 0,
-                    };
-                    write_bind_encoding(ordinal, addend, next)?
-                }
+                    inline_addend,
+                } => write_bind_encoding(ordinal, inline_addend, next),
             };
             out[file_offset..file_offset + encoding.len()].copy_from_slice(&encoding);
         }
@@ -578,7 +569,7 @@ fn write_chained_fixups(layout: &MachOLayout<'_>, out: &mut [u8]) -> Result {
     Ok(())
 }
 
-fn write_bind_encoding(ordinal: u64, addend: u64, next: u64) -> Result<[u8; 8]> {
+fn write_bind_encoding(ordinal: u64, addend: u8, next: u64) -> [u8; 8] {
     /* DYLD_CHAINED_PTR_64/DYLD_CHAINED_PTR_64_OFFSET format:
     uint64_t dyld_chained_ptr_64_bind:
       ordinal: 24
@@ -587,13 +578,9 @@ fn write_bind_encoding(ordinal: u64, addend: u64, next: u64) -> Result<[u8; 8]> 
       next: 12 // 4-byte stride
       bind: 1 // == 1
     */
-    ensure!(
-        u8::try_from(addend).is_ok(),
-        "Bind addend cannot be encoded inline: {addend:#x}"
-    );
     let bind = 1u64 << 63;
     let next = next << 51;
-    Ok((bind | next | (addend << 24) | ordinal).to_le_bytes())
+    (bind | next | (u64::from(addend) << 24) | ordinal).to_le_bytes()
 }
 
 fn write_rebase_encoding(target: u64, next: u64) -> Result<[u8; 8]> {
@@ -1315,6 +1302,7 @@ fn write_code_signature_command(layout: &MachOLayout, command: &mut CodeSignatur
 fn write_chained_fixup_table(layout: &MachOLayout, chained_fixup_table: &mut [u8]) -> Result {
     let allocated_bytes = chained_fixup_table.len();
     let symbols = &layout.format_specific.imported_symbols;
+    let imports_with_addend = &layout.format_specific.imports_with_addend;
     let active_segments = &layout.segment_layouts.segments;
 
     // Executables have a separately emitted __PAGEZERO segment.
@@ -1327,7 +1315,14 @@ fn write_chained_fixup_table(layout: &MachOLayout, chained_fixup_table: &mut [u8
         "unexpected number of active segments"
     );
     let starts_in_image_len = size_of::<u32>() * (segment_count + 1);
-    let imports_len = size_of::<u32>() * symbols.len();
+    let imports_count = symbols.len() + imports_with_addend.len();
+    // DYLD_CHAINED_IMPORT_ADDEND entries have an extra i32 for the addend.
+    let (imports_format, words_per_import) = if imports_with_addend.is_empty() {
+        (DYLD_CHAINED_IMPORT, 1)
+    } else {
+        (DYLD_CHAINED_IMPORT_ADDEND, 2)
+    };
+    let import_words = imports_count * words_per_import;
     let starts_offset = size_of::<ChainedFixupsHeader>();
 
     let (header, rest) = from_bytes_mut::<ChainedFixupsHeader>(chained_fixup_table)
@@ -1342,8 +1337,8 @@ fn write_chained_fixup_table(layout: &MachOLayout, chained_fixup_table: &mut [u8
     //    we know how many DyldChainedStartsInSegment entries have been emitted
     header.fixups_version.set(LE, 0);
     header.starts_offset.set(LE, starts_offset as u32);
-    header.imports_count.set(LE, symbols.len() as u32);
-    header.imports_format.set(LE, DYLD_CHAINED_IMPORT);
+    header.imports_count.set(LE, imports_count as u32);
+    header.imports_format.set(LE, imports_format);
     header.symbols_format.set(LE, 0);
 
     // 2) fill up dyld_chained_starts_in_image, which is `seg_count` (u32) followed by
@@ -1420,11 +1415,11 @@ fn write_chained_fixup_table(layout: &MachOLayout, chained_fixup_table: &mut [u8
     }
 
     let imports_offset = starts_offset + starts_in_segment_offset;
-    let symbols_offset = imports_offset + imports_len;
+    let symbols_offset = imports_offset + size_of::<u32>() * import_words;
     header.imports_offset.set(LE, imports_offset as u32);
     header.symbols_offset.set(LE, symbols_offset as u32);
 
-    let (imports, string_pool) = slice_from_bytes_mut::<U32<Endianness>>(rest, symbols.len())
+    let (imports, string_pool) = slice_from_bytes_mut::<U32<Endianness>>(rest, import_words)
         .ok()
         .context("Invalid chained fixups imports allocation")?;
 
@@ -1464,10 +1459,25 @@ fn write_chained_fixup_table(layout: &MachOLayout, chained_fixup_table: &mut [u8
         let lib_ordinal = dynamic.ordinal.get();
 
         // TODO: support weak import handling
-        imports[i].set(
-            Endianness::Little,
+        let import = &mut imports[i * words_per_import..][..words_per_import];
+        import.fill(U32::new(LE, 0));
+        import[0].set(
+            LE,
             u32::from(lib_ordinal) | ((symbol_offsets[i] as u32) << 9),
         );
+    }
+
+    // Emit an extra `dyld_chained_import_addend` for each large addend. The library ordinal and
+    // name are the same as for the symbol's import without an addend.
+    for (i, import) in imports_with_addend.iter().enumerate() {
+        let symbol_index = sorted_symbols
+            .iter()
+            .position(|symbol| symbol.symbol_id == import.symbol_id)
+            .context("Missing import for symbol with bind addend")?;
+        let symbol_import = imports[symbol_index * words_per_import];
+        let word_index = (sorted_symbols.len() + i) * words_per_import;
+        imports[word_index] = symbol_import;
+        imports[word_index + 1].set(LE, import.addend as u32);
     }
 
     // Pad a couple of bytes (related to the MAX_SEGMENT_COUNT).

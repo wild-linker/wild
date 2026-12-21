@@ -7,6 +7,7 @@ use crate::args::RelocationModel;
 use crate::args::elf::BuildIdOption;
 use crate::args::elf::CetReport;
 use crate::args::elf::ElfArgs;
+use crate::args::elf::IcfMode;
 use crate::args::elf::RwxSegmentReport;
 use crate::args::elf::TextRelocationMode;
 use crate::bail;
@@ -101,6 +102,7 @@ use crate::writable_elf::WritableDynamicEntry;
 use crate::writable_elf::WritableFileHeader;
 use crate::writable_elf::WritableNoteHeader;
 use crate::writable_elf::WritableProgramHeader;
+use crate::writable_elf::WritableRel;
 use crate::writable_elf::WritableRela;
 use crate::writable_elf::WritableRelr;
 use crate::writable_elf::WritableSectionHeader;
@@ -252,6 +254,7 @@ pub(crate) trait ElfClass: Copy + Default + Send + Sync + std::fmt::Debug + 'sta
             SectionHeader: platform::SectionHeader + WritableSectionHeader,
             Sym: ElfSymbol<Class = Self>,
             Dyn: WritableDynamicEntry + Send + Sync,
+            Rel: WritableRel + Send + Sync + Copy + 'static,
             Rela: WritableRela + Send + Sync + Copy + 'static,
         > + WritableFileHeader;
 
@@ -263,6 +266,7 @@ pub(crate) trait ElfClass: Copy + Default + Send + Sync + std::fmt::Debug + 'sta
         exponent: Self::ADDRESS_SIZE.trailing_zeros() as u8,
     };
     const GOT_ENTRY_SIZE: u64 = Self::ADDRESS_SIZE;
+    const REL_ENTRY_SIZE: u64 = size_of::<Rel<Self>>() as u64;
     const RELA_ENTRY_SIZE: u64 = size_of::<Rela<Self>>() as u64;
     const RELR_ENTRY_SIZE: u64 = size_of::<Relr<Self>>() as u64;
     const SYMTAB_ENTRY_SIZE: u64 = size_of::<SymtabEntry<Self>>() as u64;
@@ -326,6 +330,7 @@ pub(crate) type DynamicEntry<C> = <FileHeader<C> as object::read::elf::FileHeade
 pub(crate) type CompressionHeaderEntry<C> =
     <FileHeader<C> as object::read::elf::FileHeader>::CompressionHeader;
 pub(crate) type Rela<C> = <FileHeader<C> as object::read::elf::FileHeader>::Rela;
+pub(crate) type Rel<C> = <FileHeader<C> as object::read::elf::FileHeader>::Rel;
 pub(crate) type Relr<C> = <FileHeader<C> as object::read::elf::FileHeader>::Relr;
 pub(crate) type NoteHeader<C> = <FileHeader<C> as object::read::elf::FileHeader>::NoteHeader;
 pub(crate) type FileHeader64 = FileHeader<Class64>;
@@ -361,6 +366,7 @@ enum SinglePartSectionId {
     GotRelr,
     PltGot,
     RelaPlt,
+    RelPlt,
     EhFrameHdr,
     EhFrame,
     Sframe,
@@ -379,6 +385,8 @@ enum SinglePartSectionId {
     SymtabGlobal,
     RelaDynRelative,
     RelaDynGeneral,
+    RelDynRelative,
+    RelDynGeneral,
     RiscvAttributes,
     RelroPadding,
     RelrDyn,
@@ -434,6 +442,7 @@ pub(crate) mod part_id {
     pub(crate) const GOT_RELR: PartId = SinglePartSectionId::GotRelr.part_id();
     pub(crate) const PLT_GOT: PartId = SinglePartSectionId::PltGot.part_id();
     pub(crate) const RELA_PLT: PartId = SinglePartSectionId::RelaPlt.part_id();
+    pub(crate) const REL_PLT: PartId = SinglePartSectionId::RelPlt.part_id();
     pub(crate) const EH_FRAME: PartId = SinglePartSectionId::EhFrame.part_id();
     pub(crate) const EH_FRAME_HDR: PartId = SinglePartSectionId::EhFrameHdr.part_id();
     pub(crate) const DYNAMIC: PartId = SinglePartSectionId::Dynamic.part_id();
@@ -451,6 +460,8 @@ pub(crate) mod part_id {
     pub(crate) const SYMTAB_GLOBAL: PartId = SinglePartSectionId::SymtabGlobal.part_id();
     pub(crate) const RELA_DYN_RELATIVE: PartId = SinglePartSectionId::RelaDynRelative.part_id();
     pub(crate) const RELA_DYN_GENERAL: PartId = SinglePartSectionId::RelaDynGeneral.part_id();
+    pub(crate) const REL_DYN_RELATIVE: PartId = SinglePartSectionId::RelDynRelative.part_id();
+    pub(crate) const REL_DYN_GENERAL: PartId = SinglePartSectionId::RelDynGeneral.part_id();
     pub(crate) const RISCV_ATTRIBUTES: PartId = SinglePartSectionId::RiscvAttributes.part_id();
     pub(crate) const RELR_DYN: PartId = SinglePartSectionId::RelrDyn.part_id();
     pub(crate) const SYMTAB_SHNDX_LOCAL: PartId = SinglePartSectionId::SymtabShndxLocal.part_id();
@@ -473,6 +484,7 @@ pub(crate) mod output_section_id {
     pub(crate) const GOT_RELR: OutputSectionId = SinglePartSectionId::GotRelr.output_section_id();
     pub(crate) const PLT_GOT: OutputSectionId = SinglePartSectionId::PltGot.output_section_id();
     pub(crate) const RELA_PLT: OutputSectionId = SinglePartSectionId::RelaPlt.output_section_id();
+    pub(crate) const REL_PLT: OutputSectionId = SinglePartSectionId::RelPlt.output_section_id();
     pub(crate) const EH_FRAME: OutputSectionId = SinglePartSectionId::EhFrame.output_section_id();
     pub(crate) const EH_FRAME_HDR: OutputSectionId =
         SinglePartSectionId::EhFrameHdr.output_section_id();
@@ -501,6 +513,10 @@ pub(crate) mod output_section_id {
         SinglePartSectionId::RelaDynRelative.output_section_id();
     pub(crate) const RELA_DYN_GENERAL: OutputSectionId =
         SinglePartSectionId::RelaDynGeneral.output_section_id();
+    pub(crate) const REL_DYN_RELATIVE: OutputSectionId =
+        SinglePartSectionId::RelDynRelative.output_section_id();
+    pub(crate) const REL_DYN_GENERAL: OutputSectionId =
+        SinglePartSectionId::RelDynGeneral.output_section_id();
     pub(crate) const RISCV_ATTRIBUTES: OutputSectionId =
         SinglePartSectionId::RiscvAttributes.output_section_id();
     pub(crate) const RELRO_PADDING: OutputSectionId =
@@ -599,8 +615,12 @@ impl<C: ElfClass> Relocation for ElfRela<C> {
         object::read::elf::Rela::r_offset(&self.raw, LittleEndian).into()
     }
 
-    fn addend(&self) -> i64 {
-        object::read::elf::Rela::r_addend(&self.raw, LittleEndian).into()
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
+        Ok(object::read::elf::Rela::r_addend(&self.raw, LittleEndian).into())
     }
 }
 
@@ -635,8 +655,75 @@ impl<C: ElfClass> Relocation for ElfCrel<C> {
         self.raw.r_offset
     }
 
-    fn addend(&self) -> i64 {
-        self.raw.r_addend
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
+        Ok(self.raw.r_addend)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ElfRel<C: ElfClass> {
+    raw: Rel<C>,
+}
+
+impl<C: ElfClass> ElfRel<C> {
+    pub(crate) fn new(raw: Rel<C>) -> Self {
+        Self { raw }
+    }
+}
+
+impl<C: ElfClass> Relocation for ElfRel<C> {
+    type Sequence<'data> = RelSequence<'data, C>;
+    type Platform = Elf<C>;
+
+    fn symbol(&self) -> Option<object::SymbolIndex> {
+        object::read::elf::Rel::symbol(&self.raw, LittleEndian)
+    }
+
+    fn raw_type(&self) -> object::elf::RelocationType {
+        object::read::elf::Rel::r_type(&self.raw, LittleEndian)
+    }
+
+    fn offset(&self) -> u64 {
+        object::read::elf::Rel::r_offset(&self.raw, LittleEndian).into()
+    }
+
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        section_bytes: &[u8],
+        offset: u64,
+    ) -> Result<i64> {
+        let rel_info = A::relocation_from_raw(self.raw_type())?;
+        read_implicit_addend(section_bytes, offset as usize, rel_info.size)
+    }
+}
+
+pub(crate) fn read_implicit_addend(
+    section_bytes: &[u8],
+    offset: usize,
+    size: RelocationSize,
+) -> Result<i64> {
+    let RelocationSize::ByteSize(rel_size) = size else {
+        return Ok(0);
+    };
+    if rel_size == 0 {
+        return Ok(0);
+    }
+    let Some(bytes) = offset
+        .checked_add(usize::from(rel_size))
+        .and_then(|end| section_bytes.get(offset..end))
+    else {
+        return Ok(0);
+    };
+    match rel_size {
+        1 => Ok(i64::from(i8::from_le_bytes(bytes.try_into().unwrap()))),
+        2 => Ok(i64::from(i16::from_le_bytes(bytes.try_into().unwrap()))),
+        4 => Ok(i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))),
+        8 => Ok(i64::from_le_bytes(bytes.try_into().unwrap())),
+        _ => bail!("Unsupported REL relocation size {rel_size}"),
     }
 }
 
@@ -649,13 +736,15 @@ impl platform::RelocationKindInfo for RelocationKindInfo {
 /// A list of relocations that supports iteration.
 #[derive(Clone)]
 pub(crate) enum RelocationList<'data, C: ElfClass> {
+    Rel(&'data [Rel<C>]),
     Rela(&'data [Rela<C>]),
     Crel(CrelIterator<'data>),
 }
 
 impl<C: ElfClass> RelocationList<'_, C> {
-    pub(crate) fn for_each(
+    pub(crate) fn for_each<A: Arch<Platform = Elf<C>>>(
         self,
+        section_bytes: &[u8],
         mut process: impl FnMut(ElfCrel<C>) -> Result<RelocationModifier>,
     ) -> Result {
         let mut modifier = RelocationModifier::Normal;
@@ -679,6 +768,13 @@ impl<C: ElfClass> RelocationList<'_, C> {
             Self::Crel(mut relocations) => {
                 relocations.try_for_each(|raw| visit(ElfCrel::new(raw?)))
             }
+            Self::Rel(relocations) => relocations.iter().try_for_each(|raw| {
+                let mut crel = Crel::from_rel(raw, LittleEndian);
+                let rel_info = A::relocation_from_raw(crel.r_type)?;
+                crel.r_addend =
+                    read_implicit_addend(section_bytes, crel.r_offset as usize, rel_info.size)?;
+                visit(ElfCrel::new(crel))
+            }),
         }
     }
 }
@@ -688,13 +784,15 @@ impl<'data, C: ElfClass> platform::RelocationList<'data> for RelocationList<'dat
         match self {
             RelocationList::Rela(rela) => rela.len(),
             RelocationList::Crel(crel) => crel.len(),
+            RelocationList::Rel(rel) => rel.len(),
         }
     }
 }
 
-/// Most inputs are ordered already, but partial links can reorder frame entries without
-/// reordering their relocations. Preserve the order of relocations at the same offset.
-pub(crate) fn ordered_eh_frame_relocations<R: Relocation, I: Iterator<Item = R> + Clone>(
+/// Returns `relocations` in offset order, preserving the order of those at the same offset. Most
+/// inputs are ordered already, in which case we don't allocate, but that isn't required. e.g.
+/// partial links can reorder frame entries without reordering their relocations.
+pub(crate) fn ordered_relocations<R: Relocation, I: Iterator<Item = R> + Clone>(
     relocations: I,
 ) -> itertools::Either<I, std::vec::IntoIter<R>> {
     if relocations.clone().is_sorted_by_key(|rel| rel.offset()) {
@@ -738,6 +836,25 @@ impl<'data, C: ElfClass> RelocationSequence<'data> for Vec<ElfCrel<C>> {
 
     fn num_relocations(&self) -> usize {
         self.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RelSequence<'data, C: ElfClass>(&'data [Rel<C>]);
+
+impl<'data, C: ElfClass> RelocationSequence<'data> for RelSequence<'data, C> {
+    type Rel = ElfRel<C>;
+
+    fn rel_iter(&self) -> impl Iterator<Item = ElfRel<C>> {
+        self.0.iter().copied().map(|raw| ElfRel { raw })
+    }
+
+    fn subsequence(&self, range: Range<usize>) -> Self {
+        Self(&self.0[range])
+    }
+
+    fn num_relocations(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -884,9 +1001,12 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
     const VERIFY_IGNORE_SECTION_IDS: &'static [OutputSectionId] = &[
         output_section_id::RELA_PLT,
+        output_section_id::REL_PLT,
         output_section_id::EH_FRAME_HDR,
         output_section_id::RELA_DYN_GENERAL,
         output_section_id::RELA_DYN_RELATIVE,
+        output_section_id::REL_DYN_GENERAL,
+        output_section_id::REL_DYN_RELATIVE,
         output_section_id::RELR_DYN,
         output_section_id::GNU_VERSION,
         output_section_id::GNU_HASH,
@@ -1117,6 +1237,24 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         Ok(())
     }
 
+    fn icf_sections<'data, A: Arch<Platform = Self>>(
+        groups: &mut [layout::GroupState<'data, Self>],
+        symbol_db: &SymbolDb<'data, Self>,
+        per_symbol_flags: &crate::value_flags::PerSymbolFlags,
+        output_sections: &OutputSections<'data, Self>,
+        merged_strings: &OutputSectionMap<crate::string_merging::MergedStringsSection<'data>>,
+        thunk_layout_builder: Option<&crate::thunks::ThunkLayoutBuilder>,
+    ) -> Result<bool> {
+        crate::icf::icf_sections_elf::<C, A>(
+            groups,
+            symbol_db,
+            per_symbol_flags,
+            output_sections,
+            merged_strings,
+            thunk_layout_builder,
+        )
+    }
+
     fn activate_dynamic<'data>(
         state: &mut layout::DynamicLayoutState<'data, Self>,
         common: &mut CommonGroupState<'data, Self>,
@@ -1128,7 +1266,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         state.format_specific.symbol_versions_needed = vec![false; state.object.verdefnum as usize];
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: Arch<Platform = Self>>(
         prelude: &mut layout::PreludeLayoutState<'data, Self>,
         common: &mut layout::CommonGroupState<'data, Self>,
         resources: &layout::GraphResources<'data, 'scope, Self>,
@@ -1144,16 +1282,19 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             // For shared objects, we'll need to use a DTPMOD relocation to fill in the TLS module
             // number.
             if !resources.symbol_db.output_kind.is_executable() {
-                common.allocate(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                common.allocate(
+                    A::dyn_rel_general_part_id(),
+                    relocation_entry_size::<C, A>(),
+                );
             }
         }
     }
 
-    fn finalise_sizes_dynamic<'data>(
+    fn finalise_sizes_dynamic<'data, A: Arch<Platform = Self>>(
         object: &mut layout::DynamicLayoutState<'data, Self>,
         common: &mut layout::CommonGroupState<'data, Self>,
     ) -> Result {
-        allocate_for_copy_relocations(object, common)
+        allocate_for_copy_relocations::<C, A>(object, common)
     }
 
     fn finalise_object_sizes<'data>(
@@ -1379,52 +1520,62 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             }
             let keep_referenced_locals = !resources.symbol_db.args.discard_none();
             let gc_sections = resources.symbol_db.args.should_gc_sections();
+
+            let mut process_symbol = |s: object::SymbolIndex| -> Result {
+                let local_symbol_id = state.symbol_id_range.input_to_id(s);
+
+                // relocation ref to local sym in a section that is discarded like copy
+                // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
+                // discarded. Such a symbol has no output address, so we mustn't request
+                // it or flag it for writing to the symbol table. The relocation is
+                // written against symbol 0 instead.
+                let symbol = state.object.symbol(s)?;
+                if platform::Symbol::is_local(symbol)
+                    && let Some(symbol_section) = state.object.symbol_section(symbol, s)?
+                    && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
+                {
+                    return Ok(());
+                }
+
+                // Request the definition so that its section gets
+                // loaded. We only need the symbol's value, so we deliberately don't
+                // reuse `note_relocation_symbol_reference`, which would also account
+                // for GOT / PLT entries that a relocatable object doesn't have.
+                //
+                // This must come before we flag `local_symbol_id` .
+                if gc_sections {
+                    let symbol_id = resources.symbol_db.definition(local_symbol_id);
+                    let previous_flags = resources
+                        .per_symbol_flags
+                        .get_atomic(symbol_id)
+                        .fetch_or(ValueFlags::DIRECT);
+                    if !previous_flags.has_resolution() {
+                        queue.send_symbol_request::<A>(symbol_id, resources, scope);
+                    }
+                }
+
+                if keep_referenced_locals {
+                    resources
+                        .per_symbol_flags
+                        .get_atomic(local_symbol_id)
+                        .fetch_or(ValueFlags::DIRECT);
+                }
+                Ok(())
+            };
+
             if keep_referenced_locals || gc_sections {
                 match state.relocations(section_index)? {
                     RelocationList::Rela(relocations) => {
                         for raw in relocations {
-                            let rel = ElfRela::<C>::new(*raw);
-                            let Some(s) = rel.symbol() else {
-                                continue;
-                            };
-                            let local_symbol_id = state.symbol_id_range.input_to_id(s);
-
-                            // relocation ref to local sym in a section that is discarded like copy
-                            // of COMDAT, typically an FDE in `.eh_frame` for a fn whose group was
-                            // discarded. Such a symbol has no output address, so we mustn't request
-                            // it or flag it for writing to the symbol table. The relocation is
-                            // written against symbol 0 instead.
-                            let symbol = state.object.symbol(s)?;
-                            if platform::Symbol::is_local(symbol)
-                                && let Some(symbol_section) =
-                                    state.object.symbol_section(symbol, s)?
-                                && matches!(state.sections[symbol_section.0], SectionSlot::Discard)
-                            {
-                                continue;
+                            if let Some(s) = ElfRela::<C>::new(*raw).symbol() {
+                                process_symbol(s)?;
                             }
-
-                            // Request the definition so that its section gets
-                            // loaded. We only need the symbol's value, so we deliberately don't
-                            // reuse `note_relocation_symbol_reference`, which would also account
-                            // for GOT / PLT entries that a relocatable object doesn't have.
-                            //
-                            // This must come before we flag `local_symbol_id` .
-                            if gc_sections {
-                                let symbol_id = resources.symbol_db.definition(local_symbol_id);
-                                let previous_flags = resources
-                                    .per_symbol_flags
-                                    .get_atomic(symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
-                                if !previous_flags.has_resolution() {
-                                    queue.send_symbol_request::<A>(symbol_id, resources, scope);
-                                }
-                            }
-
-                            if keep_referenced_locals {
-                                resources
-                                    .per_symbol_flags
-                                    .get_atomic(local_symbol_id)
-                                    .fetch_or(ValueFlags::DIRECT);
+                        }
+                    }
+                    RelocationList::Rel(relocations) => {
+                        for raw in relocations {
+                            if let Some(s) = ElfRel::<C>::new(*raw).symbol() {
+                                process_symbol(s)?;
                             }
                         }
                     }
@@ -1436,25 +1587,30 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             return Ok(());
         }
 
-        let sorted_relocations_before = match &state.sections[section_index.0] {
+        let needs_sorting = matches!(
+            &state.sections[section_index.0],
             SectionSlot::Unloaded(section) | SectionSlot::MustLoad(section)
-                if section.needs_sorting =>
-            {
-                Some(DynamicRelocationSizes::allocated(common))
-            }
-            _ => None,
-        };
+                if section.needs_sorting
+        );
+        let relocations_before = DynamicRelocationSizes::allocated::<C, A>(common);
 
         load_section_relocations::<C, A>(state, common, queue, resources, section_index, scope)?;
 
-        if let Some(before) = sorted_relocations_before {
+        let relocations =
+            DynamicRelocationSizes::allocated::<C, A>(common).since(relocations_before);
+        if needs_sorting {
             // Sorted sections and their dynamic relocations are written by the epilogue.
-            let relocations = DynamicRelocationSizes::allocated(common).since(before);
-            relocations.deallocate(common);
+            relocations.deallocate::<C, A>(common);
             common
                 .format_specific
                 .sorted_section_relocations
                 .add(relocations);
+        } else {
+            state.format_specific.record_dynamic_relocations(
+                section_index.into(),
+                relocations,
+                resources.symbol_db.args,
+            );
         }
 
         Ok(())
@@ -1496,6 +1652,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         merge_target: OutputSectionId,
         output_sections: &OutputSections<'data, Elf<C>>,
         section_id: OutputSectionId,
+        should_load_headers: bool,
     ) -> Result {
         // TODO: Remove the NOTE exception. Non-alloc sections should be placed outside of program
         // segments. NOTE sections are sometimes alloc and sometimes not. Alloc NOTE sections should
@@ -1512,7 +1669,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             // address.
             ensure!(
                 section_layout.mem_offset != 0
-                    || merge_target == crate::output_section_id::FILE_HEADER,
+                    || merge_target == crate::output_section_id::FILE_HEADER
+                    || !should_load_headers,
                 "Missing memory offset for section {} present in a program segment.",
                 output_sections.section_debug(section_id),
             );
@@ -1795,7 +1953,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         'data: 'files,
         'data: 'states,
     {
-        let shared_cies = plan_cie_dedup::<C, A>(groups, symbol_db).apply(groups);
+        allocate_exception_frames::<C, A>(groups, args);
+        let shared_cies = plan_cie_dedup::<C, A>(groups, symbol_db).apply::<C, A>(groups);
         let mut layout_ext = LayoutExt::new::<C, A>(groups, args)?;
         layout_ext.shared_cies = shared_cies;
         Ok(layout_ext)
@@ -1823,16 +1982,15 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         let cie_index_offset = object.format_specific.exception_frames.num_cies();
         let exception_frames = match object.relocations(eh_frame_section_index)? {
             RelocationList::Rela(relocations) => {
-                let relocations = match ordered_eh_frame_relocations(
-                    relocations.iter().copied().map(ElfRela::<C>::new),
-                ) {
-                    itertools::Either::Left(_) => relocations,
-                    itertools::Either::Right(ordered) => resources
-                        .symbol_db
-                        .herd
-                        .get()
-                        .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
-                };
+                let relocations =
+                    match ordered_relocations(relocations.iter().copied().map(ElfRela::<C>::new)) {
+                        itertools::Either::Left(_) => relocations,
+                        itertools::Either::Right(ordered) => resources
+                            .symbol_db
+                            .herd
+                            .get()
+                            .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
+                    };
                 ExceptionFrames::Rela(process_eh_frame_relocations::<C, A, ElfRela<C>>(
                     object,
                     common,
@@ -1841,6 +1999,26 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     cie_index_offset,
                     data,
                     &RelaSequence(relocations),
+                )?)
+            }
+            RelocationList::Rel(relocations) => {
+                let relocations =
+                    match ordered_relocations(relocations.iter().copied().map(ElfRel::<C>::new)) {
+                        itertools::Either::Left(_) => relocations,
+                        itertools::Either::Right(ordered) => resources
+                            .symbol_db
+                            .herd
+                            .get()
+                            .alloc_slice_fill_iter(ordered.map(|rel| rel.raw)),
+                    };
+                ExceptionFrames::Rel(process_eh_frame_relocations::<C, A, ElfRel<C>>(
+                    object,
+                    common,
+                    eh_frame_section_index,
+                    frame_index_offset,
+                    cie_index_offset,
+                    data,
+                    &RelSequence(relocations),
                 )?)
             }
             RelocationList::Crel(crel_iterator) => {
@@ -1880,7 +2058,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         // Loading frames can mark CIEs as loaded, but processing their relocations also needs
         // `object`, so we take the frames out of `object` while we do so.
         let mut exception_frames = core::mem::take(&mut object.format_specific.exception_frames);
-        let sizes = match &mut exception_frames {
+        let result = match &mut exception_frames {
             ExceptionFrames::Rela(entries) => process_section_exception_frames::<C, A, ElfRela<C>>(
                 object,
                 unloaded.last_frame_index,
@@ -1899,20 +2077,18 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 scope,
                 entries,
             ),
+            ExceptionFrames::Rel(entries) => process_section_exception_frames::<C, A, ElfRel<C>>(
+                object,
+                unloaded.last_frame_index,
+                common,
+                resources,
+                queue,
+                scope,
+                entries,
+            ),
         };
         object.format_specific.exception_frames = exception_frames;
-        let sizes = sizes?;
-
-        object.format_specific.eh_frame_size += sizes.eh_frame_size;
-
-        if resources.symbol_db.args.should_write_eh_frame_hdr {
-            common.allocate(
-                part_id::EH_FRAME_HDR,
-                size_of::<EhFrameHdrEntry>() as u64 * sizes.num_frames,
-            );
-        }
-
-        Ok(())
+        result
     }
 
     fn new_dynamic_layout_state_ext<'data>(
@@ -1984,7 +2160,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         properties: &LayoutExt,
         symbol_db: &SymbolDb<'data, Self>,
     ) -> Result<()> {
-        state.sorted_section_relocations.allocate(mem_sizes);
+        state
+            .sorted_section_relocations
+            .allocate(mem_sizes, symbol_db.args.architecture());
 
         if symbol_db.output_kind.needs_dynamic() {
             let dynamic_entry_size = C::DYNAMIC_ENTRY_SIZE as usize;
@@ -2059,7 +2237,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             // Base version
             verdefs.push(VersionDef {
                 name: base_version_name.into_bytes(),
-                parent_index: None,
+                parent_indices: SmallVec::new(),
             });
 
             match &symbol_db.version_script {
@@ -2068,7 +2246,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                     for version in version_script.version_iter().skip(1) {
                         verdefs.push(VersionDef {
                             name: version.name.to_vec(),
-                            parent_index: version.parent_index,
+                            parent_indices: version.parent_indices.clone(),
                         });
                         mem_sizes.increment(part_id::DYNSTR, version.name.len() as u64 + 1);
                     }
@@ -2179,6 +2357,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     ) -> Result {
         let has_got = current_sizes.get(part_id::GOT) > 0
             || current_sizes.get(part_id::RELA_PLT) > 0
+            || current_sizes.get(part_id::REL_PLT) > 0
             || current_sizes.get(part_id::GOT_RELR) > 0;
         extra_sizes.increment(
             part_id::GOT,
@@ -2312,13 +2491,14 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         Ok(())
     }
 
-    fn allocate_resolution(
+    fn allocate_resolution<A: Arch<Platform = Self>>(
         flags: ValueFlags,
         mem_sizes: &mut OutputSectionPartMap<u64>,
         output_kind: OutputKind,
         args: &Self::Args,
         is_linker_script_symbol: bool,
     ) {
+        let reloc_entry_size = relocation_entry_size::<C, A>();
         if flags.needs_got() && !flags.needs_tls_got() {
             let is_got_relr =
                 is_got_relr_eligible(flags, args, output_kind, is_linker_script_symbol);
@@ -2332,16 +2512,16 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             }
             match got_relocation_kind(flags, output_kind, is_linker_script_symbol, args) {
                 GotRelocationKind::JumpSlot | GotRelocationKind::Ifunc => {
-                    mem_sizes.increment(part_id::RELA_PLT, C::RELA_ENTRY_SIZE);
+                    mem_sizes.increment(A::plt_rel_part_id(), reloc_entry_size);
                 }
                 GotRelocationKind::DynamicSymbol | GotRelocationKind::LinkerScript => {
-                    mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                    mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
                 }
                 GotRelocationKind::Relative => {
                     if args.is_relr_enabled() && !is_got_relr {
                         mem_sizes.increment(part_id::RELR_DYN, C::RELR_ENTRY_SIZE);
                     } else if !args.is_relr_enabled() {
-                        mem_sizes.increment(part_id::RELA_DYN_RELATIVE, C::RELA_ENTRY_SIZE);
+                        mem_sizes.increment(A::dyn_rel_relative_part_id(), reloc_entry_size);
                     }
                     // Bitmap-packed GOT relocations are counted by post_compute_sizes.
                 }
@@ -2350,7 +2530,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
             if flags.needs_canonical_plt_got_for_address() {
                 mem_sizes.increment(part_id::GOT, C::GOT_ENTRY_SIZE);
-                mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
             }
         }
 
@@ -2360,7 +2540,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 if args.is_relr_enabled() {
                     mem_sizes.increment(part_id::RELR_DYN, C::RELR_ENTRY_SIZE);
                 } else {
-                    mem_sizes.increment(part_id::RELA_DYN_RELATIVE, C::RELA_ENTRY_SIZE);
+                    mem_sizes.increment(A::dyn_rel_relative_part_id(), reloc_entry_size);
                 }
             }
         }
@@ -2371,23 +2551,23 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 tls_offset_relocation_kind(flags, output_kind),
                 TlsOffsetRelocationKind::None
             ) {
-                mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
             }
         }
 
         if flags.needs_got_tls_module() {
             mem_sizes.increment(part_id::GOT, C::GOT_ENTRY_SIZE * 2);
             if needs_tls_module_relocation(flags, output_kind) {
-                mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
             }
             if needs_tls_dynamic_offset_relocation(flags) {
-                mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
             }
         }
 
         if flags.needs_got_tls_descriptor() {
             mem_sizes.increment(part_id::GOT, C::GOT_ENTRY_SIZE * 2);
-            mem_sizes.increment(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+            mem_sizes.increment(A::dyn_rel_general_part_id(), reloc_entry_size);
         }
     }
 
@@ -2533,6 +2713,11 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             || resources
                 .section_layouts
                 .get(output_section_id::RELA_PLT)
+                .mem_size
+                > 0
+            || resources
+                .section_layouts
+                .get(output_section_id::REL_PLT)
                 .mem_size
                 > 0;
         let got_plt_header_entries = resources
@@ -2894,8 +3079,10 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         builder.add_section(output_section_id::GNU_VERSION_D);
         builder.add_section(output_section_id::GNU_VERSION_R);
         builder.add_section(output_section_id::RELA_DYN_RELATIVE);
+        builder.add_section(output_section_id::REL_DYN_RELATIVE);
         builder.add_section(output_section_id::RELR_DYN);
         builder.add_section(output_section_id::RELA_PLT);
+        builder.add_section(output_section_id::REL_PLT);
         builder.add_section(output_section_id::RODATA);
         builder.add_section(output_section_id::EH_FRAME_HDR);
         builder.add_section(output_section_id::EH_FRAME);
@@ -3435,6 +3622,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 let (_, lc_stop) = loc_info.location_counters;
                 builder.emit_location_counters_up_to(lc_stop);
             }
+        } else if output_sections.has_section_table {
+            builder.emit_location_counters_up_to(builder.num_location_counters());
         }
         emit_orphans(&mut builder, Placement::BeforeStart);
 
@@ -4168,6 +4357,8 @@ impl<'data, C: ElfClass> platform::ObjectFile<'data> for File<'data, C> {
                 RelocationList::Rela(rela)
             } else if let Some((crel, _)) = section.crel(LittleEndian, self.data)? {
                 RelocationList::Crel(crel)
+            } else if let Some((rel, _)) = section.rel(LittleEndian, self.data)? {
+                RelocationList::Rel(rel)
             } else {
                 RelocationList::Rela(&[])
             },
@@ -4675,7 +4866,8 @@ fn process_eh_frame_relocations<
                     relocations: relocations.subsequence(rel_start_index..rel_end_index),
                     frame_size: size as u32,
                     previous_frame_for_section,
-                    eh_frame_section_index,
+                    eh_frame_section_index: eh_frame_section_index.into(),
+                    target_section: section_index.into(),
                     cie_index: (cie_index_offset + cie_index) as u32,
                     loaded: false,
                 });
@@ -4695,7 +4887,8 @@ fn process_eh_frame_relocations<
     Ok(entries)
 }
 
-/// Processes the exception frames for a section that we're loading.
+/// Processes the exception frames for a section that we're loading. Space for them is allocated
+/// later, by `allocate_exception_frames`.
 fn process_section_exception_frames<
     'data,
     'scope,
@@ -4703,29 +4896,26 @@ fn process_section_exception_frames<
     A: Arch<Platform = Elf<C>>,
     R: Relocation<Platform = Elf<C>>,
 >(
-    object: &layout::ObjectLayoutState<'data, Elf<C>>,
+    object: &mut layout::ObjectLayoutState<'data, Elf<C>>,
     frame_index: Option<FrameIndex>,
     common: &mut layout::CommonGroupState<'data, Elf<C>>,
     resources: &'scope layout::GraphResources<'data, '_, Elf<C>>,
     queue: &mut layout::LocalWorkQueue<Elf<C>>,
     scope: &Scope<'scope>,
     entries: &mut EhFrameEntries<'data, R>,
-) -> Result<EhFrameSizes> {
-    let mut num_frames = 0;
-    let mut eh_frame_size = 0;
+) -> Result {
     let mut next_frame_index = frame_index;
     while let Some(frame_index) = next_frame_index {
         let frame_data = &mut entries.frames[frame_index.as_usize()];
         frame_data.loaded = true;
         next_frame_index = frame_data.previous_frame_for_section;
 
-        eh_frame_size += u64::from(frame_data.frame_size);
-
-        num_frames += 1;
-
         // Request loading of any sections/symbols referenced by the FDEs for our
         // section.
-        let eh_frame_section = object.object.section(frame_data.eh_frame_section_index)?;
+        let eh_frame_section = object
+            .object
+            .section(frame_data.eh_frame_section_index.into())?;
+        let dynamic_relocations_before = DynamicRelocationSizes::allocated::<C, A>(common);
         for rel in frame_data.relocations.rel_iter() {
             process_relocation::<C, A, <R::Sequence<'data> as RelocationSequence>::Rel>(
                 object,
@@ -4743,6 +4933,12 @@ fn process_section_exception_frames<
         common.format_specific.exception_frame_relocations +=
             frame_data.relocations.num_relocations();
 
+        object.format_specific.record_dynamic_relocations(
+            frame_data.target_section,
+            DynamicRelocationSizes::allocated::<C, A>(common).since(dynamic_relocations_before),
+            resources.symbol_db.args,
+        );
+
         // The first FDE that we load for a CIE causes that CIE to be loaded too. CIEs that no
         // loaded FDE references don't get written, so we don't process their relocations. Once
         // GC is done, `CieDedupPlan::apply` takes back the space of CIEs that are identical to one
@@ -4750,8 +4946,7 @@ fn process_section_exception_frames<
         let cie = &mut entries.cies[frame_data.cie_index as usize];
         if !cie.loaded {
             cie.loaded = true;
-            eh_frame_size += cie.cie.bytes.len() as u64;
-            let dynamic_relocations_before = DynamicRelocationSizes::allocated(common);
+            let dynamic_relocations_before = DynamicRelocationSizes::allocated::<C, A>(common);
 
             for rel in cie.relocations.rel_iter() {
                 process_relocation::<C, A, <R::Sequence<'data> as RelocationSequence>::Rel>(
@@ -4770,14 +4965,54 @@ fn process_section_exception_frames<
 
             // If we don't write this CIE after all, `CieDedupPlan::apply` gives this space back.
             cie.dynamic_relocations =
-                DynamicRelocationSizes::allocated(common).since(dynamic_relocations_before);
+                DynamicRelocationSizes::allocated::<C, A>(common).since(dynamic_relocations_before);
         }
     }
 
-    Ok(EhFrameSizes {
-        num_frames,
-        eh_frame_size,
-    })
+    Ok(())
+}
+
+/// Allocates space for the FDEs and CIEs that we loaded. This runs once GC and ICF are done, so
+/// that the FDEs of sections that ICF folded, and CIEs that nothing else references, get no space.
+fn allocate_exception_frames<C: ElfClass, A: Arch<Platform = Elf<C>>>(
+    groups: &mut [layout::GroupState<'_, Elf<C>>],
+    args: &ElfArgs,
+) {
+    timing_phase!("Allocate exception frames");
+
+    groups.par_iter_mut().for_each(|group| {
+        let mut num_frames = 0;
+        let mut unused_dynamic_relocations = DynamicRelocationSizes::default();
+
+        for file in &mut group.files {
+            let layout::FileLayoutState::Object(object) = file else {
+                continue;
+            };
+            let state = &mut object.format_specific;
+            let sizes = match &mut state.exception_frames {
+                ExceptionFrames::Rela(entries) => {
+                    entries.unload_folded(&object.sections, &mut unused_dynamic_relocations)
+                }
+                ExceptionFrames::Rel(entries) => {
+                    entries.unload_folded(&object.sections, &mut unused_dynamic_relocations)
+                }
+                ExceptionFrames::Crel(entries) => {
+                    entries.unload_folded(&object.sections, &mut unused_dynamic_relocations)
+                }
+            };
+            num_frames += sizes.num_frames;
+            state.eh_frame_size += sizes.eh_frame_size;
+        }
+
+        unused_dynamic_relocations.deallocate::<C, A>(&mut group.common);
+
+        if args.should_write_eh_frame_hdr {
+            group.common.allocate(
+                part_id::EH_FRAME_HDR,
+                size_of::<EhFrameHdrEntry>() as u64 * num_frames,
+            );
+        }
+    });
 }
 
 /// Identifies CIEs that are identical to a CIE that comes earlier in the output, so that FDEs can
@@ -4831,6 +5066,9 @@ fn plan_cie_dedup<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
                         context.deduplicate::<A, _>(entries, &mut group_cies.cies);
                     }
                     ExceptionFrames::Crel(entries) => {
+                        context.deduplicate::<A, _>(entries, &mut group_cies.cies);
+                    }
+                    ExceptionFrames::Rel(entries) => {
                         context.deduplicate::<A, _>(entries, &mut group_cies.cies);
                     }
                 }
@@ -4893,7 +5131,10 @@ struct CieDedupPlan {
 }
 
 impl CieDedupPlan {
-    fn apply<C: ElfClass>(mut self, groups: &mut [layout::GroupState<'_, Elf<C>>]) -> SharedCies {
+    fn apply<C: ElfClass, A: Arch<Platform = Elf<C>>>(
+        mut self,
+        groups: &mut [layout::GroupState<'_, Elf<C>>],
+    ) -> SharedCies {
         if self.shared_cies.by_group.is_empty() {
             return self.shared_cies;
         }
@@ -4925,12 +5166,15 @@ impl CieDedupPlan {
                         ExceptionFrames::Crel(entries) => {
                             apply_cie_dedup(entries, shared_cies, mappings)
                         }
+                        ExceptionFrames::Rel(entries) => {
+                            apply_cie_dedup(entries, shared_cies, mappings)
+                        }
                     };
                     state.eh_frame_size -= removed_bytes;
                     unused_dynamic_relocations.add(unused);
                 }
 
-                unused_dynamic_relocations.deallocate(&mut group.common);
+                unused_dynamic_relocations.deallocate::<C, A>(&mut group.common);
             });
 
         self.shared_cies
@@ -5002,7 +5246,7 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
                 continue;
             }
 
-            let key = self.key::<A, R>(cie);
+            let key = cie.key::<C, A>(self.symbol_id_range, self.symbol_db);
             let (location, is_written_here) = if let Some(&location) = self.written.get(&key) {
                 // We write an identical CIE earlier, in this object or an earlier one. We allocated
                 // space for this CIE and its dynamic relocations when we loaded it, but we're not
@@ -5035,53 +5279,23 @@ impl<'data, C: ElfClass> ObjectCieDedup<'_, 'data, C> {
             });
         }
     }
-
-    fn key<A: Arch<Platform = Elf<C>>, R: Relocation<Platform = Elf<C>>>(
-        &self,
-        cie: &CieAtOffset<'data, R>,
-    ) -> CieKey<'data> {
-        CieKey {
-            bytes: cie.cie.bytes,
-            relocations: cie
-                .relocations
-                .rel_iter()
-                .filter(|rel| {
-                    // A relocation that does nothing doesn't make two CIEs different.
-                    !matches!(
-                        A::relocation_from_raw(rel.raw_type()),
-                        Ok(RelocationKindInfo {
-                            kind: RelocationKind::None,
-                            ..
-                        })
-                    )
-                })
-                .map(|rel| CieRelocationKey {
-                    offset: (rel.offset() - u64::from(cie.offset)) as u32,
-                    r_type: rel.raw_type().0,
-                    addend: rel.addend(),
-                    symbol_id: rel.symbol().map(|symbol| {
-                        self.symbol_db
-                            .definition(self.symbol_id_range.input_to_id(symbol))
-                    }),
-                })
-                .collect(),
-        }
-    }
 }
 
 /// Space allocated for dynamic relocations originating in input sections.
-#[derive(Debug, Default, Clone, Copy)]
-struct DynamicRelocationSizes {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DynamicRelocationSizes {
     general: u64,
     relative: u64,
     relr: u64,
 }
 
 impl DynamicRelocationSizes {
-    fn allocated<C: ElfClass>(common: &layout::CommonGroupState<'_, Elf<C>>) -> Self {
+    fn allocated<C: ElfClass, A: Arch<Platform = Elf<C>>>(
+        common: &layout::CommonGroupState<'_, Elf<C>>,
+    ) -> Self {
         Self {
-            general: common.allocated(part_id::RELA_DYN_GENERAL),
-            relative: common.allocated(part_id::RELA_DYN_RELATIVE),
+            general: common.allocated(A::dyn_rel_general_part_id()),
+            relative: common.allocated(A::dyn_rel_relative_part_id()),
             relr: common.allocated(part_id::RELR_DYN),
         }
     }
@@ -5100,15 +5314,23 @@ impl DynamicRelocationSizes {
         self.relr += other.relr;
     }
 
-    fn allocate(self, sizes: &mut OutputSectionPartMap<u64>) {
-        sizes.increment(part_id::RELA_DYN_GENERAL, self.general);
-        sizes.increment(part_id::RELA_DYN_RELATIVE, self.relative);
+    fn allocate(self, sizes: &mut OutputSectionPartMap<u64>, arch: crate::arch::Architecture) {
+        let (general_part, relative_part) = if arch == crate::arch::Architecture::I386 {
+            (part_id::REL_DYN_GENERAL, part_id::REL_DYN_RELATIVE)
+        } else {
+            (part_id::RELA_DYN_GENERAL, part_id::RELA_DYN_RELATIVE)
+        };
+        sizes.increment(general_part, self.general);
+        sizes.increment(relative_part, self.relative);
         sizes.increment(part_id::RELR_DYN, self.relr);
     }
 
-    fn deallocate<C: ElfClass>(self, common: &mut layout::CommonGroupState<'_, Elf<C>>) {
-        common.deallocate(part_id::RELA_DYN_GENERAL, self.general);
-        common.deallocate(part_id::RELA_DYN_RELATIVE, self.relative);
+    pub(crate) fn deallocate<C: ElfClass, A: Arch<Platform = Elf<C>>>(
+        self,
+        common: &mut layout::CommonGroupState<'_, Elf<C>>,
+    ) {
+        common.deallocate(A::dyn_rel_general_part_id(), self.general);
+        common.deallocate(A::dyn_rel_relative_part_id(), self.relative);
         common.deallocate(part_id::RELR_DYN, self.relr);
     }
 }
@@ -5222,12 +5444,17 @@ macro_rules! impl_section_header {
                 self.sh_type(LittleEndian) == sht::RELA
             }
 
+            fn is_rel(&self) -> bool {
+                self.sh_type(LittleEndian) == sht::REL
+            }
+
             fn is_crel(&self) -> bool {
                 self.sh_type(LittleEndian) == object::elf::SHT_CREL
             }
 
             fn relocation_target(&self) -> Option<object::SectionIndex> {
-                if self.sh_type(LittleEndian) == sht::RELA {
+                let ty = self.sh_type(LittleEndian);
+                if ty == sht::RELA || ty == sht::REL {
                     Some(object::SectionIndex(self.sh_info(LittleEndian) as usize))
                 } else {
                     None
@@ -5561,11 +5788,15 @@ pub(crate) const SYMTAB_SHNDX_ENTRY_SIZE: u64 = size_of::<SymtabShndxEntry>() as
 pub(crate) const GNU_VERSION_ENTRY_SIZE: u64 = size_of::<Versym>() as u64;
 
 pub(crate) const GNU_NOTE_NAME: &[u8] = b"GNU\0";
+
+// Not yet defined by the object crate.
+const GNU_PROPERTY_MEMORY_SEAL: object::elf::GnuPropertyType = object::elf::GnuPropertyType(3);
+
 /// For additional information on Elf_Prop, see
 /// Linux Extensions to gABI at https://gitlab.com/x86-psABIs/Linux-ABI.
 ///
-/// Right now, all properties have pr_datasz equal to 4. Any padding required for the ELF class is
-/// written separately.
+/// This struct represents properties with a 4-byte payload. Any padding required for the ELF
+/// class is written separately.
 ///
 /// typedef struct {
 /// Elf_Word pr_type;
@@ -5740,6 +5971,7 @@ pub(crate) struct AArch64PAuth {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum GnuPropertyData {
+    Empty,
     U32(u32),
     AArch64PAuth(AArch64PAuth),
 }
@@ -5748,19 +5980,20 @@ impl GnuPropertyData {
     pub(crate) fn as_u32(&self) -> Option<u32> {
         match self {
             Self::U32(data) => Some(*data),
-            Self::AArch64PAuth(_) => None,
+            Self::Empty | Self::AArch64PAuth(_) => None,
         }
     }
 
     pub(crate) fn as_u32_mut(&mut self) -> Option<&mut u32> {
         match self {
             Self::U32(data) => Some(data),
-            Self::AArch64PAuth(_) => None,
+            Self::Empty | Self::AArch64PAuth(_) => None,
         }
     }
 
     pub(crate) fn data_size(&self) -> u64 {
         match self {
+            Self::Empty => 0,
             Self::U32(_) => size_of::<u32>() as u64,
             Self::AArch64PAuth(_) => 2 * size_of::<u64>() as u64,
         }
@@ -5831,11 +6064,31 @@ pub(crate) struct ObjectLayoutStateExt<'data, C: ElfClass> {
 
     eh_frame_size: u64,
 
-    exception_frames: ExceptionFrames<'data, C>,
+    pub(crate) exception_frames: ExceptionFrames<'data, C>,
+
+    /// The space that we allocated for dynamic relocations in each section and its FDEs, so that
+    /// ICF can give it back. Populated only when ICF is enabled.
+    pub(crate) dynamic_relocations: HashMap<InputSectionIndex, DynamicRelocationSizes>,
 
     pub(crate) debug_index_sections: Vec<InputDebugIndexSection<'data>>,
 
-    erratum_sections: HashMap<InputSectionIndex, ErratumSectionInfo>,
+    pub(crate) erratum_sections: HashMap<InputSectionIndex, ErratumSectionInfo>,
+}
+
+impl<C: ElfClass> ObjectLayoutStateExt<'_, C> {
+    fn record_dynamic_relocations(
+        &mut self,
+        section_index: InputSectionIndex,
+        sizes: DynamicRelocationSizes,
+        args: &ElfArgs,
+    ) {
+        if args.icf != IcfMode::None && sizes != DynamicRelocationSizes::default() {
+            self.dynamic_relocations
+                .entry(section_index)
+                .or_default()
+                .add(sizes);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -5883,6 +6136,14 @@ impl LayoutExt {
 
         if args.force_bti {
             apply_force_bti::<C, A>(groups, args, &mut gnu_property_notes)?;
+        }
+
+        if args.z_memory_seal {
+            gnu_property_notes.push(GnuProperty {
+                ptype: GNU_PROPERTY_MEMORY_SEAL,
+                data: GnuPropertyData::Empty,
+            });
+            gnu_property_notes.sort_by_key(|property| property.ptype);
         }
 
         if is_x86_64 && (args.force_ibt || args.cet_report != crate::args::elf::CetReport::None) {
@@ -7150,12 +7411,12 @@ pub(crate) struct SysvHashLayout {
 pub(crate) struct VersionDef {
     #[debug("{}", String::from_utf8_lossy(name))]
     pub(crate) name: Vec<u8>,
-    pub(crate) parent_index: Option<u16>,
+    pub(crate) parent_indices: SmallVec<[usize; 1]>,
 }
 
 impl VersionDef {
     pub(crate) fn aux_count(&self) -> u16 {
-        if self.parent_index.is_some() { 2 } else { 1 }
+        1 + self.parent_indices.len() as u16
     }
 
     pub(crate) fn byte_size(&self) -> u64 {
@@ -7195,7 +7456,7 @@ struct Cie<'data> {
     bytes: &'data [u8],
 }
 
-struct CieAtOffset<'data, R: Relocation> {
+pub(crate) struct CieAtOffset<'data, R: Relocation> {
     /// Offset within .eh_frame
     offset: u32,
 
@@ -7218,10 +7479,52 @@ struct CieAtOffset<'data, R: Relocation> {
     dynamic_relocations: DynamicRelocationSizes,
 }
 
+impl<'data, R: Relocation> CieAtOffset<'data, R> {
+    pub(crate) fn key<C: ElfClass, A: Arch<Platform = Elf<C>>>(
+        &self,
+        symbol_id_range: crate::symbol_db::SymbolIdRange,
+        symbol_db: &SymbolDb<'data, Elf<C>>,
+    ) -> CieKey<'data>
+    where
+        R: Relocation<Platform = Elf<C>>,
+    {
+        CieKey {
+            bytes: self.cie.bytes,
+            relocations: self
+                .relocations
+                .rel_iter()
+                .filter(|rel| {
+                    // A relocation that does nothing doesn't make two CIEs different.
+                    !matches!(
+                        A::relocation_from_raw(rel.raw_type()),
+                        Ok(RelocationKindInfo {
+                            kind: RelocationKind::None,
+                            ..
+                        })
+                    )
+                })
+                .map(|rel| {
+                    let offset = (rel.offset() - u64::from(self.offset)) as u32;
+                    CieRelocationKey {
+                        offset,
+                        r_type: rel.raw_type().0,
+                        addend: rel
+                            .addend_at_offset::<A>(self.cie.bytes, u64::from(offset))
+                            .unwrap_or(0),
+                        symbol_id: rel.symbol().map(|symbol| {
+                            symbol_db.definition(symbol_id_range.input_to_id(symbol))
+                        }),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What makes two CIEs identical for deduplication: the same bytes, and relocations at the same
 /// places with the same types and addends that refer to the same symbols.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct CieKey<'data> {
+pub(crate) struct CieKey<'data> {
     bytes: &'data [u8],
     relocations: SmallVec<[CieRelocationKey; 1]>,
 }
@@ -7287,23 +7590,25 @@ impl SharedCies {
     }
 }
 
-enum ExceptionFrames<'data, C: ElfClass> {
+pub(crate) enum ExceptionFrames<'data, C: ElfClass> {
     Rela(EhFrameEntries<'data, ElfRela<C>>),
     Crel(EhFrameEntries<'data, ElfCrel<C>>),
+    Rel(EhFrameEntries<'data, ElfRel<C>>),
 }
 
 /// The CIEs and FDEs from an object's .eh_frame sections.
-struct EhFrameEntries<'data, R: Relocation> {
+pub(crate) struct EhFrameEntries<'data, R: Relocation> {
     /// Indexed by `FrameIndex`.
-    frames: Vec<ExceptionFrame<'data, R>>,
+    pub(crate) frames: Vec<ExceptionFrame<'data, R>>,
 
     /// Indexed by `ExceptionFrame::cie_index`.
-    cies: Vec<CieAtOffset<'data, R>>,
+    pub(crate) cies: Vec<CieAtOffset<'data, R>>,
 }
 
 impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
     fn extend(&mut self, other: Self) {
         match (self, other) {
+            (ExceptionFrames::Rel(a), ExceptionFrames::Rel(b)) => a.extend(b),
             (ExceptionFrames::Rela(a), ExceptionFrames::Rela(b)) => a.extend(b),
             (ExceptionFrames::Crel(a), ExceptionFrames::Crel(b)) => a.extend(b),
             (a, b) if a.is_empty() => *a = b,
@@ -7313,6 +7618,7 @@ impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
 
     fn is_empty(&self) -> bool {
         match self {
+            ExceptionFrames::Rel(a) => a.is_empty(),
             ExceptionFrames::Rela(a) => a.is_empty(),
             ExceptionFrames::Crel(a) => a.is_empty(),
         }
@@ -7334,6 +7640,45 @@ impl<'data, R: Relocation> EhFrameEntries<'data, R> {
     fn is_empty(&self) -> bool {
         self.frames.is_empty() && self.cies.is_empty()
     }
+
+    /// Unloads the frames of sections that ICF folded, and the CIEs that no loaded frame then
+    /// references. Returns the number of frames that are still loaded and the size of those frames
+    /// and their CIEs.
+    fn unload_folded(
+        &mut self,
+        sections: &[SectionSlot],
+        unused_dynamic_relocations: &mut DynamicRelocationSizes,
+    ) -> EhFrameSizes {
+        let mut sizes = EhFrameSizes {
+            num_frames: 0,
+            eh_frame_size: 0,
+        };
+        let mut referenced = vec![false; self.cies.len()];
+
+        for frame in self.frames.iter_mut().filter(|frame| frame.loaded) {
+            if matches!(
+                sections[frame.target_section.as_usize()],
+                SectionSlot::IcfFolded(_)
+            ) {
+                frame.loaded = false;
+            } else {
+                sizes.num_frames += 1;
+                sizes.eh_frame_size += u64::from(frame.frame_size);
+                referenced[frame.cie_index as usize] = true;
+            }
+        }
+
+        for (cie, referenced) in self.cies.iter_mut().zip(referenced) {
+            if referenced {
+                sizes.eh_frame_size += cie.cie.bytes.len() as u64;
+            } else if cie.loaded {
+                cie.loaded = false;
+                unused_dynamic_relocations.add(cie.dynamic_relocations);
+            }
+        }
+
+        sizes
+    }
 }
 
 impl<'data, R: Relocation> Default for EhFrameEntries<'data, R> {
@@ -7345,20 +7690,24 @@ impl<'data, R: Relocation> Default for EhFrameEntries<'data, R> {
     }
 }
 
-struct ExceptionFrame<'data, R: Relocation> {
-    /// The relocations that need to be processed if we load this frame.
-    relocations: R::Sequence<'data>,
+pub(crate) struct ExceptionFrame<'data, R: Relocation> {
+    /// The relocations that need to be processed if we load this frame. The first one is for
+    /// pc-begin.
+    pub(crate) relocations: R::Sequence<'data>,
 
     /// Number of bytes required to store this frame.
-    frame_size: u32,
+    pub(crate) frame_size: u32,
 
     /// The index of the CIE that this frame references.
-    cie_index: u32,
+    pub(crate) cie_index: u32,
 
     /// The index of the previous frame that is for the same section.
-    previous_frame_for_section: Option<FrameIndex>,
+    pub(crate) previous_frame_for_section: Option<FrameIndex>,
 
-    eh_frame_section_index: object::SectionIndex,
+    pub(crate) eh_frame_section_index: InputSectionIndex,
+
+    /// The section that this frame describes.
+    pub(crate) target_section: InputSectionIndex,
 
     /// Whether we loaded the section that this frame describes, so we'll write the frame.
     loaded: bool,
@@ -7374,6 +7723,7 @@ impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
         match self {
             ExceptionFrames::Rela(f) => f.frames.len(),
             ExceptionFrames::Crel(f) => f.frames.len(),
+            ExceptionFrames::Rel(f) => f.frames.len(),
         }
     }
 
@@ -7381,6 +7731,7 @@ impl<'data, C: ElfClass> ExceptionFrames<'data, C> {
         match self {
             ExceptionFrames::Rela(f) => f.cies.len(),
             ExceptionFrames::Crel(f) => f.cies.len(),
+            ExceptionFrames::Rel(f) => f.cies.len(),
         }
     }
 }
@@ -7629,21 +7980,13 @@ impl<C: ElfClass> Elf<C> {
     ) -> bool {
         let mut has_custom_phdrs = false;
         let mut has_filehdr = false;
-        let mut has_sections = false;
-        let mut has_memory_regions = false;
 
         for script in linker_scripts {
             has_custom_phdrs |= !script.program_headers.is_empty();
             has_filehdr |= script.program_headers.iter().any(|phdr| phdr.has_filehdr);
-            has_sections |= !script.ordered_sections.is_empty();
-            has_memory_regions |= !script.memory_regions.is_empty();
         }
 
-        if has_custom_phdrs {
-            has_filehdr
-        } else {
-            !(has_sections && has_memory_regions)
-        }
+        !has_custom_phdrs || has_filehdr
     }
 
     const DEFAULT_DEFS: BuiltInSectionDetails<C> = BuiltInSectionDetails {
@@ -7723,6 +8066,15 @@ impl<C: ElfClass> Elf<C> {
             ty: sht::RELA,
             section_flags: shf::ALLOC.with(shf::INFO_LINK),
             element_size: C::RELA_ENTRY_SIZE,
+            link: &[output_section_id::DYNSYM],
+            min_alignment: C::RELA_ENTRY_ALIGNMENT,
+            ..Self::DEFAULT_DEFS
+        };
+        defs[output_section_id::REL_PLT.as_usize()] = BuiltInSectionDetails {
+            kind: Self::primary_section(linker_utils::elf::secnames::REL_PLT_SECTION_NAME),
+            ty: sht::REL,
+            section_flags: shf::ALLOC.with(shf::INFO_LINK),
+            element_size: C::REL_ENTRY_SIZE,
             link: &[output_section_id::DYNSYM],
             min_alignment: C::RELA_ENTRY_ALIGNMENT,
             ..Self::DEFAULT_DEFS
@@ -7865,6 +8217,19 @@ impl<C: ElfClass> Elf<C> {
         };
         defs[output_section_id::RELA_DYN_GENERAL.as_usize()] = BuiltInSectionDetails {
             kind: SectionKind::Secondary(output_section_id::RELA_DYN_RELATIVE),
+            ..Self::DEFAULT_DEFS
+        };
+        defs[output_section_id::REL_DYN_RELATIVE.as_usize()] = BuiltInSectionDetails {
+            kind: Self::primary_section(linker_utils::elf::secnames::REL_DYN_SECTION_NAME),
+            ty: sht::REL,
+            section_flags: shf::ALLOC,
+            element_size: C::REL_ENTRY_SIZE,
+            min_alignment: C::RELA_ENTRY_ALIGNMENT,
+            link: &[output_section_id::DYNSYM],
+            ..Self::DEFAULT_DEFS
+        };
+        defs[output_section_id::REL_DYN_GENERAL.as_usize()] = BuiltInSectionDetails {
+            kind: SectionKind::Secondary(output_section_id::REL_DYN_RELATIVE),
             ..Self::DEFAULT_DEFS
         };
         defs[output_section_id::RELR_DYN.as_usize()] = BuiltInSectionDetails {
@@ -8030,6 +8395,14 @@ impl<C: ElfClass> Elf<C> {
     };
 }
 
+pub(crate) const fn relocation_entry_size<C: ElfClass, A: Arch>() -> u64 {
+    if A::DEFAULT_RELOCATION_TYPE.0 == sht::REL.0 {
+        C::REL_ENTRY_SIZE
+    } else {
+        C::RELA_ENTRY_SIZE
+    }
+}
+
 impl<C: ElfClass> platform::BuiltInSectionDetails for BuiltInSectionDetails<C> {}
 
 #[derive(Debug, Clone, Copy)]
@@ -8053,9 +8426,10 @@ fn load_section_relocations<'scope, 'data, C: ElfClass, A: Arch<Platform = Elf<C
         state.section_part_id(section_index, &resources.symbol_db.section_part_ids);
     let is_sframe = section_part_id.output_section_id::<Elf<C>>() == output_section_id::SFRAME;
 
+    let section_bytes = state.object.raw_section_data(section_header)?;
     state
         .relocations(section_index)?
-        .for_each({
+        .for_each::<A>(section_bytes, {
             #[inline(always)]
             |rel| {
                 if is_sframe
@@ -8310,7 +8684,7 @@ pub(crate) struct ClassifiedSymbolRelocation {
     /// Definition (and local) value flags before this relocation's contributions.
     flags: ValueFlags,
     pub(crate) flags_to_add: ValueFlags,
-    rel_offset: u64,
+    pub(crate) rel_offset: u64,
     r_type: object::elf::RelocationType,
     pub(crate) rel_kind: linker_utils::elf::RelocationKind,
     rel_size: RelocationSize,
@@ -8357,10 +8731,12 @@ pub(crate) fn classify_symbol_relocation<
     let is_linker_script_symbol = flags.is_linker_script_symbol();
     let can_relax = can_relax_symbol(flags, output_kind, is_linker_script_symbol);
 
+    let section_bytes = object.raw_section_data(section)?;
+
     let relaxation = if can_relax {
         A::new_relaxation(
             r_type,
-            object.raw_section_data(section)?,
+            section_bytes,
             rel_offset,
             flags,
             output_kind,
@@ -8368,7 +8744,7 @@ pub(crate) fn classify_symbol_relocation<
             None,
             1,
             0,
-            rel.addend(),
+            rel.addend::<A>(section_bytes)?,
             None,
         )
         .filter(|relaxation| should_apply_relaxation(args, relaxation))
@@ -8443,7 +8819,10 @@ fn materialize_relocation_requirements<'data, C: ElfClass, A: Arch<Platform = El
                     resources.has_textrel.store(true, atomic::Ordering::Relaxed);
                 }
                 RelocationRequirement::DynamicRelocation => {
-                    common.allocate(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+                    common.allocate(
+                        A::dyn_rel_general_part_id(),
+                        relocation_entry_size::<C, A>(),
+                    );
                 }
                 RelocationRequirement::RelativeRelocation => {
                     // The .eh_frame writer always emits RELA because it can move individual
@@ -8462,7 +8841,10 @@ fn materialize_relocation_requirements<'data, C: ElfClass, A: Arch<Platform = El
                             Ok(())
                         })?;
                     } else {
-                        common.allocate(part_id::RELA_DYN_RELATIVE, C::RELA_ENTRY_SIZE);
+                        common.allocate(
+                            A::dyn_rel_relative_part_id(),
+                            relocation_entry_size::<C, A>(),
+                        );
                     }
                 }
             }
@@ -9045,6 +9427,7 @@ const LINKER_REPLACED_SECTION_RULES: &[SectionRule<'static>] = &[
 /// section.
 const LINKER_MANAGED_SECTION_RULES: &[SectionRule<'static>] = &[
     SectionRule::prefix(secnames::RELA_SECTION_NAME, SectionRuleOutcome::Discard),
+    SectionRule::prefix(secnames::REL_SECTION_NAME, SectionRuleOutcome::Discard),
     SectionRule::prefix(secnames::CREL_SECTION_NAME, SectionRuleOutcome::Discard),
     SectionRule::exact(
         secnames::NOTE_GNU_STACK_SECTION_NAME,
@@ -9195,7 +9578,7 @@ fn select_copy_relocation_alternatives<'data, C: ElfClass>(
     Ok(())
 }
 
-fn allocate_for_copy_relocations<'data, C: ElfClass>(
+fn allocate_for_copy_relocations<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     state: &layout::DynamicLayoutState<'data, Elf<C>>,
     common: &mut CommonGroupState<'data, Elf<C>>,
 ) -> Result {
@@ -9206,7 +9589,10 @@ fn allocate_for_copy_relocations<'data, C: ElfClass>(
         common.allocate(storage.part_id, storage.allocation_size);
 
         // Allocate space required for the copy relocation itself.
-        common.allocate(part_id::RELA_DYN_GENERAL, C::RELA_ENTRY_SIZE);
+        common.allocate(
+            A::dyn_rel_general_part_id(),
+            relocation_entry_size::<C, A>(),
+        );
     }
 
     Ok(())

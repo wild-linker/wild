@@ -80,6 +80,12 @@ pub struct WasmArgs {
     pub(crate) merge_data_segments: bool,
     pub(crate) import_undefined: bool,
     pub(crate) unresolved_symbols: UnresolvedSymbols,
+    /// Last explicit `--unresolved-symbols` policy, before `--allow-undefined` is applied.
+    unresolved_symbols_option: UnresolvedSymbolsOption,
+    /// Severity for `--unresolved-symbols=report-all`. True means errors (the default).
+    error_unresolved_symbols: bool,
+    /// `--allow-undefined` is applied after all arguments are parsed, matching wasm-ld.
+    allow_undefined: bool,
     pub(crate) allow_multiple_definition: bool,
     pub(crate) strip_debug: bool,
     pub(crate) strip_all: bool,
@@ -102,6 +108,32 @@ impl WasmArgs {
         self.export_memory
             .as_deref()
             .unwrap_or(DEFAULT_MEMORY_EXPORT_NAME)
+    }
+
+    fn apply_unresolved_symbols_policy(&mut self) {
+        if self.allow_undefined {
+            self.import_undefined = true;
+            self.unresolved_symbols = UnresolvedSymbols::Ignore;
+            return;
+        }
+
+        self.unresolved_symbols = match self.unresolved_symbols_option {
+            UnresolvedSymbolsOption::ReportAll => {
+                if self.error_unresolved_symbols {
+                    UnresolvedSymbols::Error
+                } else {
+                    UnresolvedSymbols::Warn
+                }
+            }
+            UnresolvedSymbolsOption::IgnoreAll => UnresolvedSymbols::Ignore,
+            UnresolvedSymbolsOption::ImportDynamic => {
+                // Wasm-ld imports unresolved functions under this policy. Wild doesn't support
+                // Wasm dynamic linking, so unresolved data/globals still fail like other
+                // non-imported symbols.
+                self.import_undefined = true;
+                UnresolvedSymbols::Error
+            }
+        };
     }
 
     pub(crate) fn memory_import(&self) -> Option<(&str, &str)> {
@@ -132,6 +164,14 @@ pub(crate) enum UnresolvedSymbols {
     Error,
     Warn,
     Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UnresolvedSymbolsOption {
+    #[default]
+    ReportAll,
+    IgnoreAll,
+    ImportDynamic,
 }
 
 impl Default for WasmArgs {
@@ -165,6 +205,9 @@ impl Default for WasmArgs {
             merge_data_segments: true,
             import_undefined: false,
             unresolved_symbols: UnresolvedSymbols::Error,
+            unresolved_symbols_option: UnresolvedSymbolsOption::default(),
+            error_unresolved_symbols: true,
+            allow_undefined: false,
             allow_multiple_definition: false,
             strip_debug: false,
             strip_all: false,
@@ -272,6 +315,7 @@ pub(crate) fn parse<S: AsRef<str>, I: Iterator<Item = S>>(
     }
 
     args.common.report_unrecognized()?;
+    args.apply_unresolved_symbols_policy();
 
     Ok(())
 }
@@ -645,8 +689,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("allow-undefined")
         .help("Allow undefined symbols in the output")
         .execute(|args, _modifier_stack| {
-            args.import_undefined = true;
-            args.unresolved_symbols = UnresolvedSymbols::Ignore;
+            args.allow_undefined = true;
             Ok(())
         });
 
@@ -664,9 +707,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("error-unresolved-symbols")
         .help("Report unresolved symbols as errors")
         .execute(|args, _modifier_stack| {
-            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
-                args.unresolved_symbols = UnresolvedSymbols::Error;
-            }
+            args.error_unresolved_symbols = true;
             Ok(())
         });
 
@@ -675,9 +716,21 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .long("warn-unresolved-symbols")
         .help("Report unresolved symbols as warnings")
         .execute(|args, _modifier_stack| {
-            if args.unresolved_symbols != UnresolvedSymbols::Ignore {
-                args.unresolved_symbols = UnresolvedSymbols::Warn;
-            }
+            args.error_unresolved_symbols = false;
+            Ok(())
+        });
+
+    parser
+        .declare_with_param()
+        .long("unresolved-symbols")
+        .help("Determine how to handle unresolved symbols")
+        .execute(|args, _modifier_stack, value| {
+            args.unresolved_symbols_option = match value {
+                "ignore-all" => UnresolvedSymbolsOption::IgnoreAll,
+                "report-all" => UnresolvedSymbolsOption::ReportAll,
+                "import-dynamic" => UnresolvedSymbolsOption::ImportDynamic,
+                _ => bail!("unknown --unresolved-symbols value: {value}"),
+            };
             Ok(())
         });
 

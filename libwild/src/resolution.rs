@@ -761,6 +761,12 @@ pub(crate) struct NotLoaded {
     pub(crate) section_id_range: SectionIdRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcfLeader {
+    pub(crate) file_id: FileId,
+    pub(crate) section_index: InputSectionIndex,
+}
+
 /// A section, but where we may or may not yet have decided to load it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SectionSlot {
@@ -775,6 +781,9 @@ pub(crate) enum SectionSlot {
 
     /// We've already loaded the section.
     Loaded(crate::layout::Section),
+
+    /// Folded into an identical leader section by ICF.
+    IcfFolded(IcfLeader),
 
     /// As for `Loaded`, but responsibility for allocating and writing the section is held by the
     /// epilogue due to being part of a sorted section.
@@ -959,7 +968,7 @@ fn assign_section_ids<'data, P: Platform>(
                     let Ok(input_header) = s.common.object.section(custom.index.into()) else {
                         continue;
                     };
-                    if args.emit_relocs() && input_header.is_rela() {
+                    if args.emit_relocs() && (input_header.is_rela() || input_header.is_rel()) {
                         let Some(target_sec_idx) = input_header.relocation_target() else {
                             obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
                             continue;
@@ -983,9 +992,14 @@ fn assign_section_ids<'data, P: Platform>(
                             continue;
                         };
 
+                        let prefix: &[u8] = if input_header.is_rel() {
+                            b".rel"
+                        } else {
+                            b".rela"
+                        };
                         let mut full_name =
-                            Vec::with_capacity(5 + primary_target_name.bytes().len());
-                        full_name.extend_from_slice(b".rela");
+                            Vec::with_capacity(prefix.len() + primary_target_name.bytes().len());
+                        full_name.extend_from_slice(prefix);
                         full_name.extend_from_slice(primary_target_name.bytes());
                         let name_bytes: &'data [u8] = allocator.alloc_slice_copy(&full_name);
 
@@ -1798,7 +1812,7 @@ fn resolve_section<'data, P: Platform>(
         P::lookup_for_partial_link(section_name, input_section, args)
     } else if args.emit_relocs() && input_section.is_crel() {
         bail!("CREL with --emit-relocs isn't yet supported: {obj}");
-    } else if args.emit_relocs() && input_section.is_rela() {
+    } else if args.emit_relocs() && (input_section.is_rela() || input_section.is_rel()) {
         SectionRuleOutcome::Custom
     } else {
         layout_rules

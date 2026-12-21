@@ -97,6 +97,33 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// Whether the first reserved GOT header entry holds the address of the `.dynamic` section.
     const GOT_PLT_HEADER_ENTRY_0_IS_DYNAMIC: bool = false;
 
+    /// Default ELF relocation section type (`sht::RELA` or `sht::REL`).
+    const DEFAULT_RELOCATION_TYPE: linker_utils::elf::SectionType = linker_utils::elf::sht::RELA;
+
+    fn plt_rel_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_PLT
+        } else {
+            crate::elf::part_id::RELA_PLT
+        }
+    }
+
+    fn dyn_rel_relative_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_DYN_RELATIVE
+        } else {
+            crate::elf::part_id::RELA_DYN_RELATIVE
+        }
+    }
+
+    fn dyn_rel_general_part_id() -> PartId {
+        if Self::DEFAULT_RELOCATION_TYPE == linker_utils::elf::sht::REL {
+            crate::elf::part_id::REL_DYN_GENERAL
+        } else {
+            crate::elf::part_id::RELA_DYN_GENERAL
+        }
+    }
+
     /// Returns the identifier to be written into the output file that identifies the file as
     /// belonging to this architecture. e.g. for ELF, this is the header magic for the architecture.
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier;
@@ -224,6 +251,12 @@ pub(crate) trait Arch: Send + Sync + 'static {
     fn is_disallowed_in_shared_object(
         _r_type: <Self::Platform as Platform>::RelocationInfo,
     ) -> bool {
+        false
+    }
+
+    /// Returns true if the given relocation type is only supported with a zero addend. Default is
+    /// false (allow any addend).
+    fn requires_zero_addend(_r_type: <Self::Platform as Platform>::RelocationInfo) -> bool {
         false
     }
 
@@ -681,6 +714,19 @@ pub(crate) trait Platform:
         Ok(())
     }
 
+    /// Fold identical sections after GC and string merging. Returns true if any sections were
+    /// folded.
+    fn icf_sections<'data, A: Arch<Platform = Self>>(
+        _groups: &mut [layout::GroupState<'data, Self>],
+        _symbol_db: &SymbolDb<'data, Self>,
+        _per_symbol_flags: &crate::value_flags::PerSymbolFlags,
+        _output_sections: &OutputSections<'data, Self>,
+        _merged_strings: &OutputSectionMap<crate::string_merging::MergedStringsSection<'data>>,
+        _thunk_layout_builder: Option<&crate::thunks::ThunkLayoutBuilder>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The dynamic object will be linked against. This is a chance to perform extra initialisation
     /// of `state`.
     fn activate_dynamic<'data>(
@@ -689,14 +735,14 @@ pub(crate) trait Platform:
     ) {
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: Arch<Platform = Self>>(
         _prelude: &mut layout::PreludeLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
         _resources: &layout::GraphResources<'data, 'scope, Self>,
     ) {
     }
 
-    fn finalise_sizes_dynamic<'data>(
+    fn finalise_sizes_dynamic<'data, A: Arch<Platform = Self>>(
         _object: &mut layout::DynamicLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
     ) -> Result {
@@ -837,6 +883,7 @@ pub(crate) trait Platform:
         _merge_target: OutputSectionId,
         _output_sections: &OutputSections<'data, Self>,
         _section_id: OutputSectionId,
+        _should_load_headers: bool,
     ) -> Result {
         Ok(())
     }
@@ -946,7 +993,8 @@ pub(crate) trait Platform:
     }
 
     /// Called when a section is loaded (not GCed). Implementations should process any exception
-    /// frame data related to the loaded section.
+    /// frame data related to the loaded section. Space shouldn't be allocated here, since the
+    /// section might later be dropped (e.g. by ICF).
     fn non_empty_section_loaded<'data, 'scope, A: Arch<Platform = Self>>(
         _object: &mut layout::ObjectLayoutState<'data, Self>,
         _common: &mut layout::CommonGroupState<'data, Self>,
@@ -1141,7 +1189,7 @@ pub(crate) trait Platform:
         Ok(())
     }
 
-    fn allocate_resolution(
+    fn allocate_resolution<A: Arch<Platform = Self>>(
         _flags: ValueFlags,
         _mem_sizes: &mut OutputSectionPartMap<u64>,
         _output_kind: OutputKind,
@@ -1697,6 +1745,10 @@ pub(crate) trait SectionHeader: std::fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    fn is_rel(&self) -> bool {
+        false
+    }
+
     fn is_crel(&self) -> bool {
         false
     }
@@ -1819,7 +1871,15 @@ pub(crate) trait Relocation: Send + Sync + Copy + 'static {
 
     fn offset(&self) -> u64;
 
-    fn addend(&self) -> i64;
+    fn addend<A: Arch<Platform = Self::Platform>>(&self, section_bytes: &[u8]) -> Result<i64> {
+        self.addend_at_offset::<A>(section_bytes, self.offset())
+    }
+
+    fn addend_at_offset<A: Arch<Platform = Self::Platform>>(
+        &self,
+        section_bytes: &[u8],
+        offset: u64,
+    ) -> Result<i64>;
 }
 
 pub(crate) trait RelocationSequence<'data> {
@@ -1931,10 +1991,11 @@ pub(crate) trait SectionAttributes:
 
 pub(crate) struct SourceInfo(pub(crate) Option<SourceInfoDetails>);
 
-#[derive(Debug)]
-pub(crate) struct SourceInfoDetails {
-    pub(crate) path: PathBuf,
-    pub(crate) line: u64,
+/// Source location of a reference, when available from debug information.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SourceInfoDetails {
+    pub path: PathBuf,
+    pub line: u64,
 }
 
 /// An index into the exception frames for an object. Interpretation of the value is up to the
