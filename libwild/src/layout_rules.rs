@@ -486,11 +486,14 @@ impl<'data> LayoutRulesBuilder<'data> {
                                                 sorted: pattern.sorted,
                                             };
 
-                                            let outcome = SectionRuleOutcome::section_rule_from_id::<
-                                                P,
-                                            >(
-                                                primary_section_id, output_info
-                                            );
+                                            let outcome = if pattern.sort_by_init_priority {
+                                                SectionRuleOutcome::SortedSection(output_info)
+                                            } else {
+                                                SectionRuleOutcome::section_rule_from_id::<P>(
+                                                    primary_section_id,
+                                                    output_info,
+                                                )
+                                            };
 
                                             self.add_section_rule(
                                                 SectionRule::with_excluded_files(

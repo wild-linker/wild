@@ -248,6 +248,7 @@ pub(crate) enum Expression<'a> {
 pub(crate) struct SectionPattern<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) sorted: bool,
+    pub(crate) sort_by_init_priority: bool,
     pub(crate) exclude_files: Vec<&'a [u8]>,
 }
 
@@ -1461,11 +1462,19 @@ fn parse_matcher_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<Mat
     })
 }
 
-fn parse_sort(input: &mut &BStr) -> winnow::Result<bool> {
+#[derive(Clone, Copy)]
+enum SortKind {
+    Name,
+    Alignment,
+    InitPriority,
+}
+
+fn parse_sort(input: &mut &BStr) -> winnow::Result<SortKind> {
     let sort_kw = alt((
-        "SORT_BY_NAME".map(|_| true),
-        "SORT_BY_ALIGNMENT".map(|_| false),
-        "SORT".map(|_| true),
+        "SORT_BY_INIT_PRIORITY".map(|_| SortKind::InitPriority),
+        "SORT_BY_NAME".map(|_| SortKind::Name),
+        "SORT_BY_ALIGNMENT".map(|_| SortKind::Alignment),
+        "SORT".map(|_| SortKind::Name),
     ))
     .parse_next(input)?;
     Ok(sort_kw)
@@ -1491,7 +1500,8 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
         .parse_next(input)?
         .unwrap_or_default();
     let sort_kw = opt(parse_sort).parse_next(input)?;
-    let sorted = sort_kw.unwrap_or(false);
+    let sorted = matches!(sort_kw, Some(SortKind::Name));
+    let sort_by_init_priority = matches!(sort_kw, Some(SortKind::InitPriority));
 
     if sort_kw.is_some() {
         skip_comments_and_whitespace(input)?;
@@ -1521,6 +1531,7 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
     Ok(SectionPattern {
         name,
         sorted,
+        sort_by_init_priority,
         exclude_files,
     })
 }
@@ -1765,11 +1776,13 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                sort_by_init_priority: false,
                                 exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                sort_by_init_priority: false,
                                 exclude_files: Vec::new(),
                             },
                         ],
@@ -1780,6 +1793,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            sort_by_init_priority: false,
                             exclude_files: Vec::new(),
                         }],
                     }),
@@ -1807,6 +1821,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b"___ksymtab+",
                         sorted: false,
+                        sort_by_init_priority: false,
                         exclude_files: Vec::new(),
                     }],
                 })],
@@ -1867,6 +1882,7 @@ mod tests {
                                         input_section_name_patterns: vec![SectionPattern {
                                             name: b".rodata.foo",
                                             sorted: false,
+                                            sort_by_init_priority: false,
                                             exclude_files: Vec::new(),
                                         }],
                                     }),
@@ -2018,11 +2034,13 @@ mod tests {
                             SectionPattern {
                                 name: b".text",
                                 sorted: false,
+                                sort_by_init_priority: false,
                                 exclude_files: Vec::new(),
                             },
                             SectionPattern {
                                 name: b".text2",
                                 sorted: false,
+                                sort_by_init_priority: false,
                                 exclude_files: Vec::new(),
                             },
                         ],
@@ -2033,6 +2051,7 @@ mod tests {
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
                             sorted: false,
+                            sort_by_init_priority: false,
                             exclude_files: Vec::new(),
                         }],
                     }),
@@ -2060,6 +2079,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".ctors",
                         sorted: false,
+                        sort_by_init_priority: false,
                         exclude_files: Vec::new(),
                     }],
                 })],
@@ -2086,6 +2106,7 @@ mod tests {
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".init",
                         sorted: false,
+                        sort_by_init_priority: false,
                         exclude_files: Vec::new(),
                     }],
                 })],
@@ -2120,6 +2141,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    sort_by_init_priority: false,
                                     exclude_files: Vec::new(),
                                 }],
                             })],
@@ -2166,6 +2188,7 @@ mod tests {
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
                                     sorted: false,
+                                    sort_by_init_priority: false,
                                     exclude_files: Vec::new(),
                                 }],
                             })],

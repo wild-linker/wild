@@ -56,7 +56,7 @@ end lists the features required to link the Linux kernel.
 | Numeric address between section name and `:` (e.g. `name 0 : { ... }`) | 🧪 | Only numeric literals are currently supported |
 | `SORT(...)`, `SORT_BY_NAME(...)` | ✅ | |
 | `SORT_BY_ALIGNMENT(...)` | ✅ | Parsed and ignored, as sections are sorted by alignment by default |
-| `SORT_BY_INIT_PRIORITY(...)` | 📅 | |
+| `SORT_BY_INIT_PRIORITY(...)` | 🧪 | Supported for `.init_array*`, `.fini_array*`, `.ctors*`, and `.dtors*` sections |
 | `EXCLUDE_FILE(...)` inside input section matchers | ✅ | |
 | `BYTE(expr)`, `SHORT(expr)`, `LONG(expr)`, `QUAD(expr)` output data | ❌ | |
 | `SUBALIGN(n)` forced input alignment | ❌ | |
