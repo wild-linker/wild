@@ -4614,6 +4614,12 @@ fn apply_relocation<
 
             return Ok(RelocationModifier::Normal);
         }
+        // A relaxation deleted the instruction that this relocation applies to.
+        _ if A::supports_size_reduction_relaxations()
+            && relax_deltas.is_some_and(|deltas| deltas.delta_bytes_at(rel.offset()) != 0) =>
+        {
+            return Ok(RelocationModifier::Normal);
+        }
         RelocationKind::Relative if rel.symbol().is_none() => {
             if layout.symbol_db.output_kind.is_position_independent() {
                 bail!(
@@ -4663,6 +4669,12 @@ fn apply_relocation<
     {
         bail!(
             "relocation {} cannot be used against symbol; recompile with -fPIC",
+            A::rel_type_to_string(r_type)
+        );
+    }
+    if addend != 0 && A::requires_zero_addend(r_type) {
+        bail!(
+            "relocation {} with non-zero addend {addend} is not supported",
             A::rel_type_to_string(r_type)
         );
     }

@@ -8,6 +8,7 @@ use crate::file_writer::SizedOutput;
 use crate::file_writer::split_output_into_sections;
 use crate::layout::Layout;
 use crate::platform::Arch;
+use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
@@ -1763,27 +1764,8 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
             }
         }
 
-        // Linker-synthesised functions / globals.
-        if let Some(idx) = names.memory_base_global {
-            set_name_first_wins(&mut global_names, idx, "__memory_base");
-        }
-        if let Some(idx) = names.table_base_global {
-            set_name_first_wins(&mut global_names, idx, "__table_base");
-        }
-        if let Some(idx) = names.stack_pointer_global {
-            set_name_first_wins(&mut global_names, idx, "__stack_pointer");
-        }
-        if let Some(idx) = names.tls_base_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_base");
-        }
-        if let Some(idx) = names.tls_size_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_size");
-        }
-        if let Some(idx) = names.tls_align_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_align");
-        }
-        for &(known, idx) in &names.data_address_globals {
-            set_name_first_wins(&mut global_names, idx, <&str>::from(known));
+        for &(index, name) in &names.linker_globals {
+            set_name_first_wins(&mut global_names, index, name);
         }
         if let Some(got_base) = names.got_mem_global_base {
             got_mem_names.reserve(names.got_mem.len());
@@ -1820,17 +1802,8 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
                 set_name_first_wins(&mut global_names, got_base + i as u32, name.as_str());
             }
         }
-        if let Some(idx) = names.call_ctors_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_call_ctors");
-        }
-        if let Some(idx) = names.init_tls_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_init_tls");
-        }
-        if let Some(idx) = names.init_memory_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_init_memory");
-        }
-        for &idx in &names.undefined_stub_funcs {
-            set_name_first_wins(&mut function_names, idx, "undefined_stub");
+        for &(index, name) in &names.linker_functions {
+            set_name_first_wins(&mut function_names, index, name);
         }
     }
 
@@ -2135,9 +2108,7 @@ pub(crate) fn build_target_features_section<'a>(
 ) -> Result<Option<wasm_encoder::CustomSection<'static>>> {
     // `--no-check-features` with `--features` keeps only the explicit names.
     let (mut used, disallowed) = if explicit_features.is_none() || check_features {
-        crate::wasm::collect_target_feature_sets(
-            features.iter().map(|entry| (entry.file_id, entry.feature)),
-        )?
+        crate::wasm::collect_target_feature_sets(features)?
     } else {
         (HashSet::new(), Default::default())
     };
