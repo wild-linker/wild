@@ -587,7 +587,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             *entry = Some(file.state);
         }
         let mut loaded = self.extract_all(&mut files_by_index, plugin)?;
-        self.include_synthetic_objects(args, &mut loaded, plugin, herd)?;
+        self.include_synthetic_objects(args, &mut loaded, herd, args.synthetic_objects(), false)?;
         Ok(loaded)
     }
 
@@ -662,15 +662,17 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         Ok(loaded)
     }
 
-    fn include_synthetic_objects<P: Platform>(
+    pub(crate) fn include_synthetic_objects<P: Platform>(
         &mut self,
         args: &'data P::Args,
         loaded: &mut LoadedInputs<'data, P>,
-        plugin: &mut Option<LtoBackend<'data>>,
         herd: &'data Herd,
-    ) -> Result {
+        objects: impl Iterator<Item = (&'data Path, &'data [u8])>,
+        archive_semantics: bool,
+    ) -> Result<Vec<&'data [u8]>> {
+        let mut hidden_names = Vec::new();
         let allocator = herd.get();
-        for (path, bytes) in args.synthetic_objects() {
+        for (path, bytes) in objects {
             let input_file = &*self.inputs_arena.alloc(InputFile {
                 filename: path.to_owned(),
                 original_filename: path.to_owned(),
@@ -679,6 +681,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 // as an object file.
                 modifiers: Modifiers {
                     temporary: true,
+                    archive_semantics,
                     ..Default::default()
                 },
                 data: InputStorage::Empty,
@@ -696,68 +699,21 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 data: bytes,
                 modifiers: input_ref.file.modifiers,
             };
-            let record =
-                InputRecord::Object(ParsedInputObject::new(&input_bytes, args, &allocator));
-            loaded.add_record(record, plugin);
-            self.loaded_files.push(input_file);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn include_arch_synthetic_objects<
-        P: Platform,
-        A: crate::platform::Arch<Platform = P>,
-    >(
-        &self,
-        args: &'data P::Args,
-        loaded: &mut LoadedInputs<'data, P>,
-        herd: &'data Herd,
-    ) -> Result<Vec<&'data [u8]>> {
-        let mut names = Vec::new();
-        if loaded.objects.is_empty() && loaded.lto_objects.is_empty() {
-            return Ok(names);
-        }
-        let objects = A::synthetic_archive_objects();
-        if objects.is_empty() {
-            return Ok(names);
-        }
-        let allocator = herd.get();
-        for (name, bytes) in objects {
-            let input_file = &*self.inputs_arena.alloc(InputFile {
-                filename: PathBuf::from(name),
-                original_filename: PathBuf::from(name),
-                searched_filename: None,
-                modifiers: Modifiers {
-                    temporary: true,
-                    archive_semantics: true,
-                    ..Default::default()
-                },
-                data: InputStorage::Empty,
-            });
-            let input_ref = InputRef {
-                file: input_file.as_ref(),
-                data: bytes.as_slice(),
-                entry: None,
-            };
-            let kind = FileKind::identify_bytes(bytes, false)
-                .with_context(|| format!("Failed to identify {input_ref}"))?;
-            let input_bytes = InputBytes {
-                kind,
-                input: input_ref,
-                data: bytes.as_slice(),
-                modifiers: input_ref.file.modifiers,
-            };
-            let parsed = ParsedInputObject::<P>::new(&input_bytes, args, &allocator)?;
-            if self.has_dynamic {
-                for sym in parsed.object.symbols_iter() {
+            let parsed = ParsedInputObject::<P>::new(&input_bytes, args, &allocator);
+            if !archive_semantics {
+                self.loaded_files.push(input_file);
+            } else if self.has_dynamic
+                && let Ok(obj) = &parsed
+            {
+                for sym in obj.object.symbols_iter() {
                     if sym.is_hidden() && !sym.is_local() && !sym.is_undefined() {
-                        names.push(parsed.object.symbol_name(sym)?);
+                        hidden_names.push(obj.object.symbol_name(sym)?);
                     }
                 }
             }
-            loaded.objects.push(Ok(parsed));
+            loaded.objects.push(parsed);
         }
-        Ok(names)
+        Ok(hidden_names)
     }
 
     fn extract_file<P: Platform>(

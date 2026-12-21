@@ -398,10 +398,15 @@ impl<F: FileSystem> Linker<F> {
 
         let output_kind = OutputKind::new(args, file_loader);
 
-        let hidden_synthetic_names = if output_kind.is_partial_link() {
+        let hidden_synthetic_names = if output_kind.is_partial_link()
+            || (loaded.objects.is_empty() && loaded.lto_objects.is_empty())
+        {
             Vec::new()
         } else {
-            file_loader.include_arch_synthetic_objects::<P, A>(args, &mut loaded, &self.herd)?
+            let helpers = A::synthetic_archive_objects()
+                .iter()
+                .map(|(name, data)| (Path::new(name), data.as_slice()));
+            file_loader.include_synthetic_objects(args, &mut loaded, &self.herd, helpers, true)?
         };
 
         let input_that_is_output = file_loader.find_inputs_that_are_output(args.output());
