@@ -926,6 +926,7 @@ pub(crate) trait Platform:
         args: &Self::Args,
         groups: &'files mut [layout::GroupState<'data, Self>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        output_sections: &OutputSections<'data, Self>,
     ) -> Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,
@@ -1096,6 +1097,40 @@ pub(crate) trait Platform:
     /// Given the name of an init/fini section, returns the sort priority, if any.
     fn init_section_priority(_name: &[u8]) -> Option<u32> {
         None
+    }
+
+    fn is_special_section(_name: &[u8]) -> bool {
+        false
+    }
+
+    fn record_special_section(
+        _ext: &mut Self::ResolvedObjectExt<'_>,
+        _index: crate::input_section_id::InputSectionIndex,
+        _name: &[u8],
+        _primary: OutputSectionId,
+        _alignment: crate::alignment::Alignment,
+    ) {
+    }
+
+    fn apply_special_section_secondaries(
+        _ext: &Self::ResolvedObjectExt<'_>,
+        _sections: &[crate::resolution::SectionSlot],
+        _section_part_ids: &mut [crate::part_id::PartId],
+        _output_sections: &mut OutputSections<Self>,
+    ) {
+    }
+
+    fn record_loaded_special_section(
+        _ext: &mut Self::ObjectLayoutStateExt<'_>,
+        _index: crate::input_section_id::InputSectionIndex,
+    ) {
+    }
+
+    fn assign_special_section_addresses<'data>(
+        _group_states: &mut [crate::layout::GroupState<'data, Self>],
+        _epilogue_offsets: &mut OutputSectionPartMap<u64>,
+        _finalise_sizes_ext: &Self::FinaliseSizesExt<'data>,
+    ) {
     }
 
     /// Check that there aren't any platform-specific symbols defined that shouldn't be.
