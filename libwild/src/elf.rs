@@ -52,6 +52,7 @@ use crate::output_section_id::OutputOrder;
 use crate::output_section_id::OutputOrderBuilder;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::OutputSections;
+use crate::output_section_id::ResolvedInsertDirective;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionName;
 use crate::output_section_id::SectionOutputInfo;
@@ -951,6 +952,38 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     type GcUnit = SectionGcUnit;
 
     fn validate_layout(layout: &layout::Layout<Self>) -> Result {
+        if layout.output_order.has_inserts {
+            let mut relro_count = 0;
+            let mut tls_count = 0;
+            for segment in &layout.segment_layouts.segments {
+                if segment.sizes.mem_size == 0 {
+                    continue;
+                }
+                match layout.program_segments.segment_def(segment.id).segment_type {
+                    pt::GNU_RELRO => relro_count += 1,
+                    pt::TLS => tls_count += 1,
+                    _ => {}
+                }
+            }
+            if tls_count > 1 {
+                bail!("INSERT makes TLS sections non-contiguous");
+            }
+            if relro_count > 1 {
+                bail!("INSERT makes RELRO sections non-contiguous");
+            }
+            let mut saw_tbss = false;
+            for &id in layout.output_order.file_order() {
+                let attrs = layout.output_sections.output_info(id).section_attributes;
+                if !attrs.is_tls() || layout.section_layouts.get(id).mem_size == 0 {
+                    continue;
+                }
+                if attrs.is_no_bits() {
+                    saw_tbss = true;
+                } else if saw_tbss {
+                    bail!("INSERT places initialized TLS after uninitialized TLS");
+                }
+            }
+        }
         check_segment_permissions(layout)
     }
 
@@ -2883,77 +2916,75 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         secondary: &OutputSectionMap<Vec<OutputSectionId>>,
         location_counters: &[crate::layout_rules::LocationCounter<'data>],
     ) -> (OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>) {
-        let mut builder = OutputOrderBuilder::<Self>::new(
-            Self::program_segment_defs().to_vec(),
-            output_kind,
-            output_sections,
-            secondary,
-            false,
-            location_counters,
-        );
-
-        builder.add_section(crate::output_section_id::FILE_HEADER);
-        builder.add_section(output_section_id::PROGRAM_HEADERS);
-        builder.add_section(output_section_id::NOTE_GNU_PROPERTY);
-        builder.add_section(output_section_id::NOTE_GNU_BUILD_ID);
-        builder.add_section(output_section_id::INTERP);
-        builder.add_section(output_section_id::NOTE_ABI_TAG);
-        builder.add_section(output_section_id::HASH);
-        builder.add_section(output_section_id::GNU_HASH);
-        builder.add_section(output_section_id::DYNSYM);
-        builder.add_section(output_section_id::DYNSTR);
-        builder.add_section(output_section_id::GNU_VERSION);
-        builder.add_section(output_section_id::GNU_VERSION_D);
-        builder.add_section(output_section_id::GNU_VERSION_R);
-        builder.add_section(output_section_id::RELA_DYN_RELATIVE);
-        builder.add_section(output_section_id::RELR_DYN);
-        builder.add_section(output_section_id::RELA_PLT);
-        builder.add_section(output_section_id::RODATA);
-        builder.add_section(output_section_id::EH_FRAME_HDR);
-        builder.add_section(output_section_id::EH_FRAME);
-        builder.add_section(output_section_id::SFRAME);
-        builder.add_section(output_section_id::GCC_EXCEPT_TABLE);
-        builder.add_sections(&custom.ro);
-
-        builder.add_section(output_section_id::PLT_GOT);
-        builder.add_section(output_section_id::INIT);
-        builder.add_section(output_section_id::FINI);
-        builder.add_sections(&custom.exec);
-        // We want ThunkConfig::primary_function_part_id to be more or less last, since we only
-        // support generating thunks before the primary_function_part, not after.
-        builder.add_section(output_section_id::TEXT);
-
-        builder.add_section(output_section_id::TDATA);
-        builder.add_sections(&custom.tdata);
-        builder.add_section(output_section_id::TBSS);
-        builder.add_sections(&custom.tbss);
-        builder.add_section(output_section_id::INIT_ARRAY);
-        builder.add_section(output_section_id::FINI_ARRAY);
-        builder.add_section(output_section_id::PREINIT_ARRAY);
-        builder.add_section(output_section_id::DATA_REL_RO);
-        builder.add_section(output_section_id::DYNAMIC);
-        builder.add_section(output_section_id::GOT);
-        builder.add_section(output_section_id::TOC);
-        builder.add_section(output_section_id::RELRO_PADDING);
-        builder.add_section(output_section_id::DATA);
-        builder.add_sections(&custom.data);
-        builder.add_section(output_section_id::SDATA);
-        builder.add_section(output_section_id::SBSS);
-        builder.add_section(output_section_id::BSS);
-        builder.add_sections(&custom.bss);
-
-        builder.add_sections(&custom.nonalloc);
-        builder.add_section(output_section_id::GDB_INDEX);
-        builder.add_section(output_section_id::COMMENT);
-        builder.add_section(output_section_id::RISCV_ATTRIBUTES);
-        builder.add_section(output_section_id::SHSTRTAB);
-        builder.add_section(output_section_id::SYMTAB_LOCAL);
-        builder.add_section(output_section_id::SYMTAB_SHNDX_LOCAL);
-        builder.add_section(output_section_id::STRTAB);
-        builder.add_section(output_section_id::PARTIAL_LINKING_SINGLETONS);
-        builder.add_section(output_section_id::SECTION_HEADERS);
-
+        let mut builder =
+            default_order_builder::<C>(output_kind, output_sections, secondary, location_counters);
+        builder.add_sections(&default_output_order(custom));
         builder.build()
+    }
+
+    fn build_output_order_with_inserts<'data>(
+        custom: &CustomSectionIds,
+        output_kind: OutputKind,
+        output_sections: &OutputSections<'data, Self>,
+        secondary: &OutputSectionMap<Vec<OutputSectionId>>,
+        location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        insert_directives: &[ResolvedInsertDirective<'_>],
+    ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        enum Entry {
+            Section(OutputSectionId),
+            LocationCounters(usize, usize),
+        }
+
+        let mut sections = default_output_order(custom);
+        for dir in insert_directives {
+            sections.retain(|id| !dir.sections.contains(id));
+        }
+        let mut order: Vec<_> = sections.into_iter().map(Entry::Section).collect();
+        // Section-less blocks refer to the boundary of the target itself.
+        // Place them once the neighbouring sections are known.
+        let blocks = insert_directives
+            .iter()
+            .filter(|dir| !dir.sections.is_empty());
+        let markers = insert_directives
+            .iter()
+            .filter(|dir| dir.sections.is_empty());
+        for dir in blocks.chain(markers) {
+            let Some(pos) = order
+                .iter()
+                .position(|entry| matches!(entry, Entry::Section(id) if *id == dir.target))
+            else {
+                bail!(
+                    "Unable to insert {} {}: target section not in output order",
+                    dir.position.as_str(),
+                    output_sections.display_name(dir.target)
+                );
+            };
+            let index = match dir.position {
+                linker_script::InsertPosition::Before => pos,
+                linker_script::InsertPosition::After => pos + 1,
+            };
+            let (start, end) = dir.trailing_location_counters;
+            // A later INSERT AFTER may go between the last section and these commands.
+            let trailing = (start < end).then_some(Entry::LocationCounters(start, end));
+            order.splice(
+                index..index,
+                dir.sections
+                    .iter()
+                    .copied()
+                    .map(Entry::Section)
+                    .chain(trailing),
+            );
+        }
+
+        let mut builder =
+            default_order_builder::<C>(output_kind, output_sections, secondary, location_counters);
+        for entry in order {
+            match entry {
+                Entry::Section(id) => builder.add_section(id),
+                Entry::LocationCounters(start, end) => builder.emit_location_counters(start, end),
+            }
+        }
+        Ok(builder.build())
     }
 
     fn build_output_order_with_phdrs_table<'data>(
@@ -3185,10 +3216,13 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
                 while let Some((_, seg_id)) = it.next_if(|&(cat, _)| cat == 3) {
                     builder.push_event(OrderEvent::SegmentEnd(seg_id));
                 }
+                if let Some(base_lc_idx) = output_sections.base_address_lc_idx() {
+                    builder.emit_location_counters(base_lc_idx, base_lc_idx + 1);
+                }
                 let sec_info = output_sections.output_info(section_id);
                 if let Some(ref loc_info) = sec_info.location_info {
-                    let (_, lc_stop) = loc_info.location_counters;
-                    builder.emit_location_counters_up_to(lc_stop);
+                    let (lc_start, lc_stop) = loc_info.location_counters;
+                    builder.emit_location_counters(lc_start, lc_stop);
                 }
                 for (_, seg_id) in it {
                     builder.push_event(OrderEvent::SegmentStart(seg_id));
@@ -3196,8 +3230,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             } else {
                 let sec_info = output_sections.output_info(section_id);
                 if let Some(ref loc_info) = sec_info.location_info {
-                    let (_, lc_stop) = loc_info.location_counters;
-                    builder.emit_location_counters_up_to(lc_stop);
+                    let (lc_start, lc_stop) = loc_info.location_counters;
+                    builder.emit_location_counters(lc_start, lc_stop);
                 }
                 for (seg_idx, segment) in starts.iter().enumerate().take(num_phdrs) {
                     let entry = segment_entries[seg_idx];
@@ -3441,11 +3475,14 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             builder.push_event(OrderEvent::Section(output_section_id::PROGRAM_HEADERS));
         }
 
+        if let Some(base_lc_idx) = output_sections.base_address_lc_idx() {
+            builder.emit_location_counters(base_lc_idx, base_lc_idx + 1);
+        }
         if let Some(first_alloc_id) = first_alloc {
             let sec_info = output_sections.output_info(first_alloc_id);
             if let Some(ref loc_info) = sec_info.location_info {
-                let (_, lc_stop) = loc_info.location_counters;
-                builder.emit_location_counters_up_to(lc_stop);
+                let (lc_start, lc_stop) = loc_info.location_counters;
+                builder.emit_location_counters(lc_start, lc_stop);
             }
         }
         emit_orphans(&mut builder, Placement::BeforeStart);
@@ -3455,8 +3492,8 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
             let sec_info = output_sections.output_info(section_id);
             if let Some(ref loc_info) = sec_info.location_info {
-                let (_, lc_stop) = loc_info.location_counters;
-                builder.emit_location_counters_up_to(lc_stop);
+                let (lc_start, lc_stop) = loc_info.location_counters;
+                builder.emit_location_counters(lc_start, lc_stop);
             }
             builder.add_section(section_id);
 
@@ -3464,7 +3501,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         }
         emit_orphans(&mut builder, Placement::AfterEnd);
 
-        builder.emit_location_counters_up_to(builder.num_location_counters());
+        builder.emit_location_counters(0, builder.num_location_counters());
 
         for &id in &custom.nonalloc {
             if id != output_section_id::RISCV_ATTRIBUTES {
@@ -3706,11 +3743,35 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
     fn adjust_empty_linker_script_section_flags<'data>(
         linker_scripts: &[&SequencedLinkerScript<'data, Self>],
+        inserts: &[ResolvedInsertDirective<'_>],
         output_sections: &mut OutputSections<'data, Self>,
         must_keep_sections: &OutputSectionMap<bool>,
     ) {
         let mut current_flags = shf::ALLOC;
 
+        for ins in inserts {
+            let target = output_sections
+                .section_infos
+                .get(ins.target)
+                .section_attributes;
+            if target.is_null() {
+                continue;
+            }
+            for &id in ins.sections {
+                let attrs = &mut output_sections.section_infos.get_mut(id).section_attributes;
+                if id.is_custom::<Self>()
+                    && !attrs.has_input_sections
+                    && *must_keep_sections.get(id)
+                {
+                    attrs.flags = target.flags
+                        & (shf::ALLOC | shf::WRITE | shf::EXECINSTR)
+                            .without(attrs.overrides.avoid_propagation);
+                    if attrs.ty == sht::NULL {
+                        attrs.ty = sht::PROGBITS;
+                    }
+                }
+            }
+        }
         for script in linker_scripts {
             for &section_id in &script.parsed.ordered_sections {
                 let info = output_sections.section_infos.get_mut(section_id);
@@ -3727,6 +3788,95 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             }
         }
     }
+}
+
+fn default_order_builder<'scope, 'data, C: ElfClass>(
+    output_kind: OutputKind,
+    output_sections: &'scope OutputSections<'data, Elf<C>>,
+    secondary: &'scope OutputSectionMap<Vec<OutputSectionId>>,
+    location_counters: &'scope [crate::layout_rules::LocationCounter<'data>],
+) -> OutputOrderBuilder<'scope, 'data, Elf<C>> {
+    OutputOrderBuilder::new(
+        <Elf<C> as Platform>::program_segment_defs().to_vec(),
+        output_kind,
+        output_sections,
+        secondary,
+        false,
+        location_counters,
+    )
+}
+
+fn default_output_order(custom: &CustomSectionIds) -> Vec<OutputSectionId> {
+    let mut order = Vec::new();
+    order.extend_from_slice(&[
+        crate::output_section_id::FILE_HEADER,
+        output_section_id::PROGRAM_HEADERS,
+        output_section_id::NOTE_GNU_PROPERTY,
+        output_section_id::NOTE_GNU_BUILD_ID,
+        output_section_id::INTERP,
+        output_section_id::NOTE_ABI_TAG,
+        output_section_id::HASH,
+        output_section_id::GNU_HASH,
+        output_section_id::DYNSYM,
+        output_section_id::DYNSTR,
+        output_section_id::GNU_VERSION,
+        output_section_id::GNU_VERSION_D,
+        output_section_id::GNU_VERSION_R,
+        output_section_id::RELA_DYN_RELATIVE,
+        output_section_id::RELR_DYN,
+        output_section_id::RELA_PLT,
+        output_section_id::RODATA,
+        output_section_id::EH_FRAME_HDR,
+        output_section_id::EH_FRAME,
+        output_section_id::SFRAME,
+        output_section_id::GCC_EXCEPT_TABLE,
+    ]);
+    order.extend_from_slice(&custom.ro);
+
+    order.extend_from_slice(&[
+        output_section_id::PLT_GOT,
+        output_section_id::INIT,
+        output_section_id::FINI,
+    ]);
+    order.extend_from_slice(&custom.exec);
+    // We want ThunkConfig::primary_function_part_id to be more or less last, since we only
+    // support generating thunks before the primary_function_part, not after.
+    order.push(output_section_id::TEXT);
+
+    order.push(output_section_id::TDATA);
+    order.extend_from_slice(&custom.tdata);
+    order.push(output_section_id::TBSS);
+    order.extend_from_slice(&custom.tbss);
+    order.extend_from_slice(&[
+        output_section_id::INIT_ARRAY,
+        output_section_id::FINI_ARRAY,
+        output_section_id::PREINIT_ARRAY,
+        output_section_id::DATA_REL_RO,
+        output_section_id::DYNAMIC,
+        output_section_id::GOT,
+        output_section_id::TOC,
+        output_section_id::RELRO_PADDING,
+        output_section_id::DATA,
+    ]);
+    order.extend_from_slice(&custom.data);
+    order.push(output_section_id::SDATA);
+    order.push(output_section_id::SBSS);
+    order.push(output_section_id::BSS);
+    order.extend_from_slice(&custom.bss);
+
+    order.extend_from_slice(&custom.nonalloc);
+    order.extend_from_slice(&[
+        output_section_id::GDB_INDEX,
+        output_section_id::COMMENT,
+        output_section_id::RISCV_ATTRIBUTES,
+        output_section_id::SHSTRTAB,
+        output_section_id::SYMTAB_LOCAL,
+        output_section_id::SYMTAB_SHNDX_LOCAL,
+        output_section_id::STRTAB,
+        output_section_id::PARTIAL_LINKING_SINGLETONS,
+        output_section_id::SECTION_HEADERS,
+    ]);
+    order
 }
 
 fn check_segment_permissions<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {

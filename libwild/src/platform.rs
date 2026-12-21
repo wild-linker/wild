@@ -1273,6 +1273,17 @@ pub(crate) trait Platform:
         ))
     }
 
+    fn build_output_order_with_inserts<'data>(
+        _custom: &CustomSectionIds,
+        _output_kind: OutputKind,
+        _output_sections: &OutputSections<'data, Self>,
+        _secondary: &OutputSectionMap<Vec<OutputSectionId>>,
+        _location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        _insert_directives: &[crate::output_section_id::ResolvedInsertDirective<'_>],
+    ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        crate::bail!("Platform does not support INSERT directives in linker scripts")
+    }
+
     fn will_emit_section_symbol_for_partial_objects(
         _output_sections: &OutputSections<Self>,
         _section_id: OutputSectionId,
@@ -1380,6 +1391,7 @@ pub(crate) trait Platform:
 
     fn adjust_empty_linker_script_section_flags<'data>(
         _linker_scripts: &[&SequencedLinkerScript<'data, Self>],
+        _inserts: &[crate::output_section_id::ResolvedInsertDirective<'_>],
         _output_sections: &mut OutputSections<'data, Self>,
         _must_keep_sections: &OutputSectionMap<bool>,
     ) {
