@@ -23,7 +23,8 @@ pub(crate) mod fs {
                         file,
                         nix::fcntl::FallocateFlags::empty(),
                         0,
-                        i64::try_from(size).context("Output file is too large for fallocate")?,
+                        libc::off_t::try_from(size)
+                            .context("Output file is too large for fallocate")?,
                     )?;
                 }
 
