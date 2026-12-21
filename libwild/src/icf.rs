@@ -254,15 +254,20 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
             },
             None,
         );
-        visit(KeyPart::Bytes(obj.object.raw_section_data(header)?), None);
+        let section_data = obj.object.raw_section_data(header)?;
+        visit(KeyPart::Bytes(section_data), None);
 
-        obj.relocations(section_index)?.for_each(|rel| {
-            self.visit_relocation::<A>(obj, &rel, 0, visit)?;
-            Ok(RelocationModifier::Normal)
-        })?;
+        obj.relocations(section_index)?
+            .for_each::<A>(section_data, |rel| {
+                self.visit_relocation::<A>(obj, &rel, section_data, 0, visit)?;
+                Ok(RelocationModifier::Normal)
+            })?;
 
         match &obj.format_specific.exception_frames {
             ExceptionFrames::Rela(entries) => {
+                self.visit_frames::<A, _>(obj, entries, section.last_frame, visit)
+            }
+            ExceptionFrames::Rel(entries) => {
                 self.visit_frames::<A, _>(obj, entries, section.last_frame, visit)
             }
             ExceptionFrames::Crel(entries) => {
@@ -308,11 +313,13 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
                 None,
             );
             visit(
-                KeyPart::PcBegin((pc_begin_symbol as i64).wrapping_add(pc_begin.addend())),
+                KeyPart::PcBegin(
+                    (pc_begin_symbol as i64).wrapping_add(pc_begin.addend::<A>(eh_frame)?),
+                ),
                 None,
             );
             for rel in relocations {
-                self.visit_relocation::<A>(obj, &rel, frame_start as u64, visit)?;
+                self.visit_relocation::<A>(obj, &rel, eh_frame, frame_start as u64, visit)?;
             }
         }
 
@@ -323,14 +330,15 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
         &self,
         obj: &ObjectLayoutState<'data, Elf<C>>,
         rel: &impl Relocation<Platform = Elf<C>>,
+        section_data: &[u8],
         base_offset: u64,
         visit: &mut impl FnMut(KeyPart<'data>, Option<u32>),
     ) -> Result {
         let (direct_addend, indirect_addend) =
             if addend_applies_to_symbol(A::relocation_from_raw(rel.raw_type())?.kind) {
-                (rel.addend(), 0)
+                (rel.addend::<A>(section_data)?, 0)
             } else {
-                (0, rel.addend())
+                (0, rel.addend::<A>(section_data)?)
             };
         let (mut target, addend) = self.classify_target(obj, rel.symbol(), direct_addend)?;
         let mut edge = None;
@@ -471,7 +479,7 @@ pub(crate) fn icf_sections_elf<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
         print_icf_sections(groups, &sections, &classes)?;
     }
 
-    apply_folding(groups, symbol_db, thunk_layout_builder, &sections, &classes)?;
+    apply_folding::<C, A>(groups, symbol_db, thunk_layout_builder, &sections, &classes)?;
 
     Ok(true)
 }
@@ -557,6 +565,7 @@ fn gather_eligible_sections<'data, C: ElfClass>(
                 };
                 let last_frames = match &obj.format_specific.exception_frames {
                     ExceptionFrames::Rela(entries) => last_frame_by_section(entries),
+                    ExceptionFrames::Rel(entries) => last_frame_by_section(entries),
                     ExceptionFrames::Crel(entries) => last_frame_by_section(entries),
                 };
 
@@ -644,7 +653,7 @@ fn print_icf_sections<C: ElfClass>(
 /// for their exception frames hasn't been allocated yet, that's done by `finalise_sizes` based on
 /// which sections are still loaded, so with the exception of dynamic relocations, there's nothing
 /// that needs to be undone here.
-fn apply_folding<'data, C: ElfClass>(
+fn apply_folding<'data, C: ElfClass, A: Arch<Platform = Elf<C>>>(
     groups: &mut [GroupState<'data, Elf<C>>],
     symbol_db: &SymbolDb<'data, Elf<C>>,
     thunk_layout_builder: Option<&ThunkLayoutBuilder>,
@@ -678,7 +687,7 @@ fn apply_folding<'data, C: ElfClass>(
                     .dynamic_relocations
                     .remove(&section.section_index)
                 {
-                    sizes.deallocate(&mut group.common);
+                    sizes.deallocate::<C, A>(&mut group.common);
                 }
 
                 // With --emit-relocs, drop the relocation section that goes with this section.
