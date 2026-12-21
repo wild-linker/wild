@@ -7148,6 +7148,12 @@ fn compute_layout_sections<'data, P: Platform>(
 
                 let section_info = output_sections.output_info(section_id);
                 let section_offset = pending_location.take();
+                // Whether this section takes up address space in a load segment. TLS sections with
+                // no data only take up space in the TLS segment.
+                let occupies_load_segment = is_alloc
+                    && !section_info
+                        .section_attributes
+                        .occupies_only_tls_address_space();
 
                 if section_info
                     .section_attributes
@@ -7210,10 +7216,7 @@ fn compute_layout_sections<'data, P: Platform>(
                             })?;
                             file_offset += new_offset as usize;
                         }
-                    } else if is_alloc
-                        && !section_info
-                            .section_attributes
-                            .occupies_only_tls_address_space()
+                    } else if occupies_load_segment
                         && let Some(segment_alignment) = current_load_segment_alignment
                         && let Some(unaligned) = current_load_segment_unaligned_file_offset
                     {
@@ -7250,10 +7253,7 @@ fn compute_layout_sections<'data, P: Platform>(
                 // covers. An empty section that we emit, e.g. because the linker script defines a
                 // symbol in it, determines where its segment starts. One that we don't emit
                 // doesn't.
-                if is_alloc
-                    && !section_info
-                        .section_attributes
-                        .occupies_only_tls_address_space()
+                if occupies_load_segment
                     && (section_has_data
                         || output_sections
                             .output_index_of_section(merge_target)
