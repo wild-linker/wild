@@ -373,8 +373,7 @@ impl crate::platform::Arch for ElfPpc64 {
     }
 }
 
-/// Builds and caches the ELFv2 out-of-line GPR and FPR save/restore routines as lazy
-/// archive-semantics ELF objects so each routine group is linked only when referenced.
+/// Power ELFv2 §5.1.2 requires each module to resolve these helpers locally.
 fn ppc64_save_restore_objects() -> &'static [(&'static str, Vec<u8>)] {
     static OBJECTS: std::sync::OnceLock<Vec<(&'static str, Vec<u8>)>> = std::sync::OnceLock::new();
     OBJECTS.get_or_init(|| {
@@ -498,7 +497,8 @@ fn build_save_restore_object(insns: &[u32], syms: &[(String, u64)]) -> Vec<u8> {
             size: total_size - *offset,
             kind: object::SymbolKind::Text,
             scope: object::SymbolScope::Linkage,
-            weak: false,
+            // A user object may define only some entry points in this group.
+            weak: true,
             section: object::write::SymbolSection::Section(text),
             flags: object::SymbolFlags::None,
         });

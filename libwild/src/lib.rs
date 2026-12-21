@@ -352,9 +352,11 @@ impl<F: FileSystem> Linker<F> {
 
         let output_kind = OutputKind::new(args, file_loader);
 
-        if !output_kind.is_partial_link() {
-            file_loader.include_arch_synthetic_objects::<P, A>(args, &mut loaded, &self.herd)?;
-        }
+        let hidden_synthetic_names = if output_kind.is_partial_link() {
+            Vec::new()
+        } else {
+            file_loader.include_arch_synthetic_objects::<P, A>(args, &mut loaded, &self.herd)?
+        };
 
         let output = file_writer::Output::new::<P>(args, output_kind, self.file_system.clone());
 
@@ -390,6 +392,9 @@ impl<F: FileSystem> Linker<F> {
             loaded,
         )?;
 
+        for name in hidden_synthetic_names {
+            symbol_db.prefer_non_dynamic(name);
+        }
         symbol_db.apply_wrapped_symbol_overrides();
 
         let mut resolver = resolution::Resolver::default();

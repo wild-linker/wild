@@ -24,7 +24,9 @@ use crate::macho_stub_library::parse_defined_library;
 use crate::parsing::ParsedInputObject;
 use crate::platform;
 use crate::platform::Args;
+use crate::platform::ObjectFile as _;
 use crate::platform::Platform;
+use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use bumpalo_herd::Herd;
@@ -623,13 +625,14 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         args: &'data P::Args,
         loaded: &mut LoadedInputs<'data, P>,
         herd: &'data Herd,
-    ) -> Result {
+    ) -> Result<Vec<&'data [u8]>> {
+        let mut names = Vec::new();
         if loaded.objects.is_empty() && loaded.lto_objects.is_empty() {
-            return Ok(());
+            return Ok(names);
         }
         let objects = A::synthetic_archive_objects();
         if objects.is_empty() {
-            return Ok(());
+            return Ok(names);
         }
         let allocator = herd.get();
         for (name, bytes) in objects {
@@ -656,11 +659,17 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 data: bytes.as_slice(),
                 modifiers: input_ref.file.modifiers,
             };
-            loaded
-                .objects
-                .push(ParsedInputObject::new(&input_bytes, args, &allocator));
+            let parsed = ParsedInputObject::<P>::new(&input_bytes, args, &allocator)?;
+            if self.has_dynamic {
+                for sym in parsed.object.symbols_iter() {
+                    if sym.is_hidden() && !sym.is_local() && !sym.is_undefined() {
+                        names.push(parsed.object.symbol_name(sym)?);
+                    }
+                }
+            }
+            loaded.objects.push(Ok(parsed));
         }
-        Ok(())
+        Ok(names)
     }
 
     fn extract_file<P: Platform>(
