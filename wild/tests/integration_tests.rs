@@ -290,9 +290,9 @@
 //! test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements are
 //! met and no tests are skipped.
 //!
-//! RequiresLinkerFlags:{flag} Checks if every enabled reference linker supports the flag(s) and
-//! skips the test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all
-//! requirements are met and no tests are skipped.
+//! RequiresLinkerFlags:{flag} Skips the test if any enabled reference linker rejects the flag(s)
+//! or emits a warning. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements
+//! are met and no tests are skipped.
 //!
 //! RequiresRustMusl:{bool} Defaults to false. Set to true to clarify that this test requires the
 //! musl Rust toolchain.
@@ -11779,11 +11779,27 @@ fn verify_platform_requirements(
             .iter()
             .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
         {
-            verify_command_success(
-                Command::new(linker.path(cross_arch))
-                    .arg("-v")
-                    .args(&config.requires_linker_flags),
-            )?;
+            let mut command = Command::new(linker.path(cross_arch));
+            let input;
+
+            if linker.is_bfd() {
+                // With just -v, BFD can exit before checking -z options. Link an empty script
+                // and specify an entry point to avoid a warning about a missing _start.
+                input = tempfile::NamedTempFile::new()?;
+                command
+                    .args(["-e", "0", "-o", "/dev/null"])
+                    .arg(input.path());
+            } else {
+                command.arg("-v");
+            }
+
+            let output = verify_command_success(command.args(&config.requires_linker_flags))?;
+
+            ensure!(
+                output.stderr.is_empty(),
+                "Unexpected diagnostics from {command:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
         }
     }
 
@@ -11890,7 +11906,7 @@ fn verify_linker_plugin_requirements(
     Ok(())
 }
 
-fn verify_command_success(command: &mut Command) -> Result {
+fn verify_command_success(command: &mut Command) -> Result<std::process::Output> {
     let output = command
         .stdin(Stdio::null())
         .output()
@@ -11903,7 +11919,7 @@ fn verify_command_success(command: &mut Command) -> Result {
         );
     }
 
-    Ok(())
+    Ok(output)
 }
 
 fn full_test_platform_required() -> bool {
