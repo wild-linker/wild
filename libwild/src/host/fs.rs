@@ -20,8 +20,8 @@ pub(crate) use super::imp::fs::release_input_memory;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FilesystemInfo {
     pub(crate) kind: FilesystemKind,
-    /// Free bytes, or `None` if the filesystem reports no size, as tmpfs does with `size=0`. Counted
-    /// in blocks, which is right for tmpfs but may not be where the fragment size differs.
+    /// Free bytes, or `None` if the filesystem reports no size, as tmpfs does with `size=0`.
+    /// Counted in blocks, which is right for tmpfs but may not be where the fragment size differs.
     pub(crate) available_space: Option<u64>,
 }
 
