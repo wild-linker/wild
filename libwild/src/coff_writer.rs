@@ -1204,6 +1204,10 @@ fn write_epilogue<A: Arch<Platform = Coff>>(
         }
     }
 
+    if let Some(part_id) = layout.format_specific.null_descriptor_part_id {
+        buffers.get_mut(part_id).fill(0);
+    }
+
     Ok(())
 }
 
@@ -1220,6 +1224,7 @@ fn write_data_directory(layout: &CoffLayout, bytes: &mut [u8]) -> Result {
             .map(|id| layout.section_layouts.get(id))
             {
                 address = u64::from(va_to_rva(section.mem_offset, layout));
+                // The synthesized terminator is included here; input .idata$3 sections follow it.
                 size = section.mem_size;
             }
         } else if i == object::pe::IMAGE_DIRECTORY_ENTRY_IAT
