@@ -1305,8 +1305,11 @@ impl RelocationKindInfo {
             anyhow::bail!("Unexpected size for the addition/subtraction relocation");
         };
         let rel_size = usize::from(rel_size);
-        read_data[..rel_size]
-            .copy_from_slice(&content[offset_in_section..offset_in_section + rel_size]);
+        let field = offset_in_section
+            .checked_add(rel_size)
+            .and_then(|end| content.get(offset_in_section..end))
+            .context("Relocation outside of bounds of section")?;
+        read_data[..rel_size].copy_from_slice(field);
         let current_value = u64::from_le_bytes(read_data);
 
         match self.kind {
