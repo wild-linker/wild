@@ -12,7 +12,7 @@
 
 //#Config:shared:base
 //#Mode:dynamic
-# Wild would hide _savegpr0_14 in the input DSO.
+# ELFv2 §5.1.2 requires hidden helpers. Use ld to build a DSO that exports one.
 //#SoSingleLinker:ld
 //#NoDynSym:_savegpr0_14
 //#Shared:provider.s
