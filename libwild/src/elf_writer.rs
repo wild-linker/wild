@@ -4991,9 +4991,23 @@ fn apply_relocation<
             let addend = addend as u64;
             let removed_bytes =
                 relax_deltas.map_or(0u64, |d| u64::from(d.delta_bytes_at(rel.offset())));
-            let padding_bytes = addend.saturating_sub(removed_bytes) as usize;
-            let offset_in_section = offset_in_section as usize;
-            A::fill_nop_padding(&mut out[offset_in_section..offset_in_section + padding_bytes]);
+            let padding_bytes = addend.saturating_sub(removed_bytes);
+            let section_len = out.len();
+            // The addend comes from the input file, cannot be trusted.
+            let padding = usize::try_from(padding_bytes)
+                .ok()
+                .and_then(|padding_bytes| {
+                    let start = offset_in_section as usize;
+                    out.get_mut(start..start.checked_add(padding_bytes)?)
+                })
+                .with_context(|| {
+                    format!(
+                        "Alignment relocation at offset {offset_in_section:#x} claims \
+                        {padding_bytes} bytes of padding, which extends beyond the end of its \
+                        section, which is {section_len:#x} bytes",
+                    )
+                })?;
+            A::fill_nop_padding(padding);
 
             return Ok(RelocationModifier::Normal);
         }

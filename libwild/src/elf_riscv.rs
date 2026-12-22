@@ -490,6 +490,18 @@ fn collect_relaxation_deltas<
                     continue;
                 }
 
+                // A malformed object could claim arbitrary amount. Don't try to delete
+                // any of it. Applying the relocation will then report an error.
+                if input_offset
+                    .checked_add(addend)
+                    .is_none_or(|end| end > section_bytes.len() as u64)
+                {
+                    prev_call = None;
+                    prev_hi20 = None;
+                    prev_lo12 = None;
+                    continue;
+                }
+
                 let existing_cum = existing_deltas.map_or(0, |d| {
                     // Cumulative bytes deleted strictly before this input offset.
                     let idx = d
