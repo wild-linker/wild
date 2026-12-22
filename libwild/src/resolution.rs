@@ -834,6 +834,7 @@ pub(crate) struct UnloadedSection {
     pub(crate) start_stop_eligible: bool,
 
     pub(crate) needs_sorting: bool,
+    pub(crate) sort_by_init_priority: bool,
 }
 
 impl UnloadedSection {
@@ -842,6 +843,7 @@ impl UnloadedSection {
             last_frame_index: None,
             start_stop_eligible: false,
             needs_sorting: false,
+            sort_by_init_priority: false,
         }
     }
 }
@@ -862,6 +864,7 @@ pub(crate) struct ResolvedCommon<'data, P: Platform> {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptSortedSectionDetail {
     pub(crate) index: InputSectionIndex,
+    pub(crate) sort_by_init_priority: bool,
 }
 
 #[derive(Debug)]
@@ -1843,7 +1846,10 @@ fn resolve_section<'data, P: Platform>(
             unloaded_section = UnloadedSection::new();
             unloaded_section.needs_sorting = Some(output_info.section_id)
                 != P::PARTIAL_SINGLETONS_ID
-                && (output_info.sorted || args.sort_sections_by_name());
+                && (output_info.sorted
+                    || output_info.sort_by_init_priority
+                    || args.sort_sections_by_name());
+            unloaded_section.sort_by_init_priority = output_info.sort_by_init_priority;
         }
         SectionRuleOutcome::SortedSection(output_info) => {
             part_id = output_info.section_id.part_id::<P>(alignment);

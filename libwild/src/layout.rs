@@ -5378,6 +5378,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         self.sections[section_index.0] = if unloaded.needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
+                sort_by_init_priority: unloaded.sort_by_init_priority,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -5470,6 +5471,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         self.sections[section_index.0] = if needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
+                sort_by_init_priority: false,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -8059,10 +8061,18 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
                         let part_id =
                             obj.section_part_id(sorted_section.index.into(), section_part_ids);
                         let capacity = sec.section.capacity(part_id, output_sections);
+                        let name = obj
+                            .object
+                            .section_name(sorted_section.index.into())
+                            .unwrap_or_default();
+                        let init_priority = if sorted_section.sort_by_init_priority {
+                            P::init_section_priority(name).unwrap_or(u32::MAX)
+                        } else {
+                            0
+                        };
                         sections_out.push((
-                            obj.object
-                                .section_name(sorted_section.index.into())
-                                .unwrap_or_default(),
+                            init_priority,
+                            name,
                             InputSortedSection {
                                 file_id: obj.file_id,
                                 section_index: sorted_section.index,
@@ -8077,10 +8087,10 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
         }
     }
 
-    sections_out.sort_by_key(|a| a.0);
+    sections_out.sort_by_key(|a| (a.0, a.1));
     sections_out
         .into_iter()
-        .map(|(_, harvested)| harvested)
+        .map(|(_, _, harvested)| harvested)
         .collect()
 }
 

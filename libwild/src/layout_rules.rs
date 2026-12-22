@@ -262,6 +262,7 @@ pub(crate) struct SectionOutputInfo {
     pub(crate) section_id: OutputSectionId,
     pub(crate) must_keep: bool,
     pub(crate) sorted: bool,
+    pub(crate) sort_by_init_priority: bool,
 }
 
 impl SectionOutputInfo {
@@ -270,6 +271,7 @@ impl SectionOutputInfo {
             section_id,
             must_keep: false,
             sorted: false,
+            sort_by_init_priority: false,
         }
     }
 
@@ -278,6 +280,7 @@ impl SectionOutputInfo {
             section_id,
             must_keep: true,
             sorted: false,
+            sort_by_init_priority: false,
         }
     }
 }
@@ -455,45 +458,55 @@ impl<'data> LayoutRulesBuilder<'data> {
                             for contents_cmd in &sec.commands {
                                 match contents_cmd {
                                     ContentsCommand::Matcher(matcher) => {
-                                        let section_id = if last_section_id.is_none()
-                                            && inner_lc_idx == inner_lc_start_idx
+                                        let mut prev_sorted = false;
+                                        for (pattern_idx, pattern) in
+                                            matcher.input_section_name_patterns.iter().enumerate()
                                         {
-                                            primary_section_id
-                                        } else {
-                                            let sec_location_info = SectionLocationInfo {
-                                                location_counters: (
-                                                    inner_lc_start_idx,
-                                                    inner_lc_idx,
-                                                ),
-                                                location: None,
-                                                at_location: None,
-                                                is_top_level: false,
-                                                from_script: true,
+                                            let pattern_is_sorted =
+                                                pattern.sorted || pattern.sort_by_init_priority;
+                                            let section_id = if last_section_id.is_none()
+                                                && inner_lc_idx == inner_lc_start_idx
+                                            {
+                                                primary_section_id
+                                            } else if pattern_idx == 0
+                                                || pattern_is_sorted
+                                                || prev_sorted
+                                            {
+                                                let sec_location_info = SectionLocationInfo {
+                                                    location_counters: (
+                                                        inner_lc_start_idx,
+                                                        inner_lc_idx,
+                                                    ),
+                                                    location: None,
+                                                    at_location: None,
+                                                    is_top_level: false,
+                                                    from_script: true,
+                                                };
+                                                inner_lc_start_idx = inner_lc_idx;
+                                                output_sections.add_secondary_section(
+                                                    primary_section_id,
+                                                    alignment::MIN,
+                                                    None,
+                                                    Some(sec_location_info),
+                                                )
+                                            } else {
+                                                last_section_id.unwrap()
                                             };
-                                            inner_lc_start_idx = inner_lc_idx;
-                                            output_sections.add_secondary_section(
-                                                primary_section_id,
-                                                alignment::MIN,
-                                                None,
-                                                Some(sec_location_info),
-                                            )
-                                        };
+                                            prev_sorted = pattern_is_sorted;
 
-                                        for pattern in &matcher.input_section_name_patterns {
                                             let output_info = SectionOutputInfo {
                                                 section_id,
                                                 must_keep: matcher.must_keep,
                                                 sorted: pattern.sorted,
+                                                sort_by_init_priority: pattern
+                                                    .sort_by_init_priority,
                                             };
 
-                                            let outcome = if pattern.sort_by_init_priority {
-                                                SectionRuleOutcome::SortedSection(output_info)
-                                            } else {
-                                                SectionRuleOutcome::section_rule_from_id::<P>(
-                                                    primary_section_id,
-                                                    output_info,
-                                                )
-                                            };
+                                            let outcome = SectionRuleOutcome::section_rule_from_id::<
+                                                P,
+                                            >(
+                                                primary_section_id, output_info
+                                            );
 
                                             self.add_section_rule(
                                                 SectionRule::with_excluded_files(
@@ -503,10 +516,11 @@ impl<'data> LayoutRulesBuilder<'data> {
                                                     outcome,
                                                 )?,
                                             );
-                                        }
 
-                                        last_section_id = Some(section_id);
-                                        last_symbol_loc = SymbolLoc::SectionEndRelative(section_id);
+                                            last_section_id = Some(section_id);
+                                            last_symbol_loc =
+                                                SymbolLoc::SectionEndRelative(section_id);
+                                        }
                                     }
                                     ContentsCommand::SymbolAssignment(assignment) => {
                                         let placement = SymbolPlacement::Redirect(Redirect {
@@ -987,6 +1001,7 @@ fn test_section_mapping() {
             section_id: crate::elf::output_section_id::COMMENT,
             must_keep: true,
             sorted: false,
+            sort_by_init_priority: false,
         })
     );
 }
