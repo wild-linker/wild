@@ -4,7 +4,7 @@
 pub(crate) use super::imp::fs::InputBytes;
 pub(crate) use super::imp::fs::advise_huge_pages;
 pub(crate) use super::imp::fs::create_symlink;
-pub(crate) use super::imp::fs::filesystem_kind;
+pub(crate) use super::imp::fs::filesystem_info;
 pub(crate) use super::imp::fs::invalidate_mapped_output;
 pub(crate) use super::imp::fs::is_same_file;
 pub(crate) use super::imp::fs::make_executable;
@@ -13,6 +13,17 @@ pub(crate) use super::imp::fs::path_from_bytes;
 pub(crate) use super::imp::fs::preallocate;
 pub(crate) use super::imp::fs::read_input;
 pub(crate) use super::imp::fs::release_input_memory;
+
+/// What we learn about the filesystem that holds an output file.
+// Only constructed on hosts whose tree detects filesystems.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilesystemInfo {
+    pub(crate) kind: FilesystemKind,
+    /// Free space in bytes, or `None` if the filesystem reports no size, as tmpfs does with
+    /// `size=0`.
+    pub(crate) available_space: Option<u64>,
+}
 
 /// The kinds of filesystem that change wild's default output strategy.
 // Only constructed on hosts whose tree detects filesystems.
@@ -24,5 +35,6 @@ pub(crate) enum FilesystemKind {
     /// ext2, ext3 or ext4. They share a superblock magic.
     Ext4,
     Xfs,
+    Tmpfs,
     Other,
 }

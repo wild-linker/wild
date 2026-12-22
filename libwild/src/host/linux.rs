@@ -2,6 +2,7 @@
 
 pub(crate) mod fs {
     pub(crate) use crate::host::common::invalidate_mapped_output_noop as invalidate_mapped_output;
+    use crate::host::fs::FilesystemInfo;
     use crate::host::fs::FilesystemKind;
     pub(crate) use crate::host::unix::fs::InputBytes;
     pub(crate) use crate::host::unix::fs::create_symlink;
@@ -15,16 +16,14 @@ pub(crate) mod fs {
 
     cfg_select! {
         target_os = "linux" => {
-            pub(crate) fn preallocate(file: &File, size: u64) -> crate::error::Result {
-                use crate::error::Context as _;
-
+            pub(crate) fn preallocate(file: &File, size: u64) -> std::io::Result<()> {
                 if size > 0 {
                     nix::fcntl::fallocate(
                         file,
                         nix::fcntl::FallocateFlags::empty(),
                         0,
                         libc::off_t::try_from(size)
-                            .context("Output file is too large for fallocate")?,
+                            .map_err(|_| std::io::ErrorKind::FileTooLarge)?,
                     )?;
                 }
 
@@ -43,14 +42,15 @@ pub(crate) mod fs {
         }
     }
 
-    pub(crate) fn filesystem_kind(file: &File) -> Option<FilesystemKind> {
+    pub(crate) fn filesystem_info(file: &File) -> Option<FilesystemInfo> {
         use nix::sys::statfs;
 
-        let fs_type = statfs::fstatfs(file).ok()?.filesystem_type();
+        let stat = statfs::fstatfs(file).ok()?;
 
-        Some(match fs_type {
+        let kind = match stat.filesystem_type() {
             statfs::BTRFS_SUPER_MAGIC => FilesystemKind::Btrfs,
             statfs::MSDOS_SUPER_MAGIC => FilesystemKind::Vfat,
+            statfs::TMPFS_MAGIC => FilesystemKind::Tmpfs,
             // Note, despite the constant name, this actually applies to ext3 and ext2 as well as
             // ext4.
             statfs::EXT4_SUPER_MAGIC => FilesystemKind::Ext4,
@@ -58,6 +58,15 @@ pub(crate) mod fs {
             #[cfg(not(target_env = "musl"))]
             statfs::XFS_SUPER_MAGIC => FilesystemKind::Xfs,
             _ => FilesystemKind::Other,
+        };
+
+        // Without a size limit, all block counts are zero, which doesn't mean it's full.
+        let available_space = (stat.blocks() != 0)
+            .then(|| (stat.blocks_available() as u64).saturating_mul(stat.block_size() as u64));
+
+        Some(FilesystemInfo {
+            kind,
+            available_space,
         })
     }
 }

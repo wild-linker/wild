@@ -570,7 +570,7 @@ impl FileSystem for OsFileSystem {
 
         let file = &output.file;
         let path = &output.path;
-        let defaults = OutputFileDefaults::for_file(file);
+        let defaults = OutputFileDefaults::for_file(file, options.size);
 
         let fallocate = options.fallocate.unwrap_or(defaults.fallocate);
         let huge_pages_required = options.madvise_huge_pages == Some(true);
@@ -586,9 +586,17 @@ impl FileSystem for OsFileSystem {
         output.cleanup_on_drop = true;
         let set_len_result = file.set_len(options.size);
 
+        // Extending the file with `set_len` doesn't reserve space for it, so if the filesystem is
+        // full, writing through the mapping would later fail with SIGBUS. Running out of space
+        // therefore has to be reported here, even if we weren't asked to preallocate. Other
+        // failures, e.g. because fallocate isn't supported, matter only if it was requested.
         if fallocate
             && let Err(error) = crate::host::fs::preallocate(file, options.size)
-            && options.fallocate.is_some()
+            && (options.fallocate.is_some()
+                || matches!(
+                    error.kind(),
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+                ))
         {
             return Err(error).with_context(|| format!("Failed to fallocate `{}`", path.display()));
         }
@@ -776,7 +784,7 @@ struct OutputFileDefaults {
 }
 
 impl OutputFileDefaults {
-    fn for_file(file: &std::fs::File) -> Self {
+    fn for_file(file: &std::fs::File, output_size: u64) -> Self {
         let mut defaults = Self {
             write_mode: if crate::host::os::IS_MACOS {
                 FileWriteMode::BufferThenWrite
@@ -787,7 +795,9 @@ impl OutputFileDefaults {
             madvise_huge_pages: true,
         };
 
-        match crate::host::fs::filesystem_kind(file) {
+        let info = crate::host::fs::filesystem_info(file);
+
+        match info.map(|info| info.kind) {
             // Multi-threaded write performance with BTRFS is terrible without huge pages and when
             // using huge pages with Linux < 7.2. It's substantially faster to just buffer it all in
             // memory then write it afterwards.
@@ -802,8 +812,18 @@ impl OutputFileDefaults {
             Some(FilesystemKind::Vfat) => {
                 defaults.write_mode = FileWriteMode::BufferThenWrite;
             }
+            // Fallocate reserves space up front, so that we get an error rather than SIGBUS if the
+            // filesystem fills up while we write through the mapping.
             Some(FilesystemKind::Ext4 | FilesystemKind::Xfs) => {
                 defaults.fallocate = true;
+            }
+            // On tmpfs, fallocate is slow, since it allocates and clears all the pages on one
+            // thread, whereas writing through the mapping does that on many. So only pay for it if
+            // space is short, allowing for other things using space while we write.
+            Some(FilesystemKind::Tmpfs) => {
+                defaults.fallocate = info
+                    .and_then(|info| info.available_space)
+                    .is_some_and(|available| available < output_size.saturating_mul(2));
             }
             Some(FilesystemKind::Btrfs | FilesystemKind::Other) | None => {}
         }

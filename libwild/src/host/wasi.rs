@@ -4,7 +4,7 @@ pub(crate) mod fs {
     use crate::error::Context as _;
     use crate::error::Result;
     pub(crate) use crate::host::common::advise_huge_pages_unsupported as advise_huge_pages;
-    pub(crate) use crate::host::common::filesystem_kind_unknown as filesystem_kind;
+    pub(crate) use crate::host::common::filesystem_info_unknown as filesystem_info;
     pub(crate) use crate::host::common::invalidate_mapped_output_noop as invalidate_mapped_output;
     pub(crate) use crate::host::common::preallocate_unsupported as preallocate;
     use std::fs::File;
