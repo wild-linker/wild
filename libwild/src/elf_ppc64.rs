@@ -218,6 +218,13 @@ impl crate::platform::Arch for ElfPpc64 {
         u64::from(((1u32 << k) >> 2) << 2)
     }
 
+    fn callee_clobbers_toc(st_other: u8) -> bool {
+        // A value of 1 in st_other bits [7:5] means that the function has a single entry point
+        // and doesn't preserve r2. That's what code that addresses its data PC-relatively gets.
+        let bit = u32::from(object::elf::STO_PPC64_LOCAL_BIT);
+        u64::from(st_other).extract_bit_range(bit..bit + 3) == 1
+    }
+
     #[inline(always)]
     fn new_relaxation(
         relocation_kind: object::elf::RelocationType,

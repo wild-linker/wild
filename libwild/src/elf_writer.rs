@@ -5208,7 +5208,18 @@ fn apply_relocation<
                     .plt_address
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
-                A::local_entry_offset(callee_st_other(layout, local_symbol_id))
+                let st_other = callee_st_other(layout, local_symbol_id);
+                // GNU ld routes such a call through a stub that saves r2, and restores r2 after
+                // the call. We don't have that stub yet. Branching directly would leave the caller
+                // with whatever the callee left in r2.
+                if A::callee_clobbers_toc(st_other) {
+                    bail!(
+                        "call to `{}`, which doesn't preserve the TOC pointer, from code that \
+                         relies on it is not supported",
+                        layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                    );
+                }
+                A::local_entry_offset(st_other)
             } else {
                 0
             };

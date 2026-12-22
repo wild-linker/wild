@@ -315,6 +315,13 @@ pub(crate) trait Arch: Send + Sync + 'static {
         0
     }
 
+    /// Returns whether a function with the supplied `st_other` may change the TOC pointer without
+    /// restoring it. A caller that relies on the TOC pointer can't branch directly to such a
+    /// function. Only meaningful on ppc64.
+    fn callee_clobbers_toc(_st_other: u8) -> bool {
+        false
+    }
+
     /// Tries to create a relaxation for the relocation of the specified kind, to be applied at the
     /// specified offset in the supplied section.
     fn new_relaxation(
