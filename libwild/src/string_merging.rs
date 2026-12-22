@@ -1,12 +1,7 @@
-//! Input sections that are marked as string-merge sections need special processing. Our algorithm
-//! is somewhat complicated in an attempt to get good performance. A rough outline of our algorithm
-//! is here with more details throughout the code. Contrary to what the name might suggest, this
-//! algorithm also supports merging non-string sections. The only difference between handling string
-//! and non-string sections is we split the former into multiple slices at the null terminators, and
-//! treat the latter as a single slice.
+//! Exact merging and suffix merging share input splitting and offset lookup. Non-string
+//! inputs are treated as a single slice for exact merging.
 //!
-//! We group input sections by the output section into which they are to be placed. We then process
-//! each output section one at a time.
+//! Exact merging processes one output section at a time.
 //!
 //! Taking all the input sections for a particular output section, we group adjacent input sections
 //! so that each group has a roughly similar size in bytes.
@@ -28,6 +23,7 @@
 use crate::alignment;
 use crate::args::Experiment;
 use crate::bail;
+use crate::ensure;
 use crate::error::Context as _;
 use crate::error::Result;
 use crate::hash::PassThroughHashMap;
@@ -55,12 +51,14 @@ use itertools::Itertools as _;
 use rayon::Scope;
 use rayon::iter::ParallelBridge;
 use rayon::iter::ParallelIterator;
+use rayon::slice::ParallelSliceMut;
 use sharded_offset_map::OffsetMap;
 use sharded_offset_map::ShardedWriter;
 use std::cell::RefCell;
 use std::mem::replace;
 use std::mem::take;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -431,6 +429,97 @@ fn split_input<'data, 'offsets, T: Default>(
         remaining = rest;
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct MergedStrings<'data> {
+    pub(crate) strings: Vec<&'data [u8]>,
+    pub(crate) size: u32,
+    /// One translation per input unit, in input order.
+    pub(crate) offsets: Vec<UnitOffsets>,
+}
+
+#[derive(derive_more::Debug, Clone)]
+pub(crate) struct UnitOffsets {
+    slot: StringMergeSlot,
+    len: u32,
+    #[debug(skip)]
+    offsets: Arc<StringOffsets<u32>>,
+}
+
+impl UnitOffsets {
+    pub(crate) fn translate(&self, offset: u32) -> Result<u32> {
+        ensure!(
+            offset < self.len,
+            "String offset {offset} outside input of size {}",
+            self.len
+        );
+        let (start, delta) = self.offsets.lookup(self.slot, u64::from(offset))?;
+        Ok(start + delta as u32)
+    }
+}
+
+pub(crate) fn merge_suffixes<'data, 'a, U: StringMergeUnit<'data> + 'a>(
+    units: impl Iterator<Item = &'a U>,
+) -> Result<MergedStrings<'data>> {
+    let mut group = StringMergeGroup::default();
+    let mut slots = Vec::new();
+    for unit in units {
+        ensure!(unit.is_strings(), "Suffix merging requires string inputs");
+        let len = u32::try_from(unit.data().len()).context("String input too large")?;
+        slots.push((group.add(unit), len));
+    }
+
+    let mut offsets = StringOffsets::default();
+    let mut pending = Vec::new();
+    let range = LinearInputOffset(0)..group.next_offset;
+    if !range.is_empty() {
+        let mut writer = offsets.primary.start_sharded_write(range.end.0);
+        let mut shard = writer.take_shard(range.end.0);
+        for input in &group.inputs {
+            split_input(input, &mut shard, &range, |bytes, slot| {
+                pending.push((bytes, slot));
+            })?;
+        }
+        writer.return_shard(shard);
+    }
+
+    // In descending reverse-byte order, a string and all its suffixes share an output end.
+    pending.par_sort_unstable_by(|a, b| b.0.iter().rev().cmp(a.0.iter().rev()));
+    let mut strings = Vec::new();
+    let mut size = 0u32;
+    let mut previous: &[u8] = &[];
+    for (bytes, slot) in pending {
+        let len = bytes.len() as u32;
+        if !previous.ends_with(bytes) {
+            size = size
+                .checked_add(len)
+                .context("Merged strings exceed 4 GiB")?;
+            strings.push(bytes);
+            previous = bytes;
+        }
+        let start = size - len;
+        match slot {
+            OffsetOut::InShard(out) => *out = start,
+            OffsetOut::Overflow(key) => {
+                offsets.overflow.insert(key, start);
+            }
+        }
+    }
+    let offsets = Arc::new(offsets);
+    let offsets = slots
+        .into_iter()
+        .map(|(slot, len)| UnitOffsets {
+            slot,
+            len,
+            offsets: Arc::clone(&offsets),
+        })
+        .collect();
+    Ok(MergedStrings {
+        strings,
+        size,
+        offsets,
+    })
 }
 
 impl<'data> MergedStringsSection<'data> {

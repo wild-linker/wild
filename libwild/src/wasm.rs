@@ -23,6 +23,9 @@ use crate::platform;
 use crate::platform::Args as _;
 use crate::platform::Symbol as _;
 use crate::resolution::SectionSlot;
+use crate::string_merging::StringMergeUnit;
+use crate::string_merging::UnitOffsets;
+use crate::string_merging::merge_suffixes;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
@@ -1491,7 +1494,14 @@ struct ClassifiedInputSegment<'data> {
     reloc_range: Range<u32>,
     payload_start: u32,
     alignment: Alignment,
+    merge_strings: bool,
     bucket: SegmentBucket<'data>,
+}
+
+impl<'data> StringMergeUnit<'data> for ClassifiedInputSegment<'data> {
+    fn data(&self) -> &'data [u8] {
+        self.data
+    }
 }
 
 impl<'data> ClassifiedInputSegment<'data> {
@@ -1557,6 +1567,43 @@ impl<'data> DataSegmentLayoutResult<'data> {
         self.per_object_output_segment_indices[object][index] = output_segment;
     }
 
+    /// Pool all mergeable strings in the group at the first such input's position.
+    fn place_strings(
+        &mut self,
+        group: &[ClassifiedInputSegment<'data>],
+        output_segment: Option<u32>,
+        start: u32,
+        size: u32,
+    ) -> Result<u32> {
+        let inputs = group.iter().filter(|s| s.merge_strings);
+        let merged = merge_suffixes(inputs.clone())?;
+        let base = start
+            .checked_add(size)
+            .context("Wasm string address overflow")?;
+        let end = size
+            .checked_add(merged.size)
+            .context("Wasm data segment size overflow")?;
+        for (segment, offsets) in inputs.zip(merged.offsets) {
+            self.record_place(
+                segment,
+                SegmentPlace::Strings { base, offsets },
+                output_segment,
+            );
+        }
+        let mut offset_in_segment = size;
+        for data in merged.strings {
+            self.output_chunks.push(OutputDataChunk {
+                object_index: 0,
+                data,
+                reloc_range: 0..0,
+                payload_start: 0,
+                offset_in_segment,
+            });
+            offset_in_segment += data.len() as u32;
+        }
+        Ok(end)
+    }
+
     /// Places `group` contiguously and returns its start and size.
     fn place_group(
         &mut self,
@@ -1571,7 +1618,15 @@ impl<'data> DataSegmentLayoutResult<'data> {
             .unwrap_or(crate::alignment::MIN);
         let start = align_data_offset(max_align, *memory_cursor)?;
         let mut size = 0u32;
+        let mut placed_strings = false;
         for segment in group {
+            if segment.merge_strings {
+                if !placed_strings {
+                    size = self.place_strings(group, output_segment, start, size)?;
+                    placed_strings = true;
+                }
+                continue;
+            }
             size = align_data_offset(segment.alignment, size)?;
             let addr = start
                 .checked_add(size)
@@ -1646,7 +1701,7 @@ fn classify_object_data_segments<'data>(
     object_index: usize,
     input: &WasmObjectLayoutInput<'data>,
     index_map: &WasmObjectIndexMap,
-    merge_data_segments: bool,
+    config: DataLayoutConfig,
 ) -> Result<Vec<ClassifiedInputSegment<'data>>> {
     let object_index = u32::try_from(object_index).context("too many Wasm objects")?;
     let segment_reloc_ranges =
@@ -1680,7 +1735,7 @@ fn classify_object_data_segments<'data>(
                         "Wasm multi-memory data segments are not supported yet"
                     );
                     if info.is_some_and(WasmSegmentInfo::is_bss) && reloc_range.is_empty() {
-                        if merge_data_segments {
+                        if config.merge_data_segments {
                             SegmentBucket::Bss
                         } else {
                             SegmentBucket::BssNamed {
@@ -1690,7 +1745,9 @@ fn classify_object_data_segments<'data>(
                     } else {
                         match raw_name {
                             None => SegmentBucket::Unmerged,
-                            Some(name) if !merge_data_segments => SegmentBucket::Custom { name },
+                            Some(name) if !config.merge_data_segments => {
+                                SegmentBucket::Custom { name }
+                            }
                             Some(name) if name == ".rodata" || name.starts_with(".rodata.") => {
                                 SegmentBucket::Rodata
                             }
@@ -1704,6 +1761,20 @@ fn classify_object_data_segments<'data>(
             }
         };
 
+        // Splitting a segment must preserve alignment and any relocation slots. Passive
+        // inputs can also be accessed by byte offset via memory.init.
+        let merge_strings = config.merge_strings
+            && info.is_some_and(|i| i.flags.contains(wasm::SEG_FLAG_STRINGS))
+            && alignment == crate::alignment::MIN
+            && reloc_range.is_empty()
+            && !segment.data.is_empty()
+            && matches!(
+                bucket,
+                SegmentBucket::Rodata
+                    | SegmentBucket::Data
+                    | SegmentBucket::Custom { .. }
+                    | SegmentBucket::Unmerged
+            );
         segments.push(ClassifiedInputSegment {
             object_index,
             original_index,
@@ -1711,6 +1782,7 @@ fn classify_object_data_segments<'data>(
             reloc_range,
             payload_start,
             alignment,
+            merge_strings,
             bucket,
         });
     }
@@ -1721,6 +1793,7 @@ fn classify_object_data_segments<'data>(
 #[derive(Clone, Copy)]
 struct DataLayoutConfig {
     merge_data_segments: bool,
+    merge_strings: bool,
     shared_memory: bool,
     shared_memory_tls: bool,
     import_memory: bool,
@@ -1734,10 +1807,10 @@ fn layout_data_segments<'data>(
     config: DataLayoutConfig,
 ) -> Result<DataSegmentLayoutResult<'data>> {
     let DataLayoutConfig {
-        merge_data_segments,
         shared_memory,
         shared_memory_tls,
         import_memory,
+        ..
     } = config;
     let classified: Vec<Vec<ClassifiedInputSegment<'data>>> = {
         verbose_timing_phase!("Classify Wasm data segments");
@@ -1746,7 +1819,7 @@ fn layout_data_segments<'data>(
             .zip(object_index_maps.par_iter())
             .enumerate()
             .map(|(object_index, (input, index_map))| {
-                classify_object_data_segments(object_index, input, index_map, merge_data_segments)
+                classify_object_data_segments(object_index, input, index_map, config)
             })
             .collect::<Result<_>>()?
     };
@@ -6003,6 +6076,7 @@ where
                 &mut memory_cursor,
                 DataLayoutConfig {
                     merge_data_segments: symbol_db.args.merge_data_segments,
+                    merge_strings: symbol_db.args.merge_strings,
                     shared_memory,
                     shared_memory_tls: layout.shared_memory_tls,
                     import_memory: import_memory.is_some(),
@@ -6529,10 +6603,11 @@ fn collect_tls_got_fixups(
     Ok(fixups)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SegmentPlace {
     Absent,
     Active(u32),
+    Strings { base: u32, offsets: UnitOffsets },
     Passive,
     // Offset from the start of the shared-memory TLS block.
     Tls(u32),
@@ -6547,12 +6622,16 @@ fn try_data_symbol_memory_address(
         sym.kind == wasm::SYM_TYPE_DATA,
         "memory address relocation references non-data symbol"
     );
-    let Some(place) = segment_places.get(sym.index as usize).copied() else {
+    let Some(place) = segment_places.get(sym.index as usize) else {
         return Ok(WasmDataAddress::Missing);
     };
     match place {
         SegmentPlace::Absent => Ok(WasmDataAddress::Missing),
         SegmentPlace::Passive => Ok(WasmDataAddress::Passive),
+        SegmentPlace::Strings { base, offsets } => Ok(WasmDataAddress::Placed(
+            base.checked_add(offsets.translate(sym.offset)?)
+                .context("Wasm string symbol address overflow")?,
+        )),
         SegmentPlace::Tls(segment_base) => Ok(WasmDataAddress::TlsOffset(
             segment_base
                 .checked_add(sym.offset)
