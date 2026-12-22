@@ -4378,7 +4378,16 @@ impl<'data, C: ElfClass> platform::ObjectFile<'data> for File<'data, C> {
         symbol: &SymtabEntry<C>,
         index: object::SymbolIndex,
     ) -> Result<Option<object::SectionIndex>> {
-        Ok(self.symbols.symbol_section(LittleEndian, symbol, index)?)
+        let section_index = self.symbols.symbol_section(LittleEndian, symbol, index)?;
+        if let Some(section_index) = section_index {
+            ensure!(
+                section_index.0 < self.sections.len(),
+                "Symbol {} has out-of-range section index {}",
+                index.0,
+                section_index.0
+            );
+        }
+        Ok(section_index)
     }
 
     fn dynamic_tags(&self) -> Result<&'data [DynamicEntry<C>]> {
@@ -9687,5 +9696,50 @@ impl SinglePartSectionId {
 impl RegularSectionId {
     const fn output_section_id(self) -> OutputSectionId {
         OutputSectionId::from_u32(ELF_NUM_SINGLE_PART_SECTIONS).offset(self as usize)
+    }
+}
+
+#[cfg(test)]
+mod symbol_section_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_symbol_section_index_is_rejected() {
+        let mut object = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        );
+        let text = object.section_id(object::write::StandardSection::Text);
+        object.add_symbol(object::write::Symbol {
+            name: b"foo".to_vec(),
+            value: 0,
+            size: 0,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Linkage,
+            weak: false,
+            section: object::write::SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+        let mut data = object.write().unwrap();
+
+        // Find the byte offset of `st_shndx` for `foo`, then corrupt it.
+        let file = File::<Class64>::parse_bytes(&data, false).unwrap();
+        let (index, symbol) = file
+            .symbols
+            .enumerate()
+            .find(|(_, symbol)| file.symbol_name(symbol).unwrap() == b"foo")
+            .unwrap();
+        let offset = std::ptr::from_ref(&symbol.st_shndx).addr() - data.as_ptr().addr();
+        data[offset..offset + 2].copy_from_slice(&0x7fff_u16.to_le_bytes());
+
+        let file = File::<Class64>::parse_bytes(&data, false).unwrap();
+        let symbol = file.symbol(index).unwrap();
+        let error = file.symbol_section(symbol, index).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("out-of-range section index 32767")
+        );
     }
 }
