@@ -324,6 +324,12 @@ impl WasmSymbol {
         self.flags.contains(wasm::SYM_EXPLICIT_NAME)
     }
 
+    fn is_exported_data(&self) -> bool {
+        self.kind == wasm::SYM_TYPE_DATA
+            && self.flags.contains(wasm::SYM_EXPORTED)
+            && !self.is_undefined()
+    }
+
     fn requires_definition(&self) -> bool {
         self.is_undefined() && !self.is_weak() && !self.is_explicit_name()
     }
@@ -2335,6 +2341,7 @@ struct WasmObjectLayoutInput<'data> {
     data_relocations: Vec<wasm::Relocation>,
     symbols: &'data [WasmSymbol],
     tag_symbol_indices: Vec<usize>,
+    has_exported_data: bool,
     init_funcs: &'data [wasm::InitFunc],
     target_features: &'data [wasm::TargetFeature<'data>],
     producers: Vec<WasmProducer<'data>>,
@@ -2425,8 +2432,10 @@ impl<'data> WasmObjectLayoutInput<'data> {
             }
         }
 
-        // Objects without table symbols only import the indirect function table.
+        let mut has_exported_data = false;
         for sym in &file.symbols {
+            has_exported_data |= sym.is_exported_data();
+            // Objects without table symbols only import the indirect function table.
             if sym.kind == wasm::SYM_TYPE_TABLE
                 && sym.is_undefined()
                 && wasm_symbol_name_str(file.data, sym) != Some(INDIRECT_FUNCTION_TABLE_NAME)
@@ -2600,6 +2609,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             segment_infos: file.segment_infos.as_slice(),
             data_relocations,
             symbols: file.symbols.as_slice(),
+            has_exported_data,
             tag_symbol_indices: file
                 .symbols
                 .iter()
@@ -5581,7 +5591,7 @@ fn wasm_name_inputs<'data>(
     }
 }
 
-/// A symbol exported by `--export-dynamic`.
+/// A symbol exported by name.
 struct DynamicExport<'data> {
     name: &'data str,
     object_index: usize,
@@ -5599,35 +5609,41 @@ struct DynamicExports<'data> {
     stack_pointer: bool,
 }
 
-/// Collect symbols to export for `--export-dynamic`, in input order.
+/// Collect explicitly exported data and `--export-dynamic` symbols in input order.
 fn collect_dynamic_exports<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     target_features: &[WasmInputTargetFeature<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
 ) -> Result<DynamicExports<'data>> {
     let mut exports = DynamicExports::default();
-    if !symbol_db.args.export_dynamic {
-        return Ok(exports);
+    if symbol_db.args.export_dynamic {
+        let mut used_features = if symbol_db.args.features.is_none() {
+            collect_target_feature_sets(target_features)?.0
+        } else {
+            HashSet::new()
+        };
+        apply_explicit_features(
+            &mut used_features,
+            &symbol_db.args.extra_features,
+            symbol_db.args.features.as_deref(),
+        );
+        exports.stack_pointer = used_features.contains("mutable-globals");
     }
-    let mut used_features = if symbol_db.args.features.is_none() {
-        collect_target_feature_sets(target_features)?.0
-    } else {
-        HashSet::new()
-    };
-    apply_explicit_features(
-        &mut used_features,
-        &symbol_db.args.extra_features,
-        symbol_db.args.features.as_deref(),
-    );
-    exports.stack_pointer = used_features.contains("mutable-globals");
     for (object_index, input) in layout_inputs.iter().enumerate() {
+        if !symbol_db.args.export_dynamic && !input.has_exported_data {
+            continue;
+        }
         for (symbol_offset, sym) in input.symbols.iter().enumerate() {
             let symbol_id = input.symbol_id_range.offset_to_id(symbol_offset);
-            if !is_dynamic_export_candidate(sym, symbol_id, symbol_db) {
+            // The input export section has no entries for data symbols.
+            let exported_data = sym.is_exported_data() && symbol_db.is_canonical(symbol_id);
+            let dynamic = symbol_db.args.export_dynamic
+                && is_dynamic_export_candidate(sym, symbol_id, symbol_db);
+            if !exported_data && !dynamic {
                 continue;
             }
             let name = core::str::from_utf8(symbol_db.symbol_name(symbol_id)?.bytes())
-                .context("invalid UTF-8 in Wasm --export-dynamic symbol name")?;
+                .context("invalid UTF-8 in Wasm export symbol name")?;
             if name.is_empty() {
                 continue;
             }
@@ -5707,8 +5723,8 @@ fn exported_data_global_index(
         .or_else(|| find(dynamic_data, indices.dynamic_data_global_base))
 }
 
-/// Export symbols requested via `--export-dynamic`. Runs after the entry and `--export`, which win
-/// name clashes.
+/// Export explicitly exported data and `--export-dynamic` symbols. The entry and `--export`
+/// win name clashes.
 fn ensure_dynamic_exports<'data>(
     layout: &mut WasmLayout<'data>,
     indices: &LinkerDefinedIndices,
@@ -7429,8 +7445,7 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 }
 
 /// True if `--export-dynamic` exports `sym`: a defined, non-local, non-hidden canonical definition,
-/// as in wasm-ld's `Symbol::isExported`. `EXPORTED` symbols already come from the input export
-/// section, under their `export_name`.
+/// as in wasm-ld's `Symbol::isExported`. `EXPORTED` symbols are handled separately.
 fn is_dynamic_export_candidate(
     sym: &WasmSymbol,
     symbol_id: SymbolId,
