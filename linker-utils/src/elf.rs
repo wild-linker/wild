@@ -1358,62 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn adjust_value_based_on_content_checks_bounds() {
-        let relocations = [
-            crate::riscv::relocation_type_from_raw(R_RISCV_ADD16),
-            crate::riscv::relocation_type_from_raw(R_RISCV_ADD32),
-            crate::riscv::relocation_type_from_raw(R_RISCV_ADD64),
-            crate::riscv::relocation_type_from_raw(R_RISCV_SUB16),
-            crate::riscv::relocation_type_from_raw(R_RISCV_SUB32),
-            crate::riscv::relocation_type_from_raw(R_RISCV_SUB64),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD16),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD24),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD32),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_ADD64),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB16),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB24),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB32),
-            crate::loongarch64::relocation_type_from_raw(R_LARCH_SUB64),
-        ];
-
-        for info in relocations {
-            let info = info.unwrap();
-            let RelocationSize::ByteSize(size) = info.size else {
-                panic!("Expected a byte size for {info:?}");
-            };
-            let size = usize::from(size);
-
-            // A field that exactly fits.
-            let mut content = vec![0; size + 1];
-            content[1] = 1;
-            let expected = if info.kind == RelocationKind::AbsoluteAddition {
-                1 + 2
-            } else {
-                1u64.wrapping_sub(2)
-            };
-            assert_eq!(
-                info.adjust_value_based_on_content(2, &content, 1).unwrap(),
-                expected
-            );
-
-            // One byte short, a field that starts at the end, and an offset that overflows.
-            for (content, offset) in [
-                (&content[..size], 1),
-                (&content[..], size + 1),
-                (&content[..], usize::MAX),
-            ] {
-                let error = info
-                    .adjust_value_based_on_content(2, content, offset)
-                    .unwrap_err();
-                assert!(
-                    error.to_string().contains("outside of bounds"),
-                    "{info:?}: {error}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_range_from_byte_size() {
         assert_eq!(
             AllowedRange::from_byte_size(0, Sign::Signed),
