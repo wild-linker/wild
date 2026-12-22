@@ -9,6 +9,9 @@ use crate::file_writer::split_output_into_sections;
 use crate::layout::Layout;
 use crate::platform::Arch;
 use crate::platform::Symbol as _;
+use crate::string_merging::MergedStrings;
+use crate::string_merging::UnitOffsets;
+use crate::string_merging::merge_suffixes;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
@@ -1448,11 +1451,12 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
     Ok(Some(out))
 }
 
-/// Input debug sections that are concatenated into one output custom section.
+/// Input debug sections that form one output custom section.
 #[derive(Debug)]
 pub(crate) struct DebugSectionGroup<'data> {
     name: &'data str,
     sections: Vec<DebugSectionInput<'data>>,
+    merged_strings: Option<MergedStrings<'data>>,
     data_len: u32,
 }
 
@@ -1465,6 +1469,7 @@ impl DebugSectionGroup<'_> {
 
 pub(crate) fn group_debug_sections<'data>(
     sections: impl Iterator<Item = DebugSectionInput<'data>>,
+    merge_strings: bool,
 ) -> Result<Vec<DebugSectionGroup<'data>>> {
     let mut by_name: indexmap::IndexMap<&[u8], Vec<DebugSectionInput>> = indexmap::IndexMap::new();
     for section in sections {
@@ -1474,11 +1479,28 @@ pub(crate) fn group_debug_sections<'data>(
     by_name
         .into_iter()
         .map(|(name, sections)| {
-            let data_len: u64 = sections.iter().map(|s| s.data.len() as u64).sum();
+            let name =
+                std::str::from_utf8(name).context("debug section name is not valid UTF-8")?;
+            // Custom sections have no STRINGS flag, so identify string tables by name.
+            let (data_len, merged_strings) = if merge_strings
+                && matches!(name, ".debug_str" | ".debug_line_str" | ".debug_str.dwo")
+                && sections.iter().all(|s| s.relocations.is_empty())
+            {
+                let merged = merge_suffixes(sections.iter())
+                    .with_context(|| format!("merging Wasm {name}"))?;
+                (merged.size, Some(merged))
+            } else {
+                let size: u64 = sections.iter().map(|s| s.data.len() as u64).sum();
+                (
+                    u32::try_from(size).context("Wasm debug section size overflow")?,
+                    None,
+                )
+            };
             Ok(DebugSectionGroup {
-                name: std::str::from_utf8(name).context("debug section name is not valid UTF-8")?,
+                name,
                 sections,
-                data_len: u32::try_from(data_len).context("Wasm debug section size overflow")?,
+                merged_strings,
+                data_len,
             })
         })
         .collect()
@@ -1492,8 +1514,12 @@ pub(crate) fn compute_debug_sections_size(groups: &[DebugSectionGroup<'_>]) -> u
         .sum()
 }
 
-/// Base offsets of input debug sections within the concatenated payload for their name.
-type DebugSectionBases = hashbrown::HashMap<(usize, u32), u32>;
+enum DebugSectionPlacement<'a> {
+    Base(u32),
+    Strings(&'a UnitOffsets),
+}
+
+type DebugSectionPlacements<'a> = hashbrown::HashMap<(usize, u32), DebugSectionPlacement<'a>>;
 
 struct DebugSectionSlot<'out, 'data> {
     buf: &'out mut [u8],
@@ -1503,7 +1529,7 @@ struct DebugSectionSlot<'out, 'data> {
 
 fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Result<()> {
     let groups = &wasm_layout.debug_section_groups;
-    let mut bases = DebugSectionBases::new();
+    let mut placements = DebugSectionPlacements::new();
     let mut slots = Vec::new();
     {
         verbose_timing_phase!("Split Wasm debug section slots");
@@ -1522,11 +1548,29 @@ fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Res
                 header[pos..].copy_from_slice(group.name.as_bytes());
             }
 
+            if let Some(merged) = &group.merged_strings {
+                for (section, offsets) in group.sections.iter().zip(&merged.offsets) {
+                    placements.insert(
+                        (section.object_index, section.section_index),
+                        DebugSectionPlacement::Strings(offsets),
+                    );
+                }
+                for string in &merged.strings {
+                    out.split_off_mut(..string.len())
+                        .context("Wasm debug string section overflow")?
+                        .copy_from_slice(string);
+                }
+                continue;
+            }
+
             // wasm-ld emits the DWARF 6 tombstone constants.
             let tombstone = DwarfTombstone::Dwarf6.value(group.name.as_bytes()) as u32;
             let mut base = 0;
             for section in &group.sections {
-                bases.insert((section.object_index, section.section_index), base);
+                placements.insert(
+                    (section.object_index, section.section_index),
+                    DebugSectionPlacement::Base(base),
+                );
                 base += section.data.len() as u32;
                 slots.push(DebugSectionSlot {
                     buf: out
@@ -1564,7 +1608,7 @@ fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Res
         for reloc in section.relocations {
             apply_debug_reloc(
                 wasm_layout,
-                &bases,
+                &placements,
                 tombstone,
                 &function_offsets,
                 function_imports,
@@ -1577,19 +1621,24 @@ fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Res
     })
 }
 
-fn debug_section_base(
-    bases: &DebugSectionBases,
+fn debug_section_offset(
+    placements: &DebugSectionPlacements<'_>,
     object_index: usize,
     section_index: u32,
+    addend: i64,
 ) -> Result<u32> {
-    bases
+    let placement = placements
         .get(&(object_index, section_index))
-        .copied()
         .with_context(|| {
             format!(
                 "Wasm debug section {section_index} of object {object_index} is not in the output"
             )
-        })
+        })?;
+    match placement {
+        DebugSectionPlacement::Base(base) => reloc_value_with_addend(*base, addend),
+        DebugSectionPlacement::Strings(offsets) => offsets
+            .translate(u32::try_from(addend).context("Wasm debug string offset out of range")?),
+    }
 }
 
 /// Whether a symbol referenced by a debug relocation was removed from the output.
@@ -1619,7 +1668,7 @@ fn debug_symbol_was_removed(
 /// Apply one relocation to `buf`, the output bytes of the input debug section it belongs to.
 fn apply_debug_reloc(
     layout: &WasmLayout<'_>,
-    bases: &DebugSectionBases,
+    placements: &DebugSectionPlacements<'_>,
     tombstone: u32,
     function_offsets: &[u32],
     function_imports: u32,
@@ -1673,8 +1722,7 @@ fn apply_debug_reloc(
                 sym.kind == object::wasm::SYM_TYPE_SECTION,
                 "R_WASM_SECTION_OFFSET_I32 references a non-section symbol"
             );
-            let target_base = debug_section_base(bases, object_index, sym.index)?;
-            let value = reloc_value_with_addend(target_base, reloc.r_addend)?;
+            let value = debug_section_offset(placements, object_index, sym.index, reloc.r_addend)?;
             apply_relocation(buf, reloc, value)
         }
         object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {

@@ -490,6 +490,12 @@ pub(crate) struct DebugSectionInput<'data> {
     pub(crate) relocations: &'data [wasm::Relocation],
 }
 
+impl<'data> StringMergeUnit<'data> for DebugSectionInput<'data> {
+    fn data(&self) -> &'data [u8] {
+        self.data
+    }
+}
+
 pub(crate) const PRODUCERS_SECTION_NAME: &str = "producers";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6303,9 +6309,11 @@ where
         .collect();
     if !symbol_db.args.should_strip_debug() {
         timing_phase!("Group Wasm debug sections");
-        layout.debug_section_groups =
-            crate::wasm_writer::group_debug_sections(layout_inputs.iter().enumerate().flat_map(
-                |(object_index, input)| {
+        layout.debug_section_groups = crate::wasm_writer::group_debug_sections(
+            layout_inputs
+                .iter()
+                .enumerate()
+                .flat_map(|(object_index, input)| {
                     input
                         .debug_sections
                         .iter()
@@ -6314,8 +6322,9 @@ where
                             section.object_index = object_index;
                             section
                         })
-                },
-            ))?;
+                }),
+            symbol_db.args.merge_strings,
+        )?;
     }
     {
         timing_phase!("Compute Wasm code/data/debug section sizes");
