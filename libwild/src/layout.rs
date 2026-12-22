@@ -4766,6 +4766,7 @@ fn create_internal_symbol_resolution<'data, P: Platform>(
 }
 
 /// Emits an undefined symbol error or warning if applicable.
+#[inline]
 pub(crate) fn check_for_undefined<A: Arch>(
     object: &ObjectLayoutState<A::Platform>,
     section: &<A::Platform as Platform>::SectionHeader,
@@ -4775,9 +4776,34 @@ pub(crate) fn check_for_undefined<A: Arch>(
     symbol_id: SymbolId,
     resources: &GraphResources<A::Platform>,
 ) -> Result {
+    if !flags.is_absolute() {
+        return Ok(());
+    }
+
+    // For performance reasons, we want the above is_absolute check inlined, but not the rest of the
+    // code.
+    check_for_undefined_non_inline::<A>(
+        object,
+        section,
+        rel_offset,
+        local_sym_index,
+        symbol_id,
+        resources,
+    )
+}
+
+#[inline(never)]
+fn check_for_undefined_non_inline<A: Arch>(
+    object: &ObjectLayoutState<A::Platform>,
+    section: &<A::Platform as Platform>::SectionHeader,
+    rel_offset: u64,
+    local_sym_index: object::SymbolIndex,
+    symbol_id: SymbolId,
+    resources: &GraphResources<A::Platform>,
+) -> Result {
     let symbol_db = resources.symbol_db;
 
-    if !should_emit_undefined_error(object, local_sym_index, flags, symbol_id, symbol_db) {
+    if !should_emit_undefined_error(object, local_sym_index, symbol_id, symbol_db) {
         return Ok(());
     }
 
@@ -4804,16 +4830,9 @@ pub(crate) fn check_for_undefined<A: Arch>(
 fn should_emit_undefined_error<P: Platform>(
     object: &ObjectLayoutState<P>,
     local_sym_index: object::SymbolIndex,
-    flags: ValueFlags,
     symbol_id: SymbolId,
     symbol_db: &SymbolDb<P>,
 ) -> bool {
-    // We always mark undefined symbols with the absolute flag, so if that's not set, we know the
-    // symbol isn't undefined and we can save other checks.
-    if !flags.is_absolute() {
-        return false;
-    }
-
     let Ok(local_symbol) = object.object.symbol(local_sym_index) else {
         // If we can't read the symbol, the error will be reported elsewhere.
         return false;
