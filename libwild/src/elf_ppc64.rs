@@ -14,6 +14,8 @@ use linker_utils::ppc64::RelaxationKind;
 use linker_utils::ppc64::relocation_type_from_raw;
 use linker_utils::ppc64::tls_xform_to_dform;
 use linker_utils::relaxation::RelocationModifier;
+use std::ops::RangeInclusive;
+use std::sync::LazyLock;
 
 macro_rules! rel_info_from_type {
     ($r_type:expr) => {
@@ -381,6 +383,108 @@ impl crate::platform::Arch for ElfPpc64 {
             offset_in_section,
         )
     }
+
+    fn synthetic_archive_objects() -> &'static [(&'static str, Vec<u8>)] {
+        use LrAction::Keep;
+        use LrAction::Restore;
+        use LrAction::Save;
+
+        static OBJECTS: LazyLock<[(&str, Vec<u8>); 8]> = LazyLock::new(|| {
+            const STD_R1: u32 = 0xf801_0000;
+            const LD_R1: u32 = 0xe801_0000;
+            const STD_R12: u32 = 0xf80c_0000;
+            const LD_R12: u32 = 0xe80c_0000;
+            const STFD_R1: u32 = 0xd801_0000;
+            const LFD_R1: u32 = 0xc801_0000;
+
+            [
+                ("<ppc64-savegpr0>", "_savegpr0_", 14..=31, STD_R1, Save),
+                ("<ppc64-restgpr0>", "_restgpr0_", 14..=29, LD_R1, Restore),
+                ("<ppc64-restgpr0-30>", "_restgpr0_", 30..=31, LD_R1, Restore),
+                ("<ppc64-savegpr1>", "_savegpr1_", 14..=31, STD_R12, Keep),
+                ("<ppc64-restgpr1>", "_restgpr1_", 14..=31, LD_R12, Keep),
+                ("<ppc64-savefpr>", "_savefpr_", 14..=31, STFD_R1, Save),
+                ("<ppc64-restfpr>", "_restfpr_", 14..=29, LFD_R1, Restore),
+                ("<ppc64-restfpr-30>", "_restfpr_", 30..=31, LFD_R1, Restore),
+            ]
+            .map(|(name, prefix, entries, op, lr)| {
+                (name, build_save_restore_object(prefix, entries, op, lr))
+            })
+        });
+        OBJECTS.as_slice()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LrAction {
+    Save,
+    Restore,
+    Keep,
+}
+
+/// Power ELFv2 §5.1.2 requires each module to resolve these helpers locally.
+fn build_save_restore_object(
+    prefix: &str,
+    entries: RangeInclusive<u32>,
+    op: u32,
+    lr: LrAction,
+) -> Vec<u8> {
+    let mut code = Vec::with_capacity(21 * 4);
+    let mut emit = |insn: u32| code.extend_from_slice(&insn.to_le_bytes());
+    // Even the 14..=29 restore block falls through to register 31.
+    for reg in *entries.start()..=31 {
+        let restore_lr = lr == LrAction::Restore && reg == *entries.end();
+        if restore_lr {
+            emit(0xe801_0010); // ld r0, 16(r1)
+        }
+        let disp = (-8 * (32 - reg as i32)) as u32 & 0xffff;
+        emit(op | (reg << 21) | disp);
+        if restore_lr {
+            emit(0x7c08_03a6); // mtlr r0
+        }
+    }
+    if lr == LrAction::Save {
+        emit(0xf801_0010); // std r0, 16(r1)
+    }
+    emit(0x4e80_0020); // blr
+
+    let mut obj = object::write::Object::new(
+        object::BinaryFormat::Elf,
+        object::Architecture::PowerPc64,
+        object::Endianness::Little,
+    );
+    obj.flags = object::FileFlags::Elf {
+        os_abi: object::elf::ELFOSABI_NONE,
+        abi_version: 0,
+        e_flags: object::elf::FileFlags(2),
+    };
+
+    let text = obj.section_id(object::write::StandardSection::Text);
+    let total_size = code.len() as u64;
+    obj.set_section_data(text, code, 4);
+    obj.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        object::SectionKind::Other,
+    );
+
+    for (index, reg) in entries.enumerate() {
+        let offset = index as u64 * 4;
+        obj.add_symbol(object::write::Symbol {
+            name: format!("{prefix}{reg}").into_bytes(),
+            value: offset,
+            size: total_size - offset,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Linkage,
+            // A user object may define only some entry points in this group.
+            weak: true,
+            section: object::write::SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+    }
+
+    obj.write()
+        .expect("Failed to construct ppc64 save/restore object")
 }
 
 fn is_addis(insn: u32) -> bool {
