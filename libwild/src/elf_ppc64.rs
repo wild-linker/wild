@@ -51,8 +51,9 @@ impl crate::platform::Arch for ElfPpc64 {
         is_tprel(r_type)
     }
 
-    /// The psABI defines `G` for these as the GOT entry holding `S + A`, so a non-zero addend needs
-    /// its own GOT entry rather than an offset from the symbol's entry. We don't allocate those.
+    /// The psABI defines `G` for the GOT16 relocations as the GOT entry holding `S + A`, so a
+    /// non-zero addend needs its own GOT entry rather than an offset from the symbol's entry. GNU
+    /// ld does the same for the PLT16 relocations. We don't allocate those entries.
     fn requires_zero_addend(r_type: object::elf::RelocationType) -> bool {
         matches!(
             r_type,
@@ -62,6 +63,10 @@ impl crate::platform::Arch for ElfPpc64 {
                 | object::elf::R_PPC64_GOT16_HA
                 | object::elf::R_PPC64_GOT16_DS
                 | object::elf::R_PPC64_GOT16_LO_DS
+                | object::elf::R_PPC64_PLT16_LO
+                | object::elf::R_PPC64_PLT16_HI
+                | object::elf::R_PPC64_PLT16_HA
+                | object::elf::R_PPC64_PLT16_LO_DS
         )
     }
 
