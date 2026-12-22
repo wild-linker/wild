@@ -16,7 +16,6 @@ use crate::platform::Platform;
 use crate::platform::PreviousRelocationInfo;
 use crate::platform::RelaxSymbolInfo;
 use crate::platform::Relocation;
-use crate::symbol::UnversionedSymbolName;
 use itertools::Itertools;
 use linker_utils::elf::DynamicRelocationKind;
 use linker_utils::elf::RISCV_TLS_DTV_OFFSET;
@@ -138,15 +137,6 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
 
     fn tp_offset_start(layout: &crate::layout::Layout<Elf<C>>) -> u64 {
         layout.tls_start_address_aligned()
-    }
-
-    fn gp_address(layout: &crate::layout::Layout<Self::Platform>) -> Option<u64> {
-        let name = Self::global_pointer_symbol_name()?;
-        let prehashed_name = UnversionedSymbolName::prehashed(name.as_bytes());
-        let id = layout.symbol_db.get_unversioned(&prehashed_name)?;
-        let resolution = layout.merged_symbol_resolution(id)?;
-
-        Some(resolution.value())
     }
 
     fn get_property_class(_property_type: u32) -> Option<crate::elf::PropertyClass> {

@@ -173,11 +173,6 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// https://maskray.me/blog/2021-02-14-all-about-thread-local-storage#tls-variants
     fn tp_offset_start(layout: &Layout<Self::Platform>) -> u64;
 
-    /// Get position of the __global_pointer$ (gp).
-    fn gp_address(_layout: &Layout<Self::Platform>) -> Option<u64> {
-        None
-    }
-
     /// Address subtracted by a DTPREL relocation.
     ///
     /// Allocated relocations in a shared object pass `for_shared_object`. Debug relocations pass
@@ -1044,8 +1039,9 @@ pub(crate) trait Platform:
         Ok(())
     }
 
-    /// An opportunity to adjust sizes once symbol resolutions are known. Sections that are adjusted
-    /// must be late in the file since they must not affect any symbol addresses.
+    /// An opportunity to adjust sizes once symbol resolutions are known, or to record values that
+    /// depend on final symbol resolutions. Sections that are adjusted must be late in the file
+    /// since they must not affect any symbol addresses.
     ///
     /// If implementations change section sizes, then they should call
     /// `Layout::refresh_file_layouts`.

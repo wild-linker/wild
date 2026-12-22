@@ -53,7 +53,7 @@ pub enum RelaxationKind {
     /// Rewrite 4-byte `lui rd, imm` to 2-byte `c.lui rd, nzimm`.
     Hi20ToCLui,
 
-    /// Delete the `lui` instruction entirely when `%hi(value)` is zero, or when `gp` is close.
+    /// Delete the `lui` instruction entirely when `%hi(value)` is zero.
     Hi20Delete,
 
     /// Rewrite the `rs1` field of an I-type or S-type instruction from the deleted `lui`'s `rd` to
@@ -742,4 +742,15 @@ fn test_riscv_insn_rvcimmediate_mask() {
         insn.write_to_value(u64::from(u16::MAX), false, &mut dest);
         assert_eq!(!mask, u16::from_le_bytes(dest));
     }
+}
+
+#[test]
+fn test_gp_scan_and_write_ranges_agree() {
+    // The scan decides with distance_fits_gp; the writer enforces gp_rel_info's range. If they
+    // disagree at an edge, a relaxation could fail to link (or be missed).
+    let range = RelaxationKind::gp_rel_info(RiscVInstruction::IType).range;
+    for d in [-2049, -2048, 2047, 2048] {
+        assert_eq!(distance_fits_gp(d), range.contains(d), "distance {d}");
+    }
+    assert!(distance_fits_gp(-2048) && !distance_fits_gp(2048));
 }

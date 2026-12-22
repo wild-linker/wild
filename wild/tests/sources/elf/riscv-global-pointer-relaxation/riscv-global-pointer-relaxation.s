@@ -61,6 +61,6 @@ load_far:
 near_sym:
     .word 0x7ff
     .zero 0x1000
-far_sym: 
+far_sym:
     .word 0x1234
 
