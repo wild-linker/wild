@@ -86,32 +86,60 @@ const MERGE_STRING_BUCKETS: usize = 1 << MERGE_STRING_BUCKET_BITS;
 const MAP_BLOCK_SIZE: u64 = 256;
 
 pub(crate) struct StringMergeInputs<'data> {
-    input_sections_by_output: OutputSectionMap<Vec<StringMergeInputSection<'data>>>,
+    input_sections_by_output: OutputSectionMap<StringMergeGroup<'data>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StringMergeSectionSlot {
-    /// The sum of the sizes of the input sections prior to this one with the same part ID.
-    /// Populated during string merging.
-    start_input_offset: LinearInputOffset,
-}
+pub(crate) trait StringMergeUnit<'data> {
+    fn data(&self) -> &'data [u8];
 
-impl StringMergeSectionSlot {
-    pub(crate) fn new() -> Self {
-        Self {
-            // We'll fill this in during string merging.
-            start_input_offset: LinearInputOffset(0),
-        }
+    fn is_strings(&self) -> bool {
+        true
     }
 }
 
-/// Extra stuff that we don't want to put in `StringMergeSectionSlot` because like all section
-/// slots, we want to keep it as small as possible.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StringMergeSlot {
+    start_input_offset: LinearInputOffset,
+}
+
+#[derive(Default)]
+pub(crate) struct StringMergeGroup<'data> {
+    inputs: Vec<StringMergeInputSection<'data>>,
+    next_offset: LinearInputOffset,
+}
+
+impl<'data> StringMergeGroup<'data> {
+    pub(crate) fn add(&mut self, unit: &impl StringMergeUnit<'data>) -> StringMergeSlot {
+        let start_input_offset = self.next_offset;
+        let section_data = unit.data();
+        if !section_data.is_empty() {
+            self.inputs.push(StringMergeInputSection {
+                section_data,
+                start_input_offset,
+                is_string: unit.is_strings(),
+            });
+            self.next_offset =
+                start_input_offset + (section_data.len() as u64).next_multiple_of(MAP_BLOCK_SIZE);
+        }
+        StringMergeSlot { start_input_offset }
+    }
+}
+
 #[derive(Debug)]
-pub(crate) struct StringMergeSectionExtra<'data> {
+pub(crate) struct SectionStringMergeUnit<'data> {
     pub(crate) index: InputSectionIndex,
     pub(crate) section_data: &'data [u8],
     pub(crate) is_strings: bool,
+}
+
+impl<'data> StringMergeUnit<'data> for SectionStringMergeUnit<'data> {
+    fn data(&self) -> &'data [u8] {
+        self.section_data
+    }
+
+    fn is_strings(&self) -> bool {
+        self.is_strings
+    }
 }
 
 /// An input offset. We pretend that we've placed all input sections for a given output section one
@@ -158,7 +186,7 @@ pub(crate) struct MergedStringStartAddresses {
 }
 
 /// A section containing null terminated strings post-merging.
-#[derive(derive_more::Debug)]
+#[derive(derive_more::Debug, Default)]
 pub(crate) struct MergedStringsSection<'data> {
     /// The buckets based on the hash value of the input string.
     pub(crate) buckets: Vec<MergeStringsSectionBucket<'data>>,
@@ -166,22 +194,32 @@ pub(crate) struct MergedStringsSection<'data> {
     /// The byte offset of each bucket in the final section.
     bucket_offsets: [u64; MERGE_STRING_BUCKETS],
 
-    /// Map from input offsets to output offsets.
     #[debug(skip)]
-    string_offsets: OffsetMap<BucketOffset, MAP_BLOCK_SIZE>,
-
-    /// Offsets of strings that didn't fit in `string_offsets`.
-    overflowed_string_offsets: HashMap<LinearInputOffset, BucketOffset>,
+    offsets: StringOffsets<BucketOffset>,
 }
 
-impl Default for MergedStringsSection<'_> {
-    fn default() -> Self {
-        Self {
-            buckets: Default::default(),
-            bucket_offsets: [0; MERGE_STRING_BUCKETS],
-            string_offsets: Default::default(),
-            overflowed_string_offsets: HashMap::new(),
+#[derive(Default)]
+struct StringOffsets<T> {
+    primary: OffsetMap<T, MAP_BLOCK_SIZE>,
+    overflow: HashMap<LinearInputOffset, T>,
+}
+
+impl<T: Copy> StringOffsets<T> {
+    #[inline(always)]
+    fn lookup(&self, slot: StringMergeSlot, offset: u64) -> Result<(T, u64)> {
+        let target = slot.start_input_offset + offset;
+        // A reference can point into the middle of a string.
+        for delta in 0..=offset {
+            let key = LinearInputOffset(target.0 - delta);
+            if let Some(value) = self
+                .primary
+                .get(key.0)
+                .or_else(|| self.overflow.get(&key).copied())
+            {
+                return Ok((value, delta));
+            }
         }
+        bail!("Failed to find merge-string at offset {}", target.0)
     }
 }
 
@@ -250,11 +288,11 @@ pub(crate) fn merge_strings<'data, P: Platform>(
 
     inputs
         .input_sections_by_output
-        .try_for_each(|section_id, input_sections| {
+        .try_for_each(|section_id, group| {
             // We later create ArrayQueues with capacity for all input sections and ArrayQueue
             // panics if asked for zero capacity. Also, spawning tasks and all the other
             // work we do here would be a waste if we have no input sections.
-            if input_sections.is_empty() {
+            if group.inputs.is_empty() {
                 return Ok(());
             }
 
@@ -264,7 +302,7 @@ pub(crate) fn merge_strings<'data, P: Platform>(
             );
 
             let output_section = output_string_sections.get_mut(section_id);
-            output_section.add_input_sections(input_sections, &reuse_pool, args)?;
+            output_section.merge_exact(group, &reuse_pool, args)?;
 
             assert_eq!(
                 reuse_pool.available.load(Ordering::Relaxed),
@@ -282,7 +320,7 @@ pub(crate) fn merge_strings<'data, P: Platform>(
                 byte_size = sec.len(),
                 input_string_count = sec.input_string_count(),
                 input_string_byte_size = sec.input_string_byte_size(),
-                output_map_overflow = sec.overflowed_string_offsets.len(),
+                output_map_overflow = sec.offsets.overflow.len(),
                 "merge_strings");
         }
     });
@@ -300,72 +338,37 @@ impl<'data> StringMergeInputs<'data> {
         section_part_ids: &[crate::part_id::PartId],
         output_sections: &OutputSections<P>,
     ) -> Result<Self> {
+        verbose_timing_phase!("Find merge sections");
+        let mut input_sections_by_output = output_sections.new_section_map::<StringMergeGroup>();
+        for group in resolved {
+            for file in &mut group.files {
+                let ResolvedFile::Object(obj) = file else {
+                    continue;
+                };
+                for unit in &obj.string_merge_units {
+                    let index = unit.index.as_usize();
+                    let SectionSlot::MergeStrings(slot) = &mut obj.sections[index] else {
+                        bail!("Internal error: expected SectionSlot::MergeStrings");
+                    };
+                    let part_id = section_part_ids[obj.section_id_range.start().as_usize() + index];
+                    let section_id = part_id.output_section_id::<P>();
+                    *slot = input_sections_by_output.get_mut(section_id).add(unit);
+                }
+            }
+        }
         Ok(Self {
-            input_sections_by_output: group_merge_string_sections_by_output(
-                resolved,
-                section_part_ids,
-                output_sections,
-            )?,
+            input_sections_by_output,
         })
     }
 }
 
-// Gather up all the string-merge sections, grouping them by their output section ID. We return a
-// reference to the `MergeStringsFileSection` rather than copying it because it appears to be
-// faster.
-fn group_merge_string_sections_by_output<'data, P: Platform>(
-    resolved: &mut [ResolvedGroup<'data, P>],
-    section_part_ids: &[crate::part_id::PartId],
-    output_sections: &OutputSections<P>,
-) -> Result<OutputSectionMap<Vec<StringMergeInputSection<'data>>>> {
-    verbose_timing_phase!("Find merge sections");
-
-    let mut input_sections = output_sections.new_section_map::<Vec<StringMergeInputSection>>();
-
-    let mut starting_offsets = output_sections.new_section_map::<LinearInputOffset>();
-
-    for group in resolved {
-        for file in &mut group.files {
-            let ResolvedFile::Object(obj) = file else {
-                continue;
-            };
-            for extra in &obj.string_merge_extras {
-                let SectionSlot::MergeStrings(sec) = &mut obj.sections[extra.index.as_usize()]
-                else {
-                    bail!("Internal error: expected SectionSlot::MergeStrings");
-                };
-
-                let part_id = section_part_ids
-                    [obj.section_id_range.start().as_usize() + extra.index.as_usize()];
-                let section_id = part_id.output_section_id::<P>();
-                let starting_offset = starting_offsets.get_mut(section_id);
-                sec.start_input_offset = *starting_offset;
-
-                input_sections
-                    .get_mut(section_id)
-                    .push(StringMergeInputSection {
-                        section_data: extra.section_data,
-                        start_input_offset: *starting_offset,
-                        is_string: extra.is_strings,
-                    });
-
-                *starting_offset = *starting_offset
-                    + (extra.section_data.len() as u64).next_multiple_of(MAP_BLOCK_SIZE);
-            }
-        }
-    }
-
-    Ok(input_sections)
-}
-
 struct StringToMerge<'data, 'offsets> {
     string: PreHashed<MergeString<'data>>,
-    offset_out: OffsetOut<'offsets>,
+    offset_out: OffsetOut<'offsets, BucketOffset>,
 }
 
-/// A place where we'll store the `BucketOffset` of the string once known.
-enum OffsetOut<'offsets> {
-    InShard(&'offsets mut BucketOffset),
+enum OffsetOut<'offsets, T> {
+    InShard(&'offsets mut T),
     Overflow(LinearInputOffset),
 }
 
@@ -380,13 +383,11 @@ struct SectionGroup<'data, 'offsets, 'sections> {
     range: Range<LinearInputOffset>,
 }
 
-/// Split an input section into strings and hash those strings, collecting the results into
-/// buckets based on the string hashes.
-fn process_input_section<'data, 'offsets>(
+fn split_input<'data, 'offsets, T: Default>(
     input_section: &StringMergeInputSection<'data>,
-    buckets: &mut [Vec<StringToMerge<'data, 'offsets>>; MERGE_STRING_BUCKETS],
-    offsets_shard: &mut sharded_offset_map::Shard<'offsets, BucketOffset, MAP_BLOCK_SIZE>,
+    offsets_shard: &mut sharded_offset_map::Shard<'offsets, T, MAP_BLOCK_SIZE>,
     range: &Range<LinearInputOffset>,
+    mut emit: impl FnMut(&'data [u8], OffsetOut<'offsets, T>),
 ) -> Result {
     let mut input_offset = input_section.start_input_offset;
     let mut remaining = input_section.section_data;
@@ -411,50 +412,36 @@ fn process_input_section<'data, 'offsets>(
         remaining = &remaining[advance..];
     }
 
-    let mut insert_data = |data: PreHashed<MergeString<'data>>,
-                           input_offset: &mut LinearInputOffset| {
-        // Insert 0, then we'll update it later once we know the output offset. We do the
-        // initial insertion now since insertions need to happen in sequential order, whereas by
-        // the time we know the output offset, we're processing just a single bucket.
-
-        let offset_key = match offsets_shard.insert(input_offset.0, BucketOffset(0)) {
-            Ok(offset_in_shard) => OffsetOut::InShard(offset_in_shard),
-            Err(_) => OffsetOut::Overflow(*input_offset),
-        };
-        buckets[(data.hash() as usize) % MERGE_STRING_BUCKETS].push(StringToMerge {
-            string: data,
-            offset_out: offset_key,
-        });
-        *input_offset = *input_offset + data.bytes.len() as u64;
-    };
-
-    // Non-string section is just a single slice.
-    if !input_section.is_string {
-        let section_data = MergeString::take_hashed(&mut remaining);
-
-        insert_data(section_data, &mut input_offset);
-        return Ok(());
-    }
-
-    // String section, so split at null terminators.
     while !remaining.is_empty() && input_offset < range.end {
-        let string = MergeString::take_string_hashed(&mut remaining)?;
-
-        insert_data(string, &mut input_offset);
+        let len = if input_section.is_string {
+            memchr::memchr(0, remaining)
+                .map(|i| i + 1)
+                .context("String in merge-string section is not null-terminated")?
+        } else {
+            remaining.len()
+        };
+        let (bytes, rest) = remaining.split_at(len);
+        // Reserve in input order. The merge strategy fills these slots in output order.
+        let slot = match offsets_shard.insert(input_offset.0, T::default()) {
+            Ok(slot) => OffsetOut::InShard(slot),
+            Err(_) => OffsetOut::Overflow(input_offset),
+        };
+        emit(bytes, slot);
+        input_offset = input_offset + len as u64;
+        remaining = rest;
     }
-
     Ok(())
 }
 
 impl<'data> MergedStringsSection<'data> {
-    fn add_input_sections(
+    fn merge_exact(
         &mut self,
-        input_sections: &[StringMergeInputSection<'data>],
+        group: &StringMergeGroup<'data>,
         reuse_pool: &ReusePool,
         args: &impl platform::Args,
     ) -> Result {
         let mut resources =
-            create_split_resources(&mut self.string_offsets, input_sections, reuse_pool, args);
+            create_split_resources(&mut self.offsets.primary, group, reuse_pool, args);
 
         rayon::in_place_scope(|s| {
             // Spawn some number of tasks to process input section groups. As these tasks complete,
@@ -474,13 +461,14 @@ impl<'data> MergedStringsSection<'data> {
 
             // Handle any offsets that didn't fit in their respective blocks in the offset map.
             let mut overflow = core::mem::take(&mut resources.overflowed_offsets);
-            self.overflowed_string_offsets
+            self.offsets
+                .overflow
                 .reserve(overflow.iter_mut().map(|cell| cell.get_mut().len()).sum());
             overflow
                 .into_iter()
                 .flat_map(|cell| cell.into_inner())
                 .for_each(|o| {
-                    self.overflowed_string_offsets.insert(o.input, o.output);
+                    self.offsets.overflow.insert(o.input, o.output);
                 });
         }
 
@@ -609,14 +597,13 @@ enum StringsSlot<'data, 'offsets> {
 
 fn create_split_resources<'data, 'offsets, 'scope>(
     string_offsets: &'offsets mut OffsetMap<BucketOffset, MAP_BLOCK_SIZE>,
-    input_sections: &'scope [StringMergeInputSection<'data>],
+    group: &'scope StringMergeGroup<'data>,
     reuse_pool: &'scope ReusePool,
     args: &impl platform::Args,
 ) -> SplitResources<'data, 'offsets, 'scope> {
     verbose_timing_phase!("Create input section groups");
 
-    let input_size = total_input_size(input_sections);
-    let mut offset_writer = string_offsets.start_sharded_write(input_size.0);
+    let mut offset_writer = string_offsets.start_sharded_write(group.next_offset.0);
 
     let target_group_size = args
         .common()
@@ -626,7 +613,7 @@ fn create_split_resources<'data, 'offsets, 'scope>(
         )
         .next_multiple_of(MAP_BLOCK_SIZE) as usize;
 
-    let groups = split_sections(input_sections, &mut offset_writer, target_group_size);
+    let groups = split_sections(&group.inputs, &mut offset_writer, target_group_size);
 
     let unprocessed: ArrayQueue<SectionGroup> = ArrayQueue::new(groups.len());
     for group in groups {
@@ -816,14 +803,6 @@ struct PoolReservation {
     remaining: usize,
 }
 
-/// Returns the total size of our input sections. Each input section's size is rounded up to a block
-/// size.
-fn total_input_size(input_sections: &[StringMergeInputSection<'_>]) -> LinearInputOffset {
-    input_sections.last().map_or_default(|sec| {
-        sec.start_input_offset + (sec.section_data.len() as u64).next_multiple_of(MAP_BLOCK_SIZE)
-    })
-}
-
 /// Perform initial processing of the input sections in a group.
 fn process_input_section_group<'data, 'offsets, 'scope>(
     resources: &'scope SplitResources<'data, 'offsets, '_>,
@@ -838,11 +817,17 @@ fn process_input_section_group<'data, 'offsets, 'scope>(
         .map(|()| resources.reuse_pool.take_string_merge_vec(reservation));
 
     for section in group_in.sections {
-        process_input_section(
+        split_input(
             section,
-            &mut buckets,
             &mut group_in.offsets_shard,
             &group_in.range,
+            |bytes, offset_out| {
+                let hash = crate::hash::hash_bytes(bytes);
+                buckets[(hash as usize) % MERGE_STRING_BUCKETS].push(StringToMerge {
+                    string: PreHashed::new(MergeString { bytes }, hash),
+                    offset_out,
+                });
+            },
         )?;
     }
 
@@ -990,29 +975,6 @@ impl<'data> MergeStringsSectionBucket<'data> {
     }
 }
 
-impl<'data> MergeString<'data> {
-    /// Takes from `source` up to the next null terminator. Returns a prehashed reference to what
-    /// was taken.
-    pub(crate) fn take_string_hashed(
-        source: &mut &'data [u8],
-    ) -> Result<PreHashed<MergeString<'data>>> {
-        let len = memchr::memchr(0, source)
-            .map(|i| i + 1)
-            .context("String in merge-string section is not null-terminated")?;
-        let (bytes, rest) = source.split_at(len);
-        let hash = crate::hash::hash_bytes(bytes);
-        *source = rest;
-        Ok(PreHashed::new(MergeString { bytes }, hash))
-    }
-
-    /// Takes the whole `source`. Returns a prehashed reference to what was taken.
-    pub(crate) fn take_hashed(source: &mut &'data [u8]) -> PreHashed<MergeString<'data>> {
-        let bytes = take(source);
-        let hash = crate::hash::hash_bytes(bytes);
-        PreHashed::new(MergeString { bytes }, hash)
-    }
-}
-
 /// Looks for a merged string at `symbol_index` + `addend` in the input and if found, returns its
 /// address in the output.
 #[inline(always)]
@@ -1065,7 +1027,7 @@ pub(crate) fn get_merged_string_output_address<'data, P: Platform>(
 pub(crate) fn find_merged_string<'data, P: Platform>(
     symbol: &P::SymtabEntry,
     section_index: object::SectionIndex,
-    merge_slot: StringMergeSectionSlot,
+    merge_slot: StringMergeSlot,
     addend: i64,
     object: &P::File<'data>,
     section_part_ids: &[PartId],
@@ -1089,7 +1051,11 @@ pub(crate) fn find_merged_string<'data, P: Platform>(
 
     let input_section_id = section_id_range.input_to_id(section_index);
     let section_id = section_part_ids[input_section_id.as_usize()].output_section_id::<P>();
-    let string_offset = find_string(merge_slot, input_offset, merged_strings.get(section_id))?;
+    let (start, delta) = merged_strings
+        .get(section_id)
+        .offsets
+        .lookup(merge_slot, input_offset)?;
+    let string_offset = BucketOffset(start.0 + delta as u32);
     Ok((section_id, string_offset, remaining_addend))
 }
 
@@ -1106,53 +1072,6 @@ fn format_merge_string_oob<'data, O: ObjectFile<'data>>(
         .unwrap_or(0);
     format!(
         "Merge-string offset {offset:#x} is outside its input section of size {section_size:#x}"
-    )
-}
-
-#[inline(always)]
-fn find_string(
-    merge_slot: StringMergeSectionSlot,
-    input_offset: u64,
-    strings_section: &MergedStringsSection<'_>,
-) -> Result<BucketOffset> {
-    let linear_input_offset = merge_slot.start_input_offset + input_offset;
-    let string_offset = strings_section
-        .string_offsets
-        .get(linear_input_offset.0)
-        .or_else(|| {
-            strings_section
-                .overflowed_string_offsets
-                .get(&linear_input_offset)
-                .copied()
-        });
-
-    if let Some(string_offset) = string_offset {
-        return Ok(string_offset);
-    }
-
-    // Our input offset wasn't found, so it likely points part way into a string. Search backwards
-    // until we find it. It should be possible to do this more efficiently, but since we expect this
-    // to be very rare, we don't bother for now.
-    for i in 1..=input_offset {
-        let linear_input_offset = merge_slot.start_input_offset + (input_offset - i);
-        let string_offset = strings_section
-            .string_offsets
-            .get(linear_input_offset.0)
-            .or_else(|| {
-                strings_section
-                    .overflowed_string_offsets
-                    .get(&linear_input_offset)
-                    .copied()
-            });
-
-        if let Some(string_offset) = string_offset {
-            return Ok(BucketOffset(string_offset.0 + i as u32));
-        }
-    }
-
-    bail!(
-        "Failed to find merge-string at offset {}",
-        linear_input_offset.0
     )
 }
 
