@@ -50,6 +50,10 @@ impl crate::platform::Arch for ElfPpc64 {
         ) || is_tprel(r_type)
     }
 
+    fn is_disallowed_for_absolute_symbols_in_pic(r_type: object::elf::RelocationType) -> bool {
+        r_type == object::elf::R_PPC64_PCREL34
+    }
+
     fn is_disallowed_in_shared_object(r_type: object::elf::RelocationType) -> bool {
         is_tprel(r_type)
     }

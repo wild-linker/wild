@@ -5031,6 +5031,21 @@ fn apply_relocation<
             A::rel_type_to_string(r_type)
         );
     }
+    if layout.symbol_db.output_kind.is_position_independent()
+        && flags.is_absolute()
+        && !flags.is_dynamic()
+        && !flags.is_linker_script_symbol()
+        && A::is_disallowed_for_absolute_symbols_in_pic(r_type)
+        && !layout
+            .symbol_db
+            .is_undefined(layout.symbol_db.definition(local_symbol_id))
+    {
+        bail!(
+            "relocation {} cannot refer to absolute symbol `{}` in position-independent output",
+            A::rel_type_to_string(r_type),
+            layout.symbol_db.symbol_name_for_display(local_symbol_id)
+        );
+    }
     if addend != 0 && A::requires_zero_addend(r_type) {
         bail!(
             "relocation {} with non-zero addend {addend} is not supported",

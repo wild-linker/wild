@@ -246,6 +246,16 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns true if the given relocation type cannot be used against a symbol with an absolute
+    /// value when the output is position-independent. A PC-relative reference would need the
+    /// place's load address to be subtracted at runtime, which a dynamic relocation can't express
+    /// for a field narrower than an address. Default is false (allow).
+    fn is_disallowed_for_absolute_symbols_in_pic(
+        _r_type: <Self::Platform as Platform>::RelocationInfo,
+    ) -> bool {
+        false
+    }
+
     /// Returns true if the given relocation type cannot be used when making a shared object,
     /// regardless of whether the symbol is interposable. Default is false (allow).
     fn is_disallowed_in_shared_object(
