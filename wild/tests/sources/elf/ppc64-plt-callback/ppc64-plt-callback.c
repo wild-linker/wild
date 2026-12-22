@@ -13,6 +13,8 @@
 //#CompSoArgs:-fPIE
 
 //#Config:read-only:default
+// Some distributions configure GNU ld to treat text relocations as errors by default.
+//#LinkArgs:-z notext
 //#CompArgs:-DREAD_ONLY_CALLBACK
 //#Object:pointer.s
 //#ExpectSym:callback section=".rodata"
