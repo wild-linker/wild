@@ -44,7 +44,10 @@ impl crate::platform::Arch for ElfPpc64 {
     }
 
     fn is_disallowed_for_interposable_symbols(r_type: object::elf::RelocationType) -> bool {
-        matches!(r_type, object::elf::R_PPC64_ADDR32) || is_tprel(r_type)
+        matches!(
+            r_type,
+            object::elf::R_PPC64_ADDR32 | object::elf::R_PPC64_PCREL34
+        ) || is_tprel(r_type)
     }
 
     fn is_disallowed_in_shared_object(r_type: object::elf::RelocationType) -> bool {
