@@ -246,6 +246,16 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns true if the given relocation type cannot be used against a symbol with an absolute
+    /// value when the output is position-independent. A PC-relative reference would need the
+    /// place's load address to be subtracted at runtime, which a dynamic relocation can't express
+    /// for a field narrower than an address. Default is false (allow).
+    fn is_disallowed_for_absolute_symbols_in_pic(
+        _r_type: <Self::Platform as Platform>::RelocationInfo,
+    ) -> bool {
+        false
+    }
+
     /// Returns true if the given relocation type cannot be used when making a shared object,
     /// regardless of whether the symbol is interposable. Default is false (allow).
     fn is_disallowed_in_shared_object(
@@ -313,6 +323,13 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// dual-entry functions); defaults to 0.
     fn local_entry_offset(_st_other: u8) -> u64 {
         0
+    }
+
+    /// Returns whether a function with the supplied `st_other` may change the TOC pointer without
+    /// restoring it. A caller that relies on the TOC pointer can't branch directly to such a
+    /// function. Only meaningful on ppc64.
+    fn callee_clobbers_toc(_st_other: u8) -> bool {
+        false
     }
 
     /// Tries to create a relaxation for the relocation of the specified kind, to be applied at the

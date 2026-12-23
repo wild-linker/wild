@@ -2022,6 +2022,15 @@ impl Architecture {
         }
     }
 
+    /// Returns the CPU model that qemu should emulate, or `None` to use qemu's default.
+    fn qemu_cpu(self) -> Option<&'static str> {
+        match self {
+            // qemu defaults to POWER9, which can't run tests that use Power ISA 3.1 instructions.
+            Architecture::Ppc64 => Some("power10"),
+            _ => None,
+        }
+    }
+
     /// Returns extra library directories that should be added to `LD_LIBRARY_PATH` when running
     /// binaries under qemu.
     fn qemu_extra_lib_paths(self) -> Vec<String> {
@@ -2587,7 +2596,11 @@ int main(void) {
     }
 
     let run_result = if is_cross {
-        std::process::Command::new(format!("qemu-{arch}"))
+        let mut command = std::process::Command::new(format!("qemu-{arch}"));
+        if let Some(cpu) = arch.qemu_cpu() {
+            command.arg("-cpu").arg(cpu);
+        }
+        command
             .arg("-L")
             .arg(arch.get_cross_sysroot_path())
             .arg(&binary_path)
@@ -4741,6 +4754,9 @@ impl LinkOutput {
 
         let mut command = if let Some(arch) = cross_arch {
             let mut c = Command::new(format!("qemu-{arch}"));
+            if let Some(cpu) = arch.qemu_cpu() {
+                c.arg("-cpu").arg(cpu);
+            }
             c.arg("-L");
             c.arg(arch.get_cross_sysroot_path());
 

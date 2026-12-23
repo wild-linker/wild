@@ -1,8 +1,9 @@
 //! Relocation utilities for the ppc64 (PowerPC64 LE, ELFv2) target.
 //!
 //! The decoded static relocations cover absolute data, PC-relative branches and `@ha`/`@lo`
-//! halves, TOC-relative and GOT-indirect data access, and the medium-model TLS sequences
-//! (local-exec, initial-exec, local-dynamic, and general-dynamic). Unsupported relocation types
+//! halves, TOC-relative and GOT-indirect data access, the PC-relative and GOT-indirect data access
+//! of prefixed instructions, and the medium-model TLS sequences (local-exec, initial-exec,
+//! local-dynamic, and general-dynamic). Unsupported relocation types
 //! return `None`, which causes the linker to emit a clean "unsupported relocation" error rather
 //! than producing incorrect output.
 //!
@@ -569,8 +570,43 @@ pub const fn relocation_type_from_raw(
             1,
             0,
         ),
-        // Non-TLS markers and no-op relocations.
-        object::elf::R_PPC64_NONE | object::elf::R_PPC64_PLTSEQ | object::elf::R_PPC64_PLTCALL => (
+        // Prefixed instructions (Power ISA 3.1). The relocation is at the prefix word and `P` is
+        // the address of that word.
+        object::elf::R_PPC64_PCREL34 => (
+            RelocationKind::Relative,
+            RelocationSize::bit_mask_ppc64(0, 34, Ppc64Instruction::Prefixed34),
+            AllowedRange::from_bit_size(34, Sign::Signed),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_GOT_PCREL34 => (
+            RelocationKind::GotRelative,
+            RelocationSize::bit_mask_ppc64(0, 34, Ppc64Instruction::Prefixed34),
+            AllowedRange::from_bit_size(34, Sign::Signed),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_D34 => (
+            RelocationKind::Absolute,
+            RelocationSize::bit_mask_ppc64(0, 34, Ppc64Instruction::Prefixed34),
+            AllowedRange::from_bit_size(34, Sign::Signed),
+            1,
+            0,
+        ),
+        object::elf::R_PPC64_D34_LO => (
+            RelocationKind::Absolute,
+            RelocationSize::bit_mask_ppc64(0, 34, Ppc64Instruction::Prefixed34),
+            AllowedRange::no_check(),
+            1,
+            0,
+        ),
+        // Non-TLS markers and no-op relocations. `R_PPC64_PCREL_OPT` marks a `pld` from the GOT and
+        // the instruction that uses the loaded address, so that the two can be combined when the
+        // GOT load is relaxed. We don't do that.
+        object::elf::R_PPC64_NONE
+        | object::elf::R_PPC64_PLTSEQ
+        | object::elf::R_PPC64_PLTCALL
+        | object::elf::R_PPC64_PCREL_OPT => (
             RelocationKind::None,
             RelocationSize::ByteSize(0),
             AllowedRange::no_check(),
@@ -592,19 +628,32 @@ pub const fn relocation_type_from_raw(
     })
 }
 
+/// The bits of a prefix word that hold the high 18 bits of a 34-bit field.
+const PREFIX_FIELD_MASK: u32 = 0x0003_ffff;
+/// The bits of a suffix word that hold the low 16 bits of a 34-bit field.
+const SUFFIX_FIELD_MASK: u32 = 0x0000_ffff;
+
 impl Ppc64Instruction {
     /// Writes `extracted_value` (the relevant bit range of the relocation value) into the
     /// instruction field. ppc64 displacement bits map 1:1 onto instruction bit positions, so this
-    /// is a masked OR with no shifting; the low bits that belong to the opcode are preserved.
+    /// is a masked OR with no shifting; the low bits that belong to the opcode are preserved. The
+    /// exception is a prefixed instruction, whose field is split between its two words.
     pub fn write_to_value(self, extracted_value: u64, _negative: bool, dest: &mut [u8]) {
         let field_mask: u32 = match self {
             Ppc64Instruction::D => 0x0000_ffff,
             Ppc64Instruction::Ds | Ppc64Instruction::Branch14 => 0x0000_fffc,
             Ppc64Instruction::Branch24 => 0x03ff_fffc,
+            Ppc64Instruction::Prefixed34 => {
+                write_field(
+                    &mut dest[..4],
+                    (extracted_value >> 16) as u32,
+                    PREFIX_FIELD_MASK,
+                );
+                write_field(&mut dest[4..8], extracted_value as u32, SUFFIX_FIELD_MASK);
+                return;
+            }
         };
-        let mut insn = u32::from_le_bytes([dest[0], dest[1], dest[2], dest[3]]);
-        insn = (insn & !field_mask) | (extracted_value as u32 & field_mask);
-        dest[0..4].copy_from_slice(&insn.to_le_bytes());
+        write_field(dest, extracted_value as u32, field_mask);
     }
 
     #[must_use]
@@ -613,8 +662,52 @@ impl Ppc64Instruction {
             Ppc64Instruction::D => 0x0000_ffff,
             Ppc64Instruction::Ds | Ppc64Instruction::Branch14 => 0x0000_fffc,
             Ppc64Instruction::Branch24 => 0x03ff_fffc,
+            Ppc64Instruction::Prefixed34 => {
+                let high = u64::from(u32_from_slice(bytes) & PREFIX_FIELD_MASK);
+                let low = u64::from(u32_from_slice(&bytes[4..]) & SUFFIX_FIELD_MASK);
+                return ((high << 16) | low, false);
+            }
         };
         let insn = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         (u64::from(insn & field_mask), false)
+    }
+}
+
+/// Replaces the bits of the instruction at the start of `dest` that are selected by `field_mask`.
+fn write_field(dest: &mut [u8], value: u32, field_mask: u32) {
+    let mut insn = u32::from_le_bytes([dest[0], dest[1], dest[2], dest[3]]);
+    insn = (insn & !field_mask) | (value & field_mask);
+    dest[0..4].copy_from_slice(&insn.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixed34_round_trip() {
+        // `pld r9, 0` as the assembler emits it for `sym@got@pcrel`.
+        let pld = [0x0410_0000u32, 0xe520_0000];
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&pld[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&pld[1].to_le_bytes());
+
+        let value = 0x2_abcd_1234u64;
+        Ppc64Instruction::Prefixed34.write_to_value(value, false, &mut bytes);
+
+        assert_eq!(u32_from_slice(&bytes), pld[0] | 0x2_abcd);
+        assert_eq!(u32_from_slice(&bytes[4..]), pld[1] | 0x1234);
+        assert_eq!(
+            Ppc64Instruction::Prefixed34.read_value(&bytes),
+            (value, false)
+        );
+    }
+
+    #[test]
+    fn prefixed34_replaces_existing_field() {
+        let mut bytes = [0xffu8; 8];
+        Ppc64Instruction::Prefixed34.write_to_value(0, false, &mut bytes);
+        assert_eq!(u32_from_slice(&bytes), !PREFIX_FIELD_MASK);
+        assert_eq!(u32_from_slice(&bytes[4..]), !SUFFIX_FIELD_MASK);
     }
 }

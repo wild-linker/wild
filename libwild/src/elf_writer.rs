@@ -4758,6 +4758,20 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
     })
 }
 
+/// Returns whether an object defines `symbol_id` with an absolute value. The `ABSOLUTE` flag
+/// alone doesn't tell us this, since it's also set for undefined symbols and for symbols defined
+/// by `--defsym` or a linker script, which can turn out to be addresses.
+fn is_defined_as_absolute<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> bool {
+    let canonical = layout.symbol_db.definition(symbol_id);
+    let file_id = layout.symbol_db.file_id_for_symbol(canonical);
+    if let FileLayout::Object(obj) = layout.file_layout(file_id)
+        && let Ok(sym) = obj.object.symbol(canonical.to_input(obj.symbol_id_range))
+    {
+        return crate::platform::Symbol::is_absolute(sym);
+    }
+    false
+}
+
 /// Returns the `st_other` byte of the canonical definition of `symbol_id`, or 0 if it isn't
 /// defined by a regular object. Used for ppc64 local-entry-point computation.
 fn callee_st_other<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> u8 {
@@ -5031,6 +5045,17 @@ fn apply_relocation<
             A::rel_type_to_string(r_type)
         );
     }
+    if layout.symbol_db.output_kind.is_position_independent()
+        && flags.is_absolute()
+        && A::is_disallowed_for_absolute_symbols_in_pic(r_type)
+        && is_defined_as_absolute(layout, local_symbol_id)
+    {
+        bail!(
+            "relocation {} cannot refer to absolute symbol `{}` in position-independent output",
+            A::rel_type_to_string(r_type),
+            layout.symbol_db.symbol_name_for_display(local_symbol_id)
+        );
+    }
     if addend != 0 && A::requires_zero_addend(r_type) {
         bail!(
             "relocation {} with non-zero addend {addend} is not supported",
@@ -5208,7 +5233,18 @@ fn apply_relocation<
                     .plt_address
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
-                A::local_entry_offset(callee_st_other(layout, local_symbol_id))
+                let st_other = callee_st_other(layout, local_symbol_id);
+                // GNU ld routes such a call through a stub that saves r2, and restores r2 after
+                // the call. We don't have that stub yet. Branching directly would leave the caller
+                // with whatever the callee left in r2.
+                if A::callee_clobbers_toc(st_other) {
+                    bail!(
+                        "call to `{}`, which doesn't preserve the TOC pointer, from code that \
+                         relies on it is not supported",
+                        layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                    );
+                }
+                A::local_entry_offset(st_other)
             } else {
                 0
             };

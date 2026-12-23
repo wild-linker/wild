@@ -44,7 +44,14 @@ impl crate::platform::Arch for ElfPpc64 {
     }
 
     fn is_disallowed_for_interposable_symbols(r_type: object::elf::RelocationType) -> bool {
-        matches!(r_type, object::elf::R_PPC64_ADDR32) || is_tprel(r_type)
+        matches!(
+            r_type,
+            object::elf::R_PPC64_ADDR32 | object::elf::R_PPC64_PCREL34
+        ) || is_tprel(r_type)
+    }
+
+    fn is_disallowed_for_absolute_symbols_in_pic(r_type: object::elf::RelocationType) -> bool {
+        r_type == object::elf::R_PPC64_PCREL34
     }
 
     fn is_disallowed_in_shared_object(r_type: object::elf::RelocationType) -> bool {
@@ -67,6 +74,7 @@ impl crate::platform::Arch for ElfPpc64 {
                 | object::elf::R_PPC64_PLT16_HI
                 | object::elf::R_PPC64_PLT16_HA
                 | object::elf::R_PPC64_PLT16_LO_DS
+                | object::elf::R_PPC64_GOT_PCREL34
         )
     }
 
@@ -215,6 +223,13 @@ impl crate::platform::Arch for ElfPpc64 {
         let bit = u32::from(object::elf::STO_PPC64_LOCAL_BIT);
         let k = u64::from(st_other).extract_bit_range(bit..bit + 3);
         u64::from(((1u32 << k) >> 2) << 2)
+    }
+
+    fn callee_clobbers_toc(st_other: u8) -> bool {
+        // A value of 1 in st_other bits [7:5] means that the function has a single entry point
+        // and doesn't preserve r2. That's what code that addresses its data PC-relatively gets.
+        let bit = u32::from(object::elf::STO_PPC64_LOCAL_BIT);
+        u64::from(st_other).extract_bit_range(bit..bit + 3) == 1
     }
 
     #[inline(always)]
