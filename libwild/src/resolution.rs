@@ -20,7 +20,6 @@ use crate::input_data::InputRef;
 use crate::input_data::PRELUDE_FILE_ID;
 use crate::input_section_id::InputSectionIndex;
 use crate::input_section_id::SectionIdRange;
-use crate::layout_rules::SectionRuleInput;
 use crate::layout_rules::SectionRuleOutcome;
 use crate::linker_script::Expression;
 use crate::macho_stub_library::DefinedStubLibrary;
@@ -1806,7 +1805,7 @@ fn resolve_section<'data, P: Platform>(
     let mut must_load = input_section.should_retain() || input_section.is_note();
     let part_id: PartId;
 
-    let file = Some(SectionRuleInput::new(obj.common.input));
+    let file = Some(&obj.common.input);
 
     let rule_outcome = if args.should_output_partial_object() {
         P::lookup_for_partial_link(section_name, input_section, args)
