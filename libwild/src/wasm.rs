@@ -613,11 +613,14 @@ impl<'data> File<'data> {
         Ok(producers)
     }
 
-    fn debug_sections(&'data self) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
+    fn debug_sections(
+        &'data self,
+        object_index: usize,
+    ) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
         self.sections
             .iter()
             .enumerate()
-            .filter_map(|(index, header)| {
+            .filter_map(move |(index, header)| {
                 let (name, data) = header.custom_name_and_data(self.data)?;
                 if !is_debug_section_name(name) {
                     return None;
@@ -625,7 +628,7 @@ impl<'data> File<'data> {
                 Some(DebugSectionInput {
                     name,
                     section_index: index as u32,
-                    object_index: 0,
+                    object_index,
                     data,
                     relocations: &header.relocations,
                 })
@@ -2429,7 +2432,6 @@ struct WasmObjectLayoutInput<'data> {
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
     custom_sections: Vec<CustomSectionInput<'data>>,
-    debug_sections: Vec<DebugSectionInput<'data>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2703,7 +2705,6 @@ impl<'data> WasmObjectLayoutInput<'data> {
             defined_function_live_ordinal: pack_live_ordinals(&layout.gc_defined_functions),
             defined_global_live_ordinal: pack_live_ordinals(&layout.gc_defined_globals),
             custom_sections: file.custom_sections(section_slots).collect(),
-            debug_sections: file.debug_sections().collect(),
         })
     }
 
@@ -5854,6 +5855,36 @@ where
         bail!("--import-table and --export-table may not be used together");
     }
 
+    if symbol_db.args.should_strip_debug() {
+        return build_non_debug_layout(groups, symbol_db);
+    }
+
+    // Debug relocations use object indices from the same traversal as the module layout.
+    let files: Vec<_> = layout::objects_iter(groups)
+        .map(|state| state.object)
+        .collect();
+    let (layout, debug_sections) = rayon::join(
+        || build_non_debug_layout(groups, symbol_db),
+        || {
+            verbose_timing_phase!("Group Wasm debug sections");
+            let sections = files
+                .into_iter()
+                .enumerate()
+                .flat_map(|(index, file)| file.debug_sections(index));
+            crate::wasm_writer::group_debug_sections(sections, symbol_db.args.merge_strings)
+        },
+    );
+    let mut layout = layout?;
+    layout.debug_section_groups = debug_sections?;
+    layout.debug_sections_size =
+        crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
+    Ok(layout)
+}
+
+fn build_non_debug_layout<'data>(
+    groups: &mut [layout::GroupState<'data, Wasm>],
+    symbol_db: &SymbolDb<'data, Wasm>,
+) -> Result<WasmLayout<'data>> {
     let mut layout_inputs = {
         timing_phase!("Collect Wasm object layout inputs");
         let handed_off: Vec<_> = groups
@@ -6307,33 +6338,12 @@ where
         .iter()
         .flat_map(|input| input.custom_sections.iter().copied())
         .collect();
-    if !symbol_db.args.should_strip_debug() {
-        timing_phase!("Group Wasm debug sections");
-        layout.debug_section_groups = crate::wasm_writer::group_debug_sections(
-            layout_inputs
-                .iter()
-                .enumerate()
-                .flat_map(|(object_index, input)| {
-                    input
-                        .debug_sections
-                        .iter()
-                        .copied()
-                        .map(move |mut section| {
-                            section.object_index = object_index;
-                            section
-                        })
-                }),
-            symbol_db.args.merge_strings,
-        )?;
-    }
     {
-        timing_phase!("Compute Wasm code/data/debug section sizes");
+        timing_phase!("Compute Wasm code/data section sizes");
         layout.code_section_size =
             crate::wasm_writer::compute_code_section_size(&layout.function_bodies);
         layout.data_section_size =
             crate::wasm_writer::compute_data_section_size(&layout.output_data_segments);
-        layout.debug_sections_size =
-            crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
     }
     let encoded_metadata =
         crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
@@ -7857,9 +7867,10 @@ mod tests {
 
         let bytes = module.finish();
         let file = parse_wasm_module(&bytes).unwrap();
-        let sections: Vec<_> = file.debug_sections().collect();
+        let sections: Vec<_> = file.debug_sections(3).collect();
 
         assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].object_index, 3);
         assert_eq!(sections[0].name, b".debug_str");
         assert_eq!(sections[0].data, b"hello");
         assert_eq!(sections[1].name, b".debug_info");
