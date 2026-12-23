@@ -78,6 +78,7 @@ pub struct WasmArgs {
     pub(crate) export_dynamic: bool,
     pub(crate) gc_sections: bool,
     pub(crate) merge_data_segments: bool,
+    pub(crate) merge_strings: bool,
     pub(crate) import_undefined: bool,
     pub(crate) unresolved_symbols: UnresolvedSymbols,
     /// Last explicit `--unresolved-symbols` policy, before `--allow-undefined` is applied.
@@ -203,6 +204,7 @@ impl Default for WasmArgs {
             export_dynamic: false,
             gc_sections: true,
             merge_data_segments: true,
+            merge_strings: true,
             import_undefined: false,
             unresolved_symbols: UnresolvedSymbols::Error,
             unresolved_symbols_option: UnresolvedSymbolsOption::default(),
@@ -283,7 +285,7 @@ impl platform::Args for WasmArgs {
     }
 
     fn should_merge_sections(&self) -> bool {
-        self.merge_data_segments
+        self.merge_strings
     }
 
     fn should_output_executable(&self) -> bool {
@@ -817,9 +819,11 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
     parser
         .declare_with_param()
         .prefix("O")
-        .execute(|_args, _modifier_stack, _value|
-        // We don't use opt-level for now.
-        Ok(()));
+        .help("Set the optimization level (default 1, 0 disables string merging)")
+        .execute(|args, _modifier_stack, value| {
+            args.merge_strings = parse_number(value)? != 0;
+            Ok(())
+        });
 
     parser
         .declare()
@@ -925,6 +929,14 @@ mod tests {
         let mut wasm_args = WasmArgs::new().unwrap();
         Args::parse(&mut wasm_args, args.into_iter(), &crate::fs::OsFileSystem).unwrap();
         wasm_args
+    }
+
+    #[test]
+    fn string_merging_is_independent_of_data_segment_grouping() {
+        assert!(parse_args([]).merge_strings);
+        assert!(parse_args(["--no-merge-data-segments"]).merge_strings);
+        assert!(!parse_args(["-O2", "-O0", "--merge-data-segments"]).merge_strings);
+        assert!(parse_args(["-O0", "-O1"]).merge_strings);
     }
 
     #[test]

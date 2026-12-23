@@ -42,8 +42,8 @@ use crate::platform::ObjectFile;
 use crate::platform::Platform;
 use crate::platform::SectionHeader as _;
 use crate::platform::Symbol as _;
-use crate::string_merging::StringMergeSectionExtra;
-use crate::string_merging::StringMergeSectionSlot;
+use crate::string_merging::SectionStringMergeUnit;
+use crate::string_merging::StringMergeSlot;
 use crate::symbol::PreHashedSymbolName;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol::VersionedSymbolName;
@@ -799,7 +799,7 @@ pub(crate) enum SectionSlot {
     CompactUnwind(object::SectionIndex),
 
     /// The section is a string-merge section.
-    MergeStrings(StringMergeSectionSlot),
+    MergeStrings(StringMergeSlot),
 
     // Debug info in a group containing allocatable sections follows the group's liveness.
     UnloadedDebugInfo {
@@ -873,7 +873,7 @@ pub(crate) struct ResolvedObject<'data, P: Platform> {
     pub(crate) sections: Vec<SectionSlot>,
     pub(crate) relocations: P::RelocationSections,
 
-    pub(crate) string_merge_extras: Vec<StringMergeSectionExtra<'data>>,
+    pub(crate) string_merge_units: Vec<SectionStringMergeUnit<'data>>,
 
     /// Details about each custom section that is defined in this object.
     custom_sections: Vec<CustomSectionDetails<'data, P>>,
@@ -1684,7 +1684,7 @@ impl<'data, P: Platform> ResolvedObject<'data, P> {
             section_groups: Default::default(),
             sections: Default::default(),
             relocations: Default::default(),
-            string_merge_extras: Default::default(),
+            string_merge_units: Default::default(),
             custom_sections: Default::default(),
             init_fini_sections: Default::default(),
             script_sorted_sections: Default::default(),
@@ -1978,13 +1978,13 @@ fn resolve_section<'data, P: Platform>(
             return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
         }
 
-        obj.string_merge_extras.push(StringMergeSectionExtra {
+        obj.string_merge_units.push(SectionStringMergeUnit {
             index: input_section_index.into(),
             section_data,
             is_strings: input_section.is_strings(),
         });
 
-        SectionSlot::MergeStrings(StringMergeSectionSlot::new())
+        SectionSlot::MergeStrings(StringMergeSlot::default())
     } else if is_debug_info {
         must_load |= obj
             .section_groups

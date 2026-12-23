@@ -23,6 +23,9 @@ use crate::platform;
 use crate::platform::Args as _;
 use crate::platform::Symbol as _;
 use crate::resolution::SectionSlot;
+use crate::string_merging::StringMergeUnit;
+use crate::string_merging::UnitOffsets;
+use crate::string_merging::merge_suffixes;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolId;
@@ -324,6 +327,12 @@ impl WasmSymbol {
         self.flags.contains(wasm::SYM_EXPLICIT_NAME)
     }
 
+    fn is_exported_data(&self) -> bool {
+        self.kind == wasm::SYM_TYPE_DATA
+            && self.flags.contains(wasm::SYM_EXPORTED)
+            && !self.is_undefined()
+    }
+
     fn requires_definition(&self) -> bool {
         self.is_undefined() && !self.is_weak() && !self.is_explicit_name()
     }
@@ -481,6 +490,12 @@ pub(crate) struct DebugSectionInput<'data> {
     pub(crate) relocations: &'data [wasm::Relocation],
 }
 
+impl<'data> StringMergeUnit<'data> for DebugSectionInput<'data> {
+    fn data(&self) -> &'data [u8] {
+        self.data
+    }
+}
+
 pub(crate) const PRODUCERS_SECTION_NAME: &str = "producers";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,11 +613,14 @@ impl<'data> File<'data> {
         Ok(producers)
     }
 
-    fn debug_sections(&'data self) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
+    fn debug_sections(
+        &'data self,
+        object_index: usize,
+    ) -> impl Iterator<Item = DebugSectionInput<'data>> + 'data {
         self.sections
             .iter()
             .enumerate()
-            .filter_map(|(index, header)| {
+            .filter_map(move |(index, header)| {
                 let (name, data) = header.custom_name_and_data(self.data)?;
                 if !is_debug_section_name(name) {
                     return None;
@@ -610,7 +628,7 @@ impl<'data> File<'data> {
                 Some(DebugSectionInput {
                     name,
                     section_index: index as u32,
-                    object_index: 0,
+                    object_index,
                     data,
                     relocations: &header.relocations,
                 })
@@ -1485,7 +1503,14 @@ struct ClassifiedInputSegment<'data> {
     reloc_range: Range<u32>,
     payload_start: u32,
     alignment: Alignment,
+    merge_strings: bool,
     bucket: SegmentBucket<'data>,
+}
+
+impl<'data> StringMergeUnit<'data> for ClassifiedInputSegment<'data> {
+    fn data(&self) -> &'data [u8] {
+        self.data
+    }
 }
 
 impl<'data> ClassifiedInputSegment<'data> {
@@ -1551,6 +1576,43 @@ impl<'data> DataSegmentLayoutResult<'data> {
         self.per_object_output_segment_indices[object][index] = output_segment;
     }
 
+    /// Pool all mergeable strings in the group at the first such input's position.
+    fn place_strings(
+        &mut self,
+        group: &[ClassifiedInputSegment<'data>],
+        output_segment: Option<u32>,
+        start: u32,
+        size: u32,
+    ) -> Result<u32> {
+        let inputs = group.iter().filter(|s| s.merge_strings);
+        let merged = merge_suffixes(inputs.clone())?;
+        let base = start
+            .checked_add(size)
+            .context("Wasm string address overflow")?;
+        let end = size
+            .checked_add(merged.size)
+            .context("Wasm data segment size overflow")?;
+        for (segment, offsets) in inputs.zip(merged.offsets) {
+            self.record_place(
+                segment,
+                SegmentPlace::Strings { base, offsets },
+                output_segment,
+            );
+        }
+        let mut offset_in_segment = size;
+        for data in merged.strings {
+            self.output_chunks.push(OutputDataChunk {
+                object_index: 0,
+                data,
+                reloc_range: 0..0,
+                payload_start: 0,
+                offset_in_segment,
+            });
+            offset_in_segment += data.len() as u32;
+        }
+        Ok(end)
+    }
+
     /// Places `group` contiguously and returns its start and size.
     fn place_group(
         &mut self,
@@ -1565,7 +1627,15 @@ impl<'data> DataSegmentLayoutResult<'data> {
             .unwrap_or(crate::alignment::MIN);
         let start = align_data_offset(max_align, *memory_cursor)?;
         let mut size = 0u32;
+        let mut placed_strings = false;
         for segment in group {
+            if segment.merge_strings {
+                if !placed_strings {
+                    size = self.place_strings(group, output_segment, start, size)?;
+                    placed_strings = true;
+                }
+                continue;
+            }
             size = align_data_offset(segment.alignment, size)?;
             let addr = start
                 .checked_add(size)
@@ -1640,7 +1710,7 @@ fn classify_object_data_segments<'data>(
     object_index: usize,
     input: &WasmObjectLayoutInput<'data>,
     index_map: &WasmObjectIndexMap,
-    merge_data_segments: bool,
+    config: DataLayoutConfig,
 ) -> Result<Vec<ClassifiedInputSegment<'data>>> {
     let object_index = u32::try_from(object_index).context("too many Wasm objects")?;
     let segment_reloc_ranges =
@@ -1674,7 +1744,7 @@ fn classify_object_data_segments<'data>(
                         "Wasm multi-memory data segments are not supported yet"
                     );
                     if info.is_some_and(WasmSegmentInfo::is_bss) && reloc_range.is_empty() {
-                        if merge_data_segments {
+                        if config.merge_data_segments {
                             SegmentBucket::Bss
                         } else {
                             SegmentBucket::BssNamed {
@@ -1684,7 +1754,9 @@ fn classify_object_data_segments<'data>(
                     } else {
                         match raw_name {
                             None => SegmentBucket::Unmerged,
-                            Some(name) if !merge_data_segments => SegmentBucket::Custom { name },
+                            Some(name) if !config.merge_data_segments => {
+                                SegmentBucket::Custom { name }
+                            }
                             Some(name) if name == ".rodata" || name.starts_with(".rodata.") => {
                                 SegmentBucket::Rodata
                             }
@@ -1698,6 +1770,20 @@ fn classify_object_data_segments<'data>(
             }
         };
 
+        // Splitting a segment must preserve alignment and any relocation slots. Passive
+        // inputs can also be accessed by byte offset via memory.init.
+        let merge_strings = config.merge_strings
+            && info.is_some_and(|i| i.flags.contains(wasm::SEG_FLAG_STRINGS))
+            && alignment == crate::alignment::MIN
+            && reloc_range.is_empty()
+            && !segment.data.is_empty()
+            && matches!(
+                bucket,
+                SegmentBucket::Rodata
+                    | SegmentBucket::Data
+                    | SegmentBucket::Custom { .. }
+                    | SegmentBucket::Unmerged
+            );
         segments.push(ClassifiedInputSegment {
             object_index,
             original_index,
@@ -1705,6 +1791,7 @@ fn classify_object_data_segments<'data>(
             reloc_range,
             payload_start,
             alignment,
+            merge_strings,
             bucket,
         });
     }
@@ -1715,6 +1802,7 @@ fn classify_object_data_segments<'data>(
 #[derive(Clone, Copy)]
 struct DataLayoutConfig {
     merge_data_segments: bool,
+    merge_strings: bool,
     shared_memory: bool,
     shared_memory_tls: bool,
     import_memory: bool,
@@ -1728,10 +1816,10 @@ fn layout_data_segments<'data>(
     config: DataLayoutConfig,
 ) -> Result<DataSegmentLayoutResult<'data>> {
     let DataLayoutConfig {
-        merge_data_segments,
         shared_memory,
         shared_memory_tls,
         import_memory,
+        ..
     } = config;
     let classified: Vec<Vec<ClassifiedInputSegment<'data>>> = {
         verbose_timing_phase!("Classify Wasm data segments");
@@ -1740,7 +1828,7 @@ fn layout_data_segments<'data>(
             .zip(object_index_maps.par_iter())
             .enumerate()
             .map(|(object_index, (input, index_map))| {
-                classify_object_data_segments(object_index, input, index_map, merge_data_segments)
+                classify_object_data_segments(object_index, input, index_map, config)
             })
             .collect::<Result<_>>()?
     };
@@ -2335,6 +2423,7 @@ struct WasmObjectLayoutInput<'data> {
     data_relocations: Vec<wasm::Relocation>,
     symbols: &'data [WasmSymbol],
     tag_symbol_indices: Vec<usize>,
+    has_exported_data: bool,
     init_funcs: &'data [wasm::InitFunc],
     target_features: &'data [wasm::TargetFeature<'data>],
     producers: Vec<WasmProducer<'data>>,
@@ -2343,7 +2432,6 @@ struct WasmObjectLayoutInput<'data> {
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
     custom_sections: Vec<CustomSectionInput<'data>>,
-    debug_sections: Vec<DebugSectionInput<'data>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2425,8 +2513,10 @@ impl<'data> WasmObjectLayoutInput<'data> {
             }
         }
 
-        // Objects without table symbols only import the indirect function table.
+        let mut has_exported_data = false;
         for sym in &file.symbols {
+            has_exported_data |= sym.is_exported_data();
+            // Objects without table symbols only import the indirect function table.
             if sym.kind == wasm::SYM_TYPE_TABLE
                 && sym.is_undefined()
                 && wasm_symbol_name_str(file.data, sym) != Some(INDIRECT_FUNCTION_TABLE_NAME)
@@ -2600,6 +2690,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             segment_infos: file.segment_infos.as_slice(),
             data_relocations,
             symbols: file.symbols.as_slice(),
+            has_exported_data,
             tag_symbol_indices: file
                 .symbols
                 .iter()
@@ -2614,7 +2705,6 @@ impl<'data> WasmObjectLayoutInput<'data> {
             defined_function_live_ordinal: pack_live_ordinals(&layout.gc_defined_functions),
             defined_global_live_ordinal: pack_live_ordinals(&layout.gc_defined_globals),
             custom_sections: file.custom_sections(section_slots).collect(),
-            debug_sections: file.debug_sections().collect(),
         })
     }
 
@@ -5581,7 +5671,7 @@ fn wasm_name_inputs<'data>(
     }
 }
 
-/// A symbol exported by `--export-dynamic`.
+/// A symbol exported by name.
 struct DynamicExport<'data> {
     name: &'data str,
     object_index: usize,
@@ -5599,35 +5689,41 @@ struct DynamicExports<'data> {
     stack_pointer: bool,
 }
 
-/// Collect symbols to export for `--export-dynamic`, in input order.
+/// Collect explicitly exported data and `--export-dynamic` symbols in input order.
 fn collect_dynamic_exports<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     target_features: &[WasmInputTargetFeature<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
 ) -> Result<DynamicExports<'data>> {
     let mut exports = DynamicExports::default();
-    if !symbol_db.args.export_dynamic {
-        return Ok(exports);
+    if symbol_db.args.export_dynamic {
+        let mut used_features = if symbol_db.args.features.is_none() {
+            collect_target_feature_sets(target_features)?.0
+        } else {
+            HashSet::new()
+        };
+        apply_explicit_features(
+            &mut used_features,
+            &symbol_db.args.extra_features,
+            symbol_db.args.features.as_deref(),
+        );
+        exports.stack_pointer = used_features.contains("mutable-globals");
     }
-    let mut used_features = if symbol_db.args.features.is_none() {
-        collect_target_feature_sets(target_features)?.0
-    } else {
-        HashSet::new()
-    };
-    apply_explicit_features(
-        &mut used_features,
-        &symbol_db.args.extra_features,
-        symbol_db.args.features.as_deref(),
-    );
-    exports.stack_pointer = used_features.contains("mutable-globals");
     for (object_index, input) in layout_inputs.iter().enumerate() {
+        if !symbol_db.args.export_dynamic && !input.has_exported_data {
+            continue;
+        }
         for (symbol_offset, sym) in input.symbols.iter().enumerate() {
             let symbol_id = input.symbol_id_range.offset_to_id(symbol_offset);
-            if !is_dynamic_export_candidate(sym, symbol_id, symbol_db) {
+            // The input export section has no entries for data symbols.
+            let exported_data = sym.is_exported_data() && symbol_db.is_canonical(symbol_id);
+            let dynamic = symbol_db.args.export_dynamic
+                && is_dynamic_export_candidate(sym, symbol_id, symbol_db);
+            if !exported_data && !dynamic {
                 continue;
             }
             let name = core::str::from_utf8(symbol_db.symbol_name(symbol_id)?.bytes())
-                .context("invalid UTF-8 in Wasm --export-dynamic symbol name")?;
+                .context("invalid UTF-8 in Wasm export symbol name")?;
             if name.is_empty() {
                 continue;
             }
@@ -5707,8 +5803,8 @@ fn exported_data_global_index(
         .or_else(|| find(dynamic_data, indices.dynamic_data_global_base))
 }
 
-/// Export symbols requested via `--export-dynamic`. Runs after the entry and `--export`, which win
-/// name clashes.
+/// Export explicitly exported data and `--export-dynamic` symbols. The entry and `--export`
+/// win name clashes.
 fn ensure_dynamic_exports<'data>(
     layout: &mut WasmLayout<'data>,
     indices: &LinkerDefinedIndices,
@@ -5759,6 +5855,36 @@ where
         bail!("--import-table and --export-table may not be used together");
     }
 
+    if symbol_db.args.should_strip_debug() {
+        return build_non_debug_layout(groups, symbol_db);
+    }
+
+    // Debug relocations use object indices from the same traversal as the module layout.
+    let files: Vec<_> = layout::objects_iter(groups)
+        .map(|state| state.object)
+        .collect();
+    let (layout, debug_sections) = rayon::join(
+        || build_non_debug_layout(groups, symbol_db),
+        || {
+            verbose_timing_phase!("Group Wasm debug sections");
+            let sections = files
+                .into_iter()
+                .enumerate()
+                .flat_map(|(index, file)| file.debug_sections(index));
+            crate::wasm_writer::group_debug_sections(sections, symbol_db.args.merge_strings)
+        },
+    );
+    let mut layout = layout?;
+    layout.debug_section_groups = debug_sections?;
+    layout.debug_sections_size =
+        crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
+    Ok(layout)
+}
+
+fn build_non_debug_layout<'data>(
+    groups: &mut [layout::GroupState<'data, Wasm>],
+    symbol_db: &SymbolDb<'data, Wasm>,
+) -> Result<WasmLayout<'data>> {
     let mut layout_inputs = {
         timing_phase!("Collect Wasm object layout inputs");
         let handed_off: Vec<_> = groups
@@ -5987,6 +6113,7 @@ where
                 &mut memory_cursor,
                 DataLayoutConfig {
                     merge_data_segments: symbol_db.args.merge_data_segments,
+                    merge_strings: symbol_db.args.merge_strings,
                     shared_memory,
                     shared_memory_tls: layout.shared_memory_tls,
                     import_memory: import_memory.is_some(),
@@ -6211,30 +6338,12 @@ where
         .iter()
         .flat_map(|input| input.custom_sections.iter().copied())
         .collect();
-    if !symbol_db.args.should_strip_debug() {
-        timing_phase!("Group Wasm debug sections");
-        layout.debug_section_groups =
-            crate::wasm_writer::group_debug_sections(layout_inputs.iter().enumerate().flat_map(
-                |(object_index, input)| {
-                    input
-                        .debug_sections
-                        .iter()
-                        .copied()
-                        .map(move |mut section| {
-                            section.object_index = object_index;
-                            section
-                        })
-                },
-            ))?;
-    }
     {
-        timing_phase!("Compute Wasm code/data/debug section sizes");
+        timing_phase!("Compute Wasm code/data section sizes");
         layout.code_section_size =
             crate::wasm_writer::compute_code_section_size(&layout.function_bodies);
         layout.data_section_size =
             crate::wasm_writer::compute_data_section_size(&layout.output_data_segments);
-        layout.debug_sections_size =
-            crate::wasm_writer::compute_debug_sections_size(&layout.debug_section_groups);
     }
     let encoded_metadata =
         crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
@@ -6513,10 +6622,11 @@ fn collect_tls_got_fixups(
     Ok(fixups)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SegmentPlace {
     Absent,
     Active(u32),
+    Strings { base: u32, offsets: UnitOffsets },
     Passive,
     // Offset from the start of the shared-memory TLS block.
     Tls(u32),
@@ -6531,12 +6641,16 @@ fn try_data_symbol_memory_address(
         sym.kind == wasm::SYM_TYPE_DATA,
         "memory address relocation references non-data symbol"
     );
-    let Some(place) = segment_places.get(sym.index as usize).copied() else {
+    let Some(place) = segment_places.get(sym.index as usize) else {
         return Ok(WasmDataAddress::Missing);
     };
     match place {
         SegmentPlace::Absent => Ok(WasmDataAddress::Missing),
         SegmentPlace::Passive => Ok(WasmDataAddress::Passive),
+        SegmentPlace::Strings { base, offsets } => Ok(WasmDataAddress::Placed(
+            base.checked_add(offsets.translate(sym.offset)?)
+                .context("Wasm string symbol address overflow")?,
+        )),
         SegmentPlace::Tls(segment_base) => Ok(WasmDataAddress::TlsOffset(
             segment_base
                 .checked_add(sym.offset)
@@ -7429,8 +7543,7 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 }
 
 /// True if `--export-dynamic` exports `sym`: a defined, non-local, non-hidden canonical definition,
-/// as in wasm-ld's `Symbol::isExported`. `EXPORTED` symbols already come from the input export
-/// section, under their `export_name`.
+/// as in wasm-ld's `Symbol::isExported`. `EXPORTED` symbols are handled separately.
 fn is_dynamic_export_candidate(
     sym: &WasmSymbol,
     symbol_id: SymbolId,
@@ -7754,9 +7867,10 @@ mod tests {
 
         let bytes = module.finish();
         let file = parse_wasm_module(&bytes).unwrap();
-        let sections: Vec<_> = file.debug_sections().collect();
+        let sections: Vec<_> = file.debug_sections(3).collect();
 
         assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].object_index, 3);
         assert_eq!(sections[0].name, b".debug_str");
         assert_eq!(sections[0].data, b"hello");
         assert_eq!(sections[1].name, b".debug_info");
