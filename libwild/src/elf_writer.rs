@@ -5258,17 +5258,29 @@ fn apply_relocation<
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
                 let st_other = callee_st_other(layout, local_symbol_id);
-                // GNU ld routes such a call through a stub that saves r2, and restores r2 after
-                // the call. We don't have that stub yet. Branching directly would leave the caller
-                // with whatever the callee left in r2.
-                if A::callee_clobbers_toc(st_other) {
+                let local_entry = A::local_entry_offset(st_other);
+                if is_notoc_call {
+                    // A callee with a separate local entry point expects r2 to be set up there,
+                    // and its global entry point computes r2 from r12. This caller provides
+                    // neither. GNU ld routes such a call through a stub that sets r12.
+                    if local_entry != 0 {
+                        bail!(
+                            "call to `{}`, which needs the TOC pointer, from code that doesn't \
+                             maintain it is not supported",
+                            layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                        );
+                    }
+                } else if A::callee_clobbers_toc(st_other) {
+                    // GNU ld routes such a call through a stub that saves r2, and restores r2
+                    // after the call. We don't have that stub yet. Branching directly would leave
+                    // the caller with whatever the callee left in r2.
                     bail!(
                         "call to `{}`, which doesn't preserve the TOC pointer, from code that \
                          relies on it is not supported",
                         layout.symbol_db.symbol_name_for_display(local_symbol_id)
                     );
                 }
-                A::local_entry_offset(st_other)
+                local_entry
             } else {
                 0
             };
