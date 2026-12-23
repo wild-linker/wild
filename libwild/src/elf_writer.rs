@@ -4772,13 +4772,23 @@ fn is_defined_as_absolute<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolI
     false
 }
 
-/// Returns the `st_other` byte of the canonical definition of `symbol_id`, or 0 if it isn't
-/// defined by a regular object. Used for ppc64 local-entry-point computation.
+/// Returns the `st_other` byte of the function that a call to `symbol_id` reaches, or 0 if that
+/// isn't a symbol defined by a regular object. Used for ppc64 local-entry-point computation.
 fn callee_st_other<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> u8 {
-    let canonical = layout.symbol_db.definition(symbol_id);
-    let file_id = layout.symbol_db.file_id_for_symbol(canonical);
+    let symbol_id = layout.symbol_db.definition(symbol_id);
+
+    // A symbol that `--defsym` or a linker script assigned the value of a function has the entry
+    // points of that function, whether or not an object defines the symbol too. GNU ld does this
+    // if the assigned expression has a single symbol in it.
+    let symbol_id = layout
+        .assignment_sources
+        .get(&symbol_id)
+        .copied()
+        .unwrap_or(symbol_id);
+
+    let file_id = layout.symbol_db.file_id_for_symbol(symbol_id);
     if let FileLayout::Object(obj) = layout.file_layout(file_id)
-        && let Ok(sym) = obj.object.symbol(canonical.to_input(obj.symbol_id_range))
+        && let Ok(sym) = obj.object.symbol(symbol_id.to_input(obj.symbol_id_range))
     {
         return sym.st_other().0;
     }
