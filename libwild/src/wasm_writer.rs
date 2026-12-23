@@ -416,6 +416,16 @@ pub(crate) fn write<'data, A: Arch<Platform = Wasm>>(
             section_buffers.get_mut(output_section_id::WASM_DEBUG),
         )?;
     }
+    if let Some(emitted_relocs) = &layout.format_specific.emitted_relocs {
+        emitted_relocs.write_linking_section(
+            &layout.format_specific,
+            section_buffers.get_mut(output_section_id::WASM_LINKING),
+        )?;
+        emitted_relocs.write_reloc_sections(
+            &layout.format_specific,
+            section_buffers.get_mut(output_section_id::WASM_RELOC),
+        )?;
+    }
 
     Ok(())
 }
@@ -511,7 +521,7 @@ fn copy_encoded_section(encoded: Option<&Vec<u8>>, out: &mut [u8]) -> Result<()>
 }
 
 /// Section envelope size: 1-byte id + payload size LEB + payload.
-fn wasm_section_size(payload_size: u64) -> u64 {
+pub(crate) fn wasm_section_size(payload_size: u64) -> u64 {
     1 + uleb128_size(payload_size) as u64 + payload_size
 }
 
@@ -520,7 +530,7 @@ fn wasm_section_size(payload_size: u64) -> u64 {
 /// The first body starts after the function-count LEB, matching wasm-ld's `outSecOff`. The
 /// returned offset points past the body-size LEB, at the start of the locals declaration, which
 /// is where DWARF code addresses point (wasm-ld's `WasmFunction::CodeOffset`).
-fn output_function_offsets(bodies: &[WasmFunctionBody<'_>]) -> Result<Vec<u32>> {
+pub(crate) fn output_function_offsets(bodies: &[WasmFunctionBody<'_>]) -> Result<Vec<u32>> {
     let mut offset = u32::try_from(uleb128_size(bodies.len() as u64))
         .context("Wasm code section size overflow")?;
     let mut offsets = Vec::with_capacity(bodies.len());
@@ -537,6 +547,22 @@ fn output_function_offsets(bodies: &[WasmFunctionBody<'_>]) -> Result<Vec<u32>> 
             .context("Wasm code section size overflow")?;
     }
     Ok(offsets)
+}
+
+/// Offset of each segment's contents within the data section payload.
+pub(crate) fn output_data_segment_payload_offsets(
+    segments: &[OutputDataSegment<'_>],
+) -> Result<Vec<u32>> {
+    let mut segment_end = uleb128_size(segments.len() as u64) as u32;
+    segments
+        .iter()
+        .map(|segment| {
+            segment_end = segment_end
+                .checked_add(segment.encoded_output_size)
+                .context("Wasm data section size overflow")?;
+            Ok(segment_end - segment.size)
+        })
+        .collect()
 }
 
 fn code_section_payload_size(bodies: &[WasmFunctionBody<'_>]) -> u64 {
@@ -1201,9 +1227,34 @@ pub(crate) struct EncodedMetadata {
     producers: Option<Vec<u8>>,
     target_features: Option<Vec<u8>>,
     custom: Option<Vec<u8>>,
+    num_custom_sections: u32,
 }
 
 impl EncodedMetadata {
+    pub(crate) fn num_sections_before_code(&self) -> u32 {
+        [
+            &self.ty,
+            &self.import,
+            &self.function,
+            &self.table,
+            &self.memory,
+            &self.tag,
+            &self.global,
+            &self.export,
+            &self.start,
+            &self.element,
+            &self.data_count,
+        ]
+        .into_iter()
+        .flatten()
+        .count() as u32
+    }
+
+    /// Number of sections in the output that input custom sections were merged into.
+    pub(crate) fn num_custom_sections(&self) -> u32 {
+        self.num_custom_sections
+    }
+
     pub(crate) fn add_sizes_to(
         &self,
         sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
@@ -1405,13 +1456,15 @@ pub(crate) fn encode_metadata_sections(
 
     {
         timing_phase!("Encode Wasm custom sections");
-        encoded.custom = build_custom_sections(&layout.custom_sections)?;
+        (encoded.custom, encoded.num_custom_sections) =
+            build_custom_sections(&layout.custom_sections)?;
     }
 
     Ok(encoded)
 }
 
-fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
+/// Returns the encoded custom sections and how many there are.
+fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<(Option<Vec<u8>>, u32)> {
     use wasm_encoder::Section as _;
 
     let mut by_name: indexmap::IndexMap<&[u8], Vec<&[u8]>> = indexmap::IndexMap::new();
@@ -1423,7 +1476,7 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
     }
 
     if by_name.is_empty() {
-        return Ok(None);
+        return Ok((None, 0));
     }
 
     let mut out = Vec::new();
@@ -1445,7 +1498,7 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
         };
         section.append_to(&mut out);
     }
-    Ok(Some(out))
+    Ok((Some(out), by_name.len() as u32))
 }
 
 /// Input debug sections that are concatenated into one output custom section.
@@ -1456,7 +1509,20 @@ pub(crate) struct DebugSectionGroup<'data> {
     data_len: u32,
 }
 
-impl DebugSectionGroup<'_> {
+impl<'data> DebugSectionGroup<'data> {
+    pub(crate) fn name(&self) -> &'data str {
+        self.name
+    }
+
+    pub(crate) fn sections(&self) -> &[DebugSectionInput<'data>] {
+        &self.sections
+    }
+
+    /// Empty groups have no section in the output.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data_len == 0
+    }
+
     fn payload_size(&self) -> u64 {
         let name_len = self.name.len() as u64;
         uleb128_size(name_len) as u64 + name_len + u64::from(self.data_len)
@@ -1487,7 +1553,7 @@ pub(crate) fn group_debug_sections<'data>(
 pub(crate) fn compute_debug_sections_size(groups: &[DebugSectionGroup<'_>]) -> u64 {
     groups
         .iter()
-        .filter(|group| group.data_len > 0)
+        .filter(|group| !group.is_empty())
         .map(|group| wasm_section_size(group.payload_size()))
         .sum()
 }
@@ -1508,7 +1574,7 @@ fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Res
     {
         verbose_timing_phase!("Split Wasm debug section slots");
         for group in groups {
-            if group.data_len > 0 {
+            if !group.is_empty() {
                 let payload_size = group.payload_size();
                 let header_len =
                     (wasm_section_size(payload_size) - u64::from(group.data_len)) as usize;
