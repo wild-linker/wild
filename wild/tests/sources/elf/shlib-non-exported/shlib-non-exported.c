@@ -54,6 +54,17 @@
 //#CompSoArgs:-DDEFINED
 //#NoDynSym:need
 
+// A second DSO can satisfy the first DSO's undefined reference to need.
+//#Config:other-dso:base
+//#CompArgs:-DHIDDEN
+//#Shared:shlib-non-exported-provider.c
+//#NoDynSym:need
+
+// A provider dropped by --as-needed cannot satisfy the reference.
+//#Config:unused-provider:hidden
+//#ReferenceLinkers:bfd
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-provider.c
+
 // BFD can accept this case with the GCC LTO plugin.
 //#Config:gcc-lto:hidden
 //#Compiler:gcc

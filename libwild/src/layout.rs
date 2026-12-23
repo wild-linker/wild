@@ -68,6 +68,7 @@ use crate::sharding::ShardKey;
 use crate::string_merging::MergedStringStartAddresses;
 use crate::string_merging::MergedStringsSection;
 use crate::string_merging::get_merged_string_output_address;
+use crate::symbol::PreHashedSymbolName;
 use crate::symbol::UnversionedSymbolName;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::SymbolDebug;
@@ -7509,11 +7510,23 @@ impl<'data, P: Platform> DynamicLayoutState<'data, P> {
 
                 // A DSO that defines the symbol itself doesn't require an export, even if
                 // resolution selected a definition from a regular object instead.
-                let symbol = self
-                    .object
-                    .symbol(self.symbol_id_range.id_to_input(symbol_id))?;
+                let index = self.symbol_id_range.id_to_input(symbol_id);
+                let symbol = self.object.symbol(index)?;
                 if !symbol.is_undefined() || symbol.is_weak() {
                     continue;
+                }
+
+                if non_exported {
+                    let name = P::raw_symbol_name(
+                        self.object.symbol_name(symbol)?,
+                        &self.object.verneed_table()?,
+                        index,
+                    );
+                    if symbol_db
+                        .has_shadowed_dynamic_definition(&PreHashedSymbolName::from_raw(&name))
+                    {
+                        continue;
+                    }
                 }
 
                 let name = symbol_db.symbol_name_for_display(symbol_id);

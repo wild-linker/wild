@@ -146,6 +146,10 @@ struct SymbolBucket<'data> {
     /// a proper multi-map that doesn't need a separate Vec for each value, however we don't
     /// expect many entries here.
     alternative_versioned_definitions: HashMap<SymbolId, Vec<SymbolId>>,
+
+    /// A loaded DSO can still satisfy other DSOs after a regular definition wins.
+    /// Keep the original lookup ID and namespace, since foo and foo@@V can share an ID.
+    shadowed_dynamic_definitions: HashSet<(SymbolId, bool)>,
 }
 
 /// A global symbol that hasn't been put into our database yet.
@@ -369,6 +373,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             versioned_name_to_id: Default::default(),
             alternative_definitions: HashMap::new(),
             alternative_versioned_definitions: HashMap::new(),
+            shadowed_dynamic_definitions: HashSet::new(),
         });
 
         let mut symbol_db = SymbolDb {
@@ -883,6 +888,16 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
     pub(crate) fn file_id_for_symbol(&self, symbol_id: SymbolId) -> FileId {
         self.symbol_file_ids[symbol_id.as_usize()]
+    }
+
+    pub(crate) fn has_shadowed_dynamic_definition(&self, name: &PreHashedSymbolName) -> bool {
+        let bucket = &self.buckets[name.hash() as usize % self.buckets.len()];
+        let versioned = matches!(name, PreHashedSymbolName::Versioned(_));
+        self.get(name, true).is_some_and(|id| {
+            bucket
+                .shadowed_dynamic_definitions
+                .contains(&(id, versioned))
+        })
     }
 
     pub(crate) fn release_alternatives(&mut self) {
@@ -1462,9 +1477,10 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
 
     buckets.par_iter_mut().for_each(|bucket| {
         verbose_timing_phase!("Resolve alternative for bucket");
+        bucket.shadowed_dynamic_definitions.clear();
 
         process_alternatives(
-            &bucket.alternative_definitions,
+            bucket,
             &error_queue,
             &common_alignments,
             &atomic_symbol_db,
@@ -1474,7 +1490,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
         );
 
         process_alternatives(
-            &bucket.alternative_versioned_definitions,
+            bucket,
             &error_queue,
             &common_alignments,
             &atomic_symbol_db,
@@ -1517,7 +1533,7 @@ pub(crate) enum Visibility {
 }
 
 fn process_alternatives<'data, P: Platform>(
-    alternative_definitions: &HashMap<SymbolId, Vec<SymbolId>>,
+    bucket: &mut SymbolBucket<'data>,
     error_queue: &SegQueue<Error>,
     common_alignments: &SegQueue<(SymbolId, Alignment)>,
     symbol_db: &AtomicSymbolDb<'data, '_, P>,
@@ -1525,6 +1541,11 @@ fn process_alternatives<'data, P: Platform>(
     resolved: &[ResolvedGroup<'data, P>],
     versioned: bool,
 ) {
+    let alternative_definitions = if versioned {
+        &bucket.alternative_versioned_definitions
+    } else {
+        &bucket.alternative_definitions
+    };
     for (&first, alternatives) in alternative_definitions {
         // Compute the most restrictive visibility of any of the alternative definitions. This is
         // the visibility we'll use for our selected symbol. This seems like odd behaviour, but it
@@ -1549,10 +1570,28 @@ fn process_alternatives<'data, P: Platform>(
             });
         match select_symbol(symbol_db, per_symbol_flags, first, candidates, resolved) {
             Ok(selected) => {
-                symbol_db.update_definition(first, selected);
-
-                for &alt in alternatives {
-                    symbol_db.update_definition(alt, selected);
+                let check_dsos = symbol_db.db.output_kind.is_executable()
+                    && !per_symbol_flags.flags_for_symbol(selected).is_dynamic();
+                for id in std::iter::once(first).chain(alternatives.iter().copied()) {
+                    symbol_db.update_definition(id, selected);
+                    if !check_dsos || !per_symbol_flags.flags_for_symbol(id).is_dynamic() {
+                        continue;
+                    }
+                    // An --as-needed input that wasn't loaded cannot satisfy a reference.
+                    let file = symbol_db.file_id_for_symbol(id);
+                    if matches!(
+                        resolved[file.group()].files[file.file()],
+                        ResolvedFile::Dynamic(_)
+                    ) {
+                        bucket
+                            .shadowed_dynamic_definitions
+                            .insert((first, versioned));
+                        // A default version can also be the sole definition of foo@V,
+                        // in which case there is no separate list of versioned alternatives.
+                        if !versioned {
+                            bucket.shadowed_dynamic_definitions.insert((id, true));
+                        }
+                    }
                 }
                 // Like GNU ld and lld, a common symbol must satisfy the alignment of all its common
                 // declarations, which needn't be the largest one we selected.
