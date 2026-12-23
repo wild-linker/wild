@@ -44,7 +44,7 @@ impl<'data> LayoutRules<'data> {
     pub(crate) fn is_orphan<P: Platform>(
         &self,
         section_name: &[u8],
-        file: Option<SectionRuleInput>,
+        file: Option<&InputRef>,
         section_header: &impl SectionHeader,
     ) -> bool {
         if section_header.should_exclude() | section_header.is_null() {
@@ -109,14 +109,14 @@ impl<'data> SectionNameMatcher<'data> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SectionRuleInput<'data> {
+struct SectionRuleInput<'data> {
     filename: &'data [u8],
     archive_filename: Option<&'data [u8]>,
     basename: Option<&'data [u8]>,
 }
 
 impl<'data> SectionRuleInput<'data> {
-    pub(crate) fn new(input: InputRef<'data>) -> Self {
+    fn new(input: &InputRef<'data>) -> Self {
         if let Some(entry) = input.entry {
             let filename = entry.identifier.as_slice();
 
@@ -731,7 +731,7 @@ impl<'data> SectionRule<'data> {
     }
 
     #[inline(always)]
-    fn matches(&self, section_name: &[u8], file: Option<SectionRuleInput>) -> bool {
+    fn matches(&self, section_name: &[u8], file: Option<&InputRef>) -> bool {
         let section_matches = match &self.name_matcher {
             SectionNameMatcher::Exact(name) => section_name == name.as_ref(),
             SectionNameMatcher::Prefix(prefix) => section_name.starts_with(prefix),
@@ -742,8 +742,18 @@ impl<'data> SectionRule<'data> {
             return false;
         }
 
-        if !self.excluded_file_patterns.is_empty()
-            && let Some(file) = file
+        if self.excluded_file_patterns.is_empty() && self.input_file_pattern.is_none() {
+            return true;
+        }
+
+        self.matches_file(file)
+    }
+
+    #[inline(never)]
+    fn matches_file(&self, input: Option<&InputRef>) -> bool {
+        let file = input.map(SectionRuleInput::new);
+
+        if let Some(file) = file
             && self.excluded_file_patterns.iter().any(|p| p.matches(file))
         {
             return false;
@@ -861,7 +871,7 @@ impl<'data> SectionRules<'data> {
     pub(crate) fn lookup_rule(
         &self,
         section_name: &[u8],
-        file: Option<SectionRuleInput>,
+        file: Option<&InputRef>,
     ) -> Option<&SectionRule<'data>> {
         let hash = section_name_prefix_hash(section_name)?;
         self.rules
@@ -872,7 +882,7 @@ impl<'data> SectionRules<'data> {
     pub(crate) fn lookup<P: Platform>(
         &self,
         section_name: &[u8],
-        file: Option<SectionRuleInput>,
+        file: Option<&InputRef>,
         section_header: &impl SectionHeader,
     ) -> SectionRuleOutcome {
         if section_header.should_exclude() {
