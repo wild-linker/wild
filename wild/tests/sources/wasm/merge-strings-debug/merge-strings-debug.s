@@ -17,6 +17,11 @@
 //#ExpectSectionBytes:.debug_line_str=0x61626300626300
 //#ExpectSectionBytes:.debug_str.dwo=0x41004100
 
+//#Config:large:base
+//#Object:large.s
+//#ExpectSectionBytes:.debug_str=0x7a007072656669783031323334353637383961626300
+//#ExpectSectionBytes:.debug_str_offsets=0x130000000000000013000000000000000200000008000000
+
     .section .debug_str,"S",@
 .Lsuffix:
     .asciz "bc"

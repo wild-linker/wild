@@ -35,7 +35,6 @@ use crate::output_section_id::OutputSections;
 use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
 use crate::part_id::PartId;
-use crate::platform;
 use crate::platform::Args as _;
 use crate::platform::ObjectFile;
 use crate::platform::Platform;
@@ -238,8 +237,17 @@ pub(crate) fn write_merged_strings_to_buffer(
         });
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum BucketLayout {
+    #[default]
+    ByteOffsets,
+    // Suffix merging determines byte offsets only after sorting the distinct strings.
+    StringIndices,
+}
+
 #[derive(derive_more::Debug, Default)]
 pub(crate) struct MergeStringsSectionBucket<'data> {
+    layout: BucketLayout,
     index: usize,
 
     /// Input sections need to be added to a bucket in deterministic order, otherwise we'll get
@@ -251,8 +259,7 @@ pub(crate) struct MergeStringsSectionBucket<'data> {
     #[debug(skip)]
     pub(crate) strings: Vec<&'data [u8]>,
 
-    /// The offset within the section of the next string to be added, or if we're done adding
-    /// things, then this is the size of the output section.
+    /// Byte offset or string index of the next distinct string in the bucket.
     next_offset: u32,
 
     /// The total size of all added strings, used for statistics.
@@ -283,6 +290,10 @@ pub(crate) fn merge_strings<'data, P: Platform>(
     ) as usize;
 
     let reuse_pool = ReusePool::new(MERGE_STRING_BUCKETS * split_parallelism);
+    let group_size = args.common().numeric_experiment(
+        Experiment::MergeStringMinGroupBytes,
+        TARGET_GROUP_SIZE_BYTES,
+    );
 
     inputs
         .input_sections_by_output
@@ -300,7 +311,12 @@ pub(crate) fn merge_strings<'data, P: Platform>(
             );
 
             let output_section = output_string_sections.get_mut(section_id);
-            output_section.merge_exact(group, &reuse_pool, args)?;
+            output_section.merge_exact(
+                group,
+                &reuse_pool,
+                group_size,
+                BucketLayout::ByteOffsets,
+            )?;
 
             assert_eq!(
                 reuse_pool.available.load(Ordering::Relaxed),
@@ -444,7 +460,15 @@ pub(crate) struct UnitOffsets {
     slot: StringMergeSlot,
     len: u32,
     #[debug(skip)]
-    offsets: Arc<StringOffsets<u32>>,
+    offsets: Arc<SuffixOffsets>,
+}
+
+enum SuffixOffsets {
+    Direct(StringOffsets<u32>),
+    Indexed {
+        inputs: StringOffsets<BucketOffset>,
+        buckets: Vec<Vec<u32>>,
+    },
 }
 
 impl UnitOffsets {
@@ -454,7 +478,17 @@ impl UnitOffsets {
             "String offset {offset} outside input of size {}",
             self.len
         );
-        let (start, delta) = self.offsets.lookup(self.slot, u64::from(offset))?;
+        let offset = u64::from(offset);
+        let (start, delta) = match self.offsets.as_ref() {
+            SuffixOffsets::Direct(inputs) => inputs.lookup(self.slot, offset)?,
+            SuffixOffsets::Indexed { inputs, buckets } => {
+                let (index, delta) = inputs.lookup(self.slot, offset)?;
+                (
+                    buckets[index.bucket()][index.offset_in_bucket() as usize],
+                    delta,
+                )
+            }
+        };
         Ok(start + delta as u32)
     }
 }
@@ -470,42 +504,60 @@ pub(crate) fn merge_suffixes<'data, 'a, U: StringMergeUnit<'data> + 'a>(
         slots.push((group.add(unit), len));
     }
 
-    let mut offsets = StringOffsets::default();
-    let mut pending = Vec::new();
-    let range = LinearInputOffset(0)..group.next_offset;
-    if !range.is_empty() {
-        let mut writer = offsets.primary.start_sharded_write(range.end.0);
-        let mut shard = writer.take_shard(range.end.0);
-        for input in &group.inputs {
-            split_input(input, &mut shard, &range, |bytes, slot| {
-                pending.push((bytes, slot));
-            })?;
+    let (strings, size, offsets) = if group.next_offset.0 <= TARGET_GROUP_SIZE_BYTES {
+        // One input group doesn't warrant setting up parallel hash buckets.
+        let mut offsets = StringOffsets::default();
+        let mut pending = Vec::new();
+        let range = LinearInputOffset(0)..group.next_offset;
+        if !range.is_empty() {
+            let mut writer = offsets.primary.start_sharded_write(range.end.0);
+            let mut shard = writer.take_shard(range.end.0);
+            for input in &group.inputs {
+                split_input(input, &mut shard, &range, |bytes, slot| {
+                    pending.push((bytes, slot));
+                })?;
+            }
+            writer.return_shard(shard);
         }
-        writer.return_shard(shard);
-    }
-
-    // In descending reverse-byte order, a string and all its suffixes share an output end.
-    pending.par_sort_unstable_by(|a, b| b.0.iter().rev().cmp(a.0.iter().rev()));
-    let mut strings = Vec::new();
-    let mut size = 0u32;
-    let mut previous: &[u8] = &[];
-    for (bytes, slot) in pending {
-        let len = bytes.len() as u32;
-        if !previous.ends_with(bytes) {
-            size = size
-                .checked_add(len)
-                .context("Merged strings exceed 4 GiB")?;
-            strings.push(bytes);
-            previous = bytes;
-        }
-        let start = size - len;
-        match slot {
+        let (strings, size) = place_suffixes(pending, |slot, start| match slot {
             OffsetOut::InShard(out) => *out = start,
             OffsetOut::Overflow(key) => {
                 offsets.overflow.insert(key, start);
             }
+        })?;
+        (strings, size, SuffixOffsets::Direct(offsets))
+    } else {
+        let mut exact = MergedStringsSection::default();
+        let parallelism = rayon::current_num_threads().min(MAX_SPLIT_PARALLELISM as usize);
+        let pool = ReusePool::new(MERGE_STRING_BUCKETS * parallelism);
+        exact.merge_exact(
+            &group,
+            &pool,
+            TARGET_GROUP_SIZE_BYTES,
+            BucketLayout::StringIndices,
+        )?;
+
+        let mut pending = Vec::with_capacity(exact.string_count());
+        let mut buckets = exact
+            .buckets
+            .iter()
+            .map(|bucket| vec![0; bucket.strings.len()])
+            .collect_vec();
+        for (bucket, offsets) in exact.buckets.into_iter().zip(&mut buckets) {
+            pending.extend(bucket.strings.into_iter().zip(offsets));
         }
-    }
+
+        let (strings, size) = place_suffixes(pending, |slot, start| *slot = start)?;
+        (
+            strings,
+            size,
+            SuffixOffsets::Indexed {
+                inputs: exact.offsets,
+                buckets,
+            },
+        )
+    };
+
     let offsets = Arc::new(offsets);
     let offsets = slots
         .into_iter()
@@ -522,15 +574,59 @@ pub(crate) fn merge_suffixes<'data, 'a, U: StringMergeUnit<'data> + 'a>(
     })
 }
 
+fn place_suffixes<T: Send>(
+    mut pending: Vec<(&[u8], T)>,
+    mut set_offset: impl FnMut(T, u32),
+) -> Result<(Vec<&[u8]>, u32)> {
+    // In descending reverse-byte order, a string and all its suffixes share an output end.
+    pending.par_sort_unstable_by(|a, b| compare_suffixes(b.0, a.0));
+    let mut strings = Vec::with_capacity(pending.len());
+    let mut size = 0u32;
+    let mut previous: &[u8] = &[];
+    for (bytes, slot) in pending {
+        let len = bytes.len() as u32;
+        if !previous.ends_with(bytes) {
+            size = size
+                .checked_add(len)
+                .context("Merged strings exceed 4 GiB")?;
+            strings.push(bytes);
+            previous = bytes;
+        }
+        set_offset(slot, size - len);
+    }
+    Ok((strings, size))
+}
+
+fn compare_suffixes(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    // Little-endian words compare the last byte first, just like reversed slices.
+    while let (Some((rest_a, tail_a)), Some((rest_b, tail_b))) =
+        (a.split_last_chunk::<8>(), b.split_last_chunk::<8>())
+    {
+        let order = u64::from_le_bytes(*tail_a).cmp(&u64::from_le_bytes(*tail_b));
+        if !order.is_eq() {
+            return order;
+        }
+        a = rest_a;
+        b = rest_b;
+    }
+    a.iter().rev().cmp(b.iter().rev())
+}
+
 impl<'data> MergedStringsSection<'data> {
     fn merge_exact(
         &mut self,
         group: &StringMergeGroup<'data>,
         reuse_pool: &ReusePool,
-        args: &impl platform::Args,
+        group_size: u64,
+        layout: BucketLayout,
     ) -> Result {
-        let mut resources =
-            create_split_resources(&mut self.offsets.primary, group, reuse_pool, args);
+        let mut resources = create_split_resources(
+            &mut self.offsets.primary,
+            group,
+            reuse_pool,
+            group_size,
+            layout,
+        );
 
         rayon::in_place_scope(|s| {
             // Spawn some number of tasks to process input section groups. As these tasks complete,
@@ -688,20 +784,14 @@ fn create_split_resources<'data, 'offsets, 'scope>(
     string_offsets: &'offsets mut OffsetMap<BucketOffset, MAP_BLOCK_SIZE>,
     group: &'scope StringMergeGroup<'data>,
     reuse_pool: &'scope ReusePool,
-    args: &impl platform::Args,
+    group_size: u64,
+    layout: BucketLayout,
 ) -> SplitResources<'data, 'offsets, 'scope> {
     verbose_timing_phase!("Create input section groups");
 
     let mut offset_writer = string_offsets.start_sharded_write(group.next_offset.0);
 
-    let target_group_size = args
-        .common()
-        .numeric_experiment(
-            Experiment::MergeStringMinGroupBytes,
-            TARGET_GROUP_SIZE_BYTES,
-        )
-        .next_multiple_of(MAP_BLOCK_SIZE) as usize;
-
+    let target_group_size = group_size.next_multiple_of(MAP_BLOCK_SIZE) as usize;
     let groups = split_sections(&group.inputs, &mut offset_writer, target_group_size);
 
     let unprocessed: ArrayQueue<SectionGroup> = ArrayQueue::new(groups.len());
@@ -734,7 +824,7 @@ fn create_split_resources<'data, 'offsets, 'scope>(
         resources.swap_strings_slot(
             0,
             i,
-            StringsSlot::WaitingForStrings(Box::new(MergeStringsSectionBucket::new(i))),
+            StringsSlot::WaitingForStrings(Box::new(MergeStringsSectionBucket::new(i, layout))),
         );
     });
 
@@ -1045,16 +1135,20 @@ impl<'data> MergeStringsSectionBucket<'data> {
         self.input_string_count += 1;
         let offset = *self.string_offsets.entry(string).or_insert_with(|| {
             let offset = self.next_offset;
-            self.next_offset += string.bytes.len() as u32;
+            self.next_offset += match self.layout {
+                BucketLayout::ByteOffsets => string.bytes.len() as u32,
+                BucketLayout::StringIndices => 1,
+            };
             self.strings.push(string.bytes);
             offset
         });
         BucketOffset::new(offset, bucket_index)
     }
 
-    fn new(i: usize) -> Self {
+    fn new(i: usize, layout: BucketLayout) -> Self {
         Self {
             index: i,
+            layout,
             ..Default::default()
         }
     }
