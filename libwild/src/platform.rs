@@ -143,6 +143,7 @@ pub(crate) trait Arch: Send + Sync + 'static {
         got_address: u64,
         plt_address: u64,
         _got_base: u64,
+        _is_pic: bool,
     ) -> Result {
         Self::write_plt_entry(plt_entry, got_address, plt_address)
     }
@@ -153,9 +154,10 @@ pub(crate) trait Arch: Send + Sync + 'static {
         got_address: u64,
         plt_address: u64,
         got_base: u64,
+        is_pic: bool,
         _bti_enabled: bool,
     ) -> Result {
-        Self::write_plt_entry_with_got_base(plt_entry, got_address, plt_address, got_base)
+        Self::write_plt_entry_with_got_base(plt_entry, got_address, plt_address, got_base, is_pic)
     }
 
     /// Patches the instruction after a call that goes through a PLT stub. ppc64 replaces the

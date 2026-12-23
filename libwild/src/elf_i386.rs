@@ -17,7 +17,7 @@ pub(crate) struct ElfI386;
 
 const PLT_ENTRY_TEMPLATE: &[u8] = &[
     0xf3, 0x0f, 0x1e, 0xfb, // endbr32
-    0xff, 0xa3, 0x00, 0x00, 0x00, 0x00, // jmp *{relative GOT address}(%ebx)
+    0xff, 0x00, 0x00, 0x00, 0x00, 0x00, // jmp *{relative/absolute GOT address}(%ebx)
     0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, // nopw 0x0(%eax,%eax,1)
 ];
 
@@ -66,12 +66,23 @@ impl crate::platform::Arch for ElfI386 {
         got_address: u64,
         _plt_address: u64,
         got_base: u64,
+        is_pic: bool,
     ) -> Result {
         plt_entry.copy_from_slice(PLT_ENTRY_TEMPLATE);
-        let offset: i32 = (got_address as i64 - got_base as i64)
-            .try_into()
-            .context("GOT entry address does not fit in 32 bits")?;
-        plt_entry[6..10].copy_from_slice(&offset.to_le_bytes());
+        let offset: [u8; 4] = if is_pic {
+            plt_entry[5] = 0xa3;
+            let offset: i32 = (got_address as i64 - got_base as i64)
+                .try_into()
+                .context("GOT entry address does not fit in 32 bits")?;
+            offset.to_le_bytes()
+        } else {
+            plt_entry[5] = 0x25;
+            let addr: u32 = got_address
+                .try_into()
+                .context("GOT entry address does not fit in 32 bits")?;
+            addr.to_le_bytes()
+        };
+        plt_entry[6..10].copy_from_slice(&offset);
         Ok(())
     }
 

@@ -101,6 +101,7 @@ impl crate::platform::Arch for ElfPpc64 {
         got_address: u64,
         _plt_address: u64,
         got_base: u64,
+        _is_pic: bool,
     ) -> crate::error::Result {
         let offset = (got_address as i64).wrapping_sub(got_base as i64);
         let Some(ha) = offset

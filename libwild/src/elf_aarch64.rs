@@ -312,6 +312,7 @@ impl crate::platform::Arch for ElfAArch64 {
         got_address: u64,
         plt_address: u64,
         _got_base: u64,
+        _is_pic: bool,
         bti_enabled: bool,
     ) -> crate::error::Result {
         if !bti_enabled {

@@ -1160,6 +1160,7 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
                 got_address,
                 plt_address.get(),
                 got_base,
+                layout.symbol_db.output_kind.is_position_independent(),
                 bti_enabled,
                 elf::plt_entry_size(args.architecture()) as usize,
             )?;
@@ -1319,11 +1320,19 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         got_address: u64,
         plt_address: u64,
         got_base: u64,
+        is_pic: bool,
         bti_enabled: bool,
         entry_size: usize,
     ) -> Result {
         let plt_entry = self.take_plt_got_entry(entry_size)?;
-        A::write_plt_entry_with_bti(plt_entry, got_address, plt_address, got_base, bti_enabled)
+        A::write_plt_entry_with_bti(
+            plt_entry,
+            got_address,
+            plt_address,
+            got_base,
+            is_pic,
+            bti_enabled,
+        )
     }
 
     fn take_plt_got_entry(&mut self, entry_size: usize) -> Result<&'out mut [u8]> {

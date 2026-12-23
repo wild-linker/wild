@@ -1926,7 +1926,7 @@ enum Architecture {
     Ppc64,
     #[strum(serialize = "riscv32")]
     RiscV32,
-    #[strum(serialize = "i386")]
+    #[strum(serialize = "i686", serialize = "i386")]
     I386,
     #[strum(serialize = "wasm32")]
     Wasm32,
