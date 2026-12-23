@@ -2,9 +2,7 @@
 //#Compiler:clang
 //#Mode:dynamic
 //#LinkArgs:-pie
-//#DiffIgnore:.dynamic.DT_NEEDED
-//#DiffIgnore:rel.referent-mismatch
-//#DiffIgnore:rel.extra-got-plt-got
+//#DiffMatchAny:true
 
 .text
 .globl _start

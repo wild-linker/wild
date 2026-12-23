@@ -3,10 +3,6 @@
 //#Arch: i386
 // LLD does not support R_386_SIZE32.
 //#ReferenceLinkers:bfd
-// i386 relaxations aren't implemented yet.
-//#DiffIgnore:rel.extra-plt-got
-//#DiffIgnore:rel.match_failed.R_386_TLS_GOTIE
-//#DiffIgnore:literal-byte-mismatch
 
 //#Config:default:base
 //#Mode:static
