@@ -5208,6 +5208,20 @@ fn apply_relocation<
                 )?
             };
 
+            // Our PLT stubs find the JMP_SLOT relative to r2, which a caller that doesn't maintain
+            // the TOC pointer hasn't set up. GNU ld uses a PC-relative stub for these calls.
+            let is_notoc_call = A::is_notoc_call(r_type);
+            if is_notoc_call
+                && flags.needs_plt()
+                && (flags.is_interposable() || !flags.has_link_time_address())
+            {
+                bail!(
+                    "call to `{}` through the PLT from code that doesn't maintain the TOC \
+                     pointer is not supported",
+                    layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                );
+            }
+
             // A function defined in this object resolves to its global entry point. An
             // interposable branch lands on the PLT stub instead, so the stub can load the
             // JMP_SLOT into r12. A hidden reference stays on the local entry point. GCC omits
