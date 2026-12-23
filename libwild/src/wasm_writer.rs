@@ -1555,11 +1555,22 @@ fn write_debug_sections(wasm_layout: &WasmLayout<'_>, mut out: &mut [u8]) -> Res
                         DebugSectionPlacement::Strings(offsets),
                     );
                 }
-                for string in &merged.strings {
-                    out.split_off_mut(..string.len())
-                        .context("Wasm debug string section overflow")?
-                        .copy_from_slice(string);
+                let chunks = merged.strings.chunks(1024);
+                let mut writes = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let len = chunk.iter().map(|s| s.len()).sum::<usize>();
+                    let buf = out
+                        .split_off_mut(..len)
+                        .context("Wasm debug string section overflow")?;
+                    writes.push((buf, chunk));
                 }
+                writes.into_par_iter().for_each(|(mut buf, chunk)| {
+                    for string in chunk {
+                        buf.split_off_mut(..string.len())
+                            .unwrap()
+                            .copy_from_slice(string);
+                    }
+                });
                 continue;
             }
 
