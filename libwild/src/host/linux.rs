@@ -1,5 +1,8 @@
 //! Linux and Android host tree.
 
+#[path = "linux/cpu.rs"]
+pub(crate) mod cpu;
+
 pub(crate) mod fs {
     pub(crate) use crate::host::common::invalidate_mapped_output_noop as invalidate_mapped_output;
     use crate::host::fs::FilesystemInfo;

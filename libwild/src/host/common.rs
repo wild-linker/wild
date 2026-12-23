@@ -95,6 +95,22 @@ impl UnsupportedCounterList {
     }
 }
 
+/// CPU affinity services for hosts that don't detect or pin to performance cores.
+pub(crate) mod no_performance_cores {
+    /// CPU affinity guard. Never constructed on hosts without performance-core support.
+    pub(crate) struct CpuAffinityGuard;
+
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn performance_core_count() -> Option<usize> {
+        None
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn pin_to_performance_cores() -> Option<CpuAffinityGuard> {
+        None
+    }
+}
+
 /// Process services for hosts that can't fork.
 pub(crate) mod no_fork {
     use super::LinkerFork;

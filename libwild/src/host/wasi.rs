@@ -107,6 +107,12 @@ pub(crate) mod perf {
     pub(crate) use crate::host::common::UnsupportedCounterList as CounterList;
 }
 
+pub(crate) mod cpu {
+    pub(crate) use crate::host::common::no_performance_cores::CpuAffinityGuard;
+    pub(crate) use crate::host::common::no_performance_cores::performance_core_count;
+    pub(crate) use crate::host::common::no_performance_cores::pin_to_performance_cores;
+}
+
 pub(crate) mod process {
     pub(crate) use crate::host::common::no_fork::CAN_FORK;
     pub(crate) use crate::host::common::no_fork::ParentNotifier;

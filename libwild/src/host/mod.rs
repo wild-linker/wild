@@ -17,6 +17,7 @@
 //! the rest of the crate never names a host.
 
 mod common;
+pub(crate) mod cpu;
 pub(crate) mod fs;
 #[cfg(feature = "plugins")]
 pub(crate) mod linker_plugin;

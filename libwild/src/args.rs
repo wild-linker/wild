@@ -77,6 +77,9 @@ pub struct CommonArgs {
     /// The number of actually available threads (considering jobserver)
     pub(crate) available_threads: NonZeroUsize,
     pub num_threads: Option<NonZeroUsize>,
+
+    /// Whether to pin threads to performance cores. `None` means automatic.
+    pub(crate) pin_performance_cores: Option<bool>,
     pub(crate) files_per_group: Option<u32>,
 
     jobserver_client: Option<Client>,
@@ -390,6 +393,7 @@ impl Default for CommonArgs {
             relocation_model: RelocationModel::Fixed,
             available_threads: NonZeroUsize::new(1).unwrap(),
             num_threads: None,
+            pin_performance_cores: None,
             jobserver_client: None,
             files_per_group: None,
             inputs: Vec::new(),
@@ -493,32 +497,80 @@ impl CommonArgs {
         timing_phase!("Build thread pool");
 
         let mut tokens = Vec::new();
-        self.available_threads = self.num_threads.unwrap_or_else(|| {
-            if let Some(client) = &self.jobserver_client {
-                while let Ok(Some(acquired)) = client.try_acquire()
-                    && tokens.len() < DEFAULT_THREAD_CAP.get()
-                {
-                    tokens.push(acquired);
-                }
-                tracing::trace!(count = tokens.len(), "Acquired jobserver tokens");
-                // Our parent "holds" one jobserver token, add it.
-                NonZeroUsize::new(tokens.len() + 1).unwrap()
-            } else {
-                let available =
-                    std::thread::available_parallelism().unwrap_or(NonZeroUsize::new(1).unwrap());
 
-                if available > DEFAULT_THREAD_CAP {
-                    if self.verbose {
-                        println!(
-                            "wild: Capping threads at {DEFAULT_THREAD_CAP}. Use --threads=N to override."
-                        );
-                    }
-                    DEFAULT_THREAD_CAP
-                } else {
-                    available
-                }
+        let performance_core_count = if self.pin_performance_cores == Some(false) {
+            None
+        } else {
+            crate::host::cpu::performance_core_count()
+        };
+
+        // When we're going to pin to performance cores, don't acquire more jobserver tokens than
+        // those cores can run. Leave the remaining tokens for other build jobs.
+        let jobserver_token_cap = if self.num_threads.is_none()
+            && self.pin_performance_cores != Some(false)
+            && let Some(perf_cores) = performance_core_count
+        {
+            perf_cores.saturating_sub(1).min(DEFAULT_THREAD_CAP.get())
+        } else {
+            DEFAULT_THREAD_CAP.get()
+        };
+
+        let requested_threads = if let Some(threads) = self.num_threads {
+            Some(threads)
+        } else if let Some(client) = &self.jobserver_client {
+            while let Ok(Some(acquired)) = client.try_acquire()
+                && tokens.len() < jobserver_token_cap
+            {
+                tokens.push(acquired);
             }
-        });
+            tracing::trace!(count = tokens.len(), "Acquired jobserver tokens");
+            // Our parent "holds" one jobserver token, add it.
+            NonZeroUsize::new(tokens.len() + 1)
+        } else {
+            None
+        };
+
+        let should_pin = match (
+            self.pin_performance_cores,
+            performance_core_count,
+            requested_threads,
+        ) {
+            (Some(false), _, _) | (_, None, _) => false,
+            (Some(true), Some(_), _) => true,
+            (None, Some(perf_cores), Some(threads)) => threads.get() <= perf_cores,
+            (None, Some(_), None) => true,
+        };
+
+        let cpu_affinity_guard = if should_pin {
+            crate::host::cpu::pin_to_performance_cores()
+        } else {
+            None
+        };
+
+        if self.verbose
+            && cpu_affinity_guard.is_some()
+            && let Some(count) = performance_core_count
+        {
+            println!("wild: Pinning threads to {count} performance cores");
+        }
+
+        self.available_threads = if let Some(threads) = requested_threads {
+            threads
+        } else {
+            let available =
+                std::thread::available_parallelism().unwrap_or(NonZeroUsize::new(1).unwrap());
+
+            if available > DEFAULT_THREAD_CAP {
+                if self.verbose {
+                    println!(
+                        "wild: Capping threads at {DEFAULT_THREAD_CAP}. Use --threads=N to override."
+                    );
+                }
+                DEFAULT_THREAD_CAP
+            } else {
+                available
+            }
+        };
 
         // Always let Rayon spawn the pool's workers, even when only one thread is requested.
         // Reusing the current thread would fail if it already belonged to another pool; instead,
@@ -545,6 +597,7 @@ impl CommonArgs {
         Ok(ThreadPool {
             pool,
             _jobserver_tokens: tokens,
+            _cpu_affinity_guard: cpu_affinity_guard,
         })
     }
 
@@ -657,6 +710,7 @@ pub(crate) enum Experiment {
 pub struct ThreadPool {
     pool: Option<rayon::ThreadPool>,
     _jobserver_tokens: Vec<Acquired>,
+    _cpu_affinity_guard: Option<crate::host::cpu::CpuAffinityGuard>,
 }
 
 impl ThreadPool {
@@ -1847,6 +1901,24 @@ fn declare_common_args<T: platform::Args>(parser: &mut ArgumentParser<T>) {
             Ok(())
         });
 
+    parser
+        .declare()
+        .long("pin-performance-cores")
+        .help("Pin linker threads to performance cores (default: automatic when available)")
+        .execute(|args, _modifier_stack| {
+            args.common_mut().pin_performance_cores = Some(true);
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no-pin-performance-cores")
+        .help("Do not pin linker threads to performance cores")
+        .execute(|args, _modifier_stack| {
+            args.common_mut().pin_performance_cores = Some(false);
+            Ok(())
+        });
+
     // Intended for benchmarking incremental. Apply an incremental update after initial link. May be
     // repeated. "old.o=new.o[,old2.o=new2.o]"
     parser
@@ -1914,6 +1986,33 @@ mod tests {
 
         assert!(Args::new(|| ["ld.wild", "-flavor", "invalid"].into_iter()).is_err());
         assert!(Args::new(|| ["ld.wild", "-flavor"].into_iter()).is_err());
+    }
+
+    #[test]
+    fn test_pin_performance_cores_args() {
+        let mut args = Args::new(|| ["wild", "-flavor", "gnu"].into_iter()).unwrap();
+        args.parse(
+            || ["wild", "-flavor", "gnu"].into_iter(),
+            &crate::fs::OsFileSystem,
+        )
+        .unwrap();
+        assert_eq!(args.common().pin_performance_cores, None);
+
+        let mut args = Args::new(|| ["wild", "-flavor", "gnu"].into_iter()).unwrap();
+        args.parse(
+            || ["wild", "-flavor", "gnu", "--no-pin-performance-cores"].into_iter(),
+            &crate::fs::OsFileSystem,
+        )
+        .unwrap();
+        assert_eq!(args.common().pin_performance_cores, Some(false));
+
+        let mut args = Args::new(|| ["wild", "-flavor", "gnu"].into_iter()).unwrap();
+        args.parse(
+            || ["wild", "-flavor", "gnu", "--pin-performance-cores"].into_iter(),
+            &crate::fs::OsFileSystem,
+        )
+        .unwrap();
+        assert_eq!(args.common().pin_performance_cores, Some(true));
     }
 
     #[test]
