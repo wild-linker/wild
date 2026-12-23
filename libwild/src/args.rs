@@ -78,8 +78,8 @@ pub struct CommonArgs {
     pub(crate) available_threads: NonZeroUsize,
     pub num_threads: Option<NonZeroUsize>,
 
-    /// Whether to pin threads to performance cores. `None` means automatic.
-    pub(crate) pin_performance_cores: Option<bool>,
+    /// Whether to pin threads to performance cores. Off by default.
+    pub(crate) pin_performance_cores: bool,
     pub(crate) files_per_group: Option<u32>,
 
     jobserver_client: Option<Client>,
@@ -393,7 +393,7 @@ impl Default for CommonArgs {
             relocation_model: RelocationModel::Fixed,
             available_threads: NonZeroUsize::new(1).unwrap(),
             num_threads: None,
-            pin_performance_cores: None,
+            pin_performance_cores: false,
             jobserver_client: None,
             files_per_group: None,
             inputs: Vec::new(),
@@ -498,16 +498,15 @@ impl CommonArgs {
 
         let mut tokens = Vec::new();
 
-        let performance_core_count = if self.pin_performance_cores == Some(false) {
-            None
-        } else {
+        let performance_core_count = if self.pin_performance_cores {
             crate::host::cpu::performance_core_count()
+        } else {
+            None
         };
 
-        // When we're going to pin to performance cores, don't acquire more jobserver tokens than
-        // those cores can run. Leave the remaining tokens for other build jobs.
+        // When pinning to performance cores, don't acquire more jobserver tokens than those cores
+        // can run. Leave the remaining tokens for other build jobs.
         let jobserver_token_cap = if self.num_threads.is_none()
-            && self.pin_performance_cores != Some(false)
             && let Some(perf_cores) = performance_core_count
         {
             perf_cores.saturating_sub(1).min(DEFAULT_THREAD_CAP.get())
@@ -530,18 +529,7 @@ impl CommonArgs {
             None
         };
 
-        let should_pin = match (
-            self.pin_performance_cores,
-            performance_core_count,
-            requested_threads,
-        ) {
-            (Some(false), _, _) | (_, None, _) => false,
-            (Some(true), Some(_), _) => true,
-            (None, Some(perf_cores), Some(threads)) => threads.get() <= perf_cores,
-            (None, Some(_), None) => true,
-        };
-
-        let cpu_affinity_guard = if should_pin {
+        let cpu_affinity_guard = if self.pin_performance_cores {
             crate::host::cpu::pin_to_performance_cores()
         } else {
             None
@@ -1904,18 +1892,9 @@ fn declare_common_args<T: platform::Args>(parser: &mut ArgumentParser<T>) {
     parser
         .declare()
         .long("pin-performance-cores")
-        .help("Pin linker threads to performance cores (default: automatic when available)")
+        .help("Pin linker threads to performance cores (Linux only)")
         .execute(|args, _modifier_stack| {
-            args.common_mut().pin_performance_cores = Some(true);
-            Ok(())
-        });
-
-    parser
-        .declare()
-        .long("no-pin-performance-cores")
-        .help("Do not pin linker threads to performance cores")
-        .execute(|args, _modifier_stack| {
-            args.common_mut().pin_performance_cores = Some(false);
+            args.common_mut().pin_performance_cores = true;
             Ok(())
         });
 
@@ -1996,15 +1975,7 @@ mod tests {
             &crate::fs::OsFileSystem,
         )
         .unwrap();
-        assert_eq!(args.common().pin_performance_cores, None);
-
-        let mut args = Args::new(|| ["wild", "-flavor", "gnu"].into_iter()).unwrap();
-        args.parse(
-            || ["wild", "-flavor", "gnu", "--no-pin-performance-cores"].into_iter(),
-            &crate::fs::OsFileSystem,
-        )
-        .unwrap();
-        assert_eq!(args.common().pin_performance_cores, Some(false));
+        assert!(!args.common().pin_performance_cores);
 
         let mut args = Args::new(|| ["wild", "-flavor", "gnu"].into_iter()).unwrap();
         args.parse(
@@ -2012,7 +1983,7 @@ mod tests {
             &crate::fs::OsFileSystem,
         )
         .unwrap();
-        assert_eq!(args.common().pin_performance_cores, Some(true));
+        assert!(args.common().pin_performance_cores);
     }
 
     #[test]

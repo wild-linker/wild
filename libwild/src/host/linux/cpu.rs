@@ -1,4 +1,8 @@
 //! Linux performance-core detection and CPU affinity pinning.
+//!
+//! Detection uses the kernel's `cpu_core` perf PMU, which is present on Intel hybrid CPUs and
+//! lists the performance-core CPUs. Other topologies are not detected, so pinning is a no-op
+//! there.
 
 use std::fs;
 use std::mem::size_of;
@@ -76,59 +80,11 @@ fn detected_performance_cpus() -> Option<Vec<usize>> {
 
     // On Intel hybrid CPUs, `cpu_core` exposes the performance-core CPUs and `cpu_atom` exposes
     // the efficiency cores. Only use it when it is a proper subset of the online CPUs.
-    if let Some(core_cpus) = read_cpu_list("/sys/devices/cpu_core/cpus")
-        && core_cpus.len() < online.len()
-        && core_cpus.iter().all(|cpu| online.contains(cpu))
-    {
-        return Some(core_cpus);
-    }
-
-    // Some Arm big.LITTLE systems expose relative CPU capacity.
-    if let Some(capacities) = read_cpu_values(&online, |cpu| {
-        format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")
-    }) && let Some(cpus) = select_top_group(&capacities, 100)
-    {
-        return Some(cpus);
-    }
-
-    // Fall back to maximum frequency. Include CPUs within 90% of the fastest so that P-cores with
-    // slightly different maximum frequencies are grouped together.
-    if let Some(frequencies) = read_cpu_values(&online, |cpu| {
-        format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq")
-    }) && let Some(cpus) = select_top_group(&frequencies, 90)
-    {
-        return Some(cpus);
-    }
-
-    None
-}
-
-fn read_cpu_values(online: &[usize], path: impl Fn(usize) -> String) -> Option<Vec<(usize, u64)>> {
-    let mut values = Vec::with_capacity(online.len());
-    for &cpu in online {
-        let value = fs::read_to_string(path(cpu)).ok()?;
-        values.push((cpu, value.trim().parse().ok()?));
-    }
-    Some(values)
-}
-
-fn select_top_group(values: &[(usize, u64)], threshold_percent: u64) -> Option<Vec<usize>> {
-    let max = values.iter().map(|(_, value)| *value).max()?;
-    if values.iter().all(|(_, value)| *value == max) {
-        return None;
-    }
-
-    let threshold = max.saturating_mul(threshold_percent) / 100;
-    let cpus: Vec<usize> = values
-        .iter()
-        .filter(|(_, value)| *value >= threshold)
-        .map(|(cpu, _)| *cpu)
-        .collect();
-
-    if cpus.is_empty() || cpus.len() == values.len() {
-        None
+    let core_cpus = read_cpu_list("/sys/devices/cpu_core/cpus")?;
+    if core_cpus.len() < online.len() && core_cpus.iter().all(|cpu| online.contains(cpu)) {
+        Some(core_cpus)
     } else {
-        Some(cpus)
+        None
     }
 }
 
@@ -208,15 +164,6 @@ mod tests {
         assert_eq!(parse_cpu_list(""), None);
         assert_eq!(parse_cpu_list("3-1"), None);
         assert_eq!(parse_cpu_list("0-"), None);
-    }
-
-    #[test]
-    fn top_group_selection() {
-        let values = [(0, 1024), (1, 512), (2, 1024)];
-        assert_eq!(select_top_group(&values, 100), Some(vec![0, 2]));
-
-        let homogeneous = [(0, 1024), (1, 1024)];
-        assert_eq!(select_top_group(&homogeneous, 100), None);
     }
 
     #[test]
