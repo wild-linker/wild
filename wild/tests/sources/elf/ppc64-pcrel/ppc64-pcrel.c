@@ -28,6 +28,21 @@
 //#CompArgs:-fPIE
 //#LinkArgs:-pie
 
+// GNU ld resolves the direct reference to the shared object's load address even though
+// `payload` is defined outside the shared object.
+//#Config:shared-external:default
+//#Object:got-pcrel.s
+//#CompArgs:-fPIC -fvisibility=hidden -DEXTERNAL_PAYLOAD
+//#LinkArgs:-shared
+//#ReferenceLinkers:lld
+//#ExpectError:R_PPC64_PCREL34.*cannot be used
+
+// GNU ld adds the PIE's load address to the absolute value of `payload`.
+//#Config:pie-absolute:pie
+//#CompArgs:-DABSOLUTE_PAYLOAD
+//#ReferenceLinkers:lld
+//#ExpectError:R_PPC64_PCREL34.*absolute
+
 // Code for POWER10 uses prefixed instructions (`pla`, `pld`) to reach data relative to the address
 // of the instruction rather than relative to the TOC pointer.
 
@@ -39,7 +54,12 @@ extern long load_got_pcrel_opt(void);
 extern long load_d34(void);
 extern long load_d34_lo(void);
 
+#if defined(ABSOLUTE_PAYLOAD)
+__asm__(".globl payload\n.set payload, 123");
+#elif !defined(EXTERNAL_PAYLOAD)
 long payload = 42;
+#endif
+
 long pair[2] = {41, 42};
 
 int main(void) {

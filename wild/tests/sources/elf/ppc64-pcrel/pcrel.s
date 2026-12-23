@@ -25,7 +25,9 @@ load_pcrel_addend:
   blr
 .size load_pcrel_addend, .-load_pcrel_addend
 
-# R_PPC64_PCREL34 with a negative displacement.
+# R_PPC64_PCREL34 with a negative displacement. The function is in a separate section from `before`
+# so that the assembler can't compute the displacement itself and has to emit a relocation.
+.section .text.load_pcrel_negative, "ax", @progbits
 .globl load_pcrel_negative
 .type load_pcrel_negative, @function
 load_pcrel_negative:
