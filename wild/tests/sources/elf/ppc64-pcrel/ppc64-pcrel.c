@@ -43,6 +43,11 @@
 //#ReferenceLinkers:lld
 //#ExpectError:R_PPC64_PCREL34.*absolute
 
+// `pair` is an alias, defined on the command line, of a symbol that has an address.
+//#Config:pie-alias:pie
+//#CompArgs:-Dpair=storage
+//#LinkArgs:-Wl,--defsym=pair=storage
+
 // Code for POWER10 uses prefixed instructions (`pla`, `pld`) to reach data relative to the address
 // of the instruction rather than relative to the TOC pointer.
 

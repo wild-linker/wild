@@ -4758,6 +4758,20 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
     })
 }
 
+/// Returns whether an object defines `symbol_id` with an absolute value. The `ABSOLUTE` flag
+/// alone doesn't tell us this, since it's also set for undefined symbols and for symbols defined
+/// by `--defsym` or a linker script, which can turn out to be addresses.
+fn is_defined_as_absolute<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> bool {
+    let canonical = layout.symbol_db.definition(symbol_id);
+    let file_id = layout.symbol_db.file_id_for_symbol(canonical);
+    if let FileLayout::Object(obj) = layout.file_layout(file_id)
+        && let Ok(sym) = obj.object.symbol(canonical.to_input(obj.symbol_id_range))
+    {
+        return crate::platform::Symbol::is_absolute(sym);
+    }
+    false
+}
+
 /// Returns the `st_other` byte of the canonical definition of `symbol_id`, or 0 if it isn't
 /// defined by a regular object. Used for ppc64 local-entry-point computation.
 fn callee_st_other<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> u8 {
@@ -5033,12 +5047,8 @@ fn apply_relocation<
     }
     if layout.symbol_db.output_kind.is_position_independent()
         && flags.is_absolute()
-        && !flags.is_dynamic()
-        && !flags.is_linker_script_symbol()
         && A::is_disallowed_for_absolute_symbols_in_pic(r_type)
-        && !layout
-            .symbol_db
-            .is_undefined(layout.symbol_db.definition(local_symbol_id))
+        && is_defined_as_absolute(layout, local_symbol_id)
     {
         bail!(
             "relocation {} cannot refer to absolute symbol `{}` in position-independent output",
