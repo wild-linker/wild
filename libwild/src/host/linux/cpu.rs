@@ -34,14 +34,10 @@ pub(crate) fn pin_to_performance_cores() -> Option<CpuAffinityGuard> {
     let cpus = available_performance_cpus()?;
     let original = current_affinity()?;
     let mut desired = zeroed_cpu_set();
-    let max_cpus = max_cpus();
 
     for cpu in cpus {
-        if cpu < max_cpus && cpu_is_set(cpu, &original) {
-            // Safety: `cpu < max_cpus`, so the bit index fits within `cpu_set_t`.
-            unsafe {
-                libc::CPU_SET(cpu, &mut desired);
-            }
+        if cpu_is_set(cpu, &original) {
+            set_cpu(cpu, &mut desired);
         }
     }
 
@@ -62,10 +58,9 @@ pub(crate) fn pin_to_performance_cores() -> Option<CpuAffinityGuard> {
 fn available_performance_cpus() -> Option<Vec<usize>> {
     let performance_cpus = detected_performance_cpus()?;
     let current = current_affinity()?;
-    let max_cpus = max_cpus();
     let available: Vec<usize> = performance_cpus
         .into_iter()
-        .filter(|&cpu| cpu < max_cpus && cpu_is_set(cpu, &current))
+        .filter(|&cpu| cpu_is_set(cpu, &current))
         .collect();
 
     if available.is_empty() {
@@ -180,8 +175,22 @@ fn zeroed_cpu_set() -> libc::cpu_set_t {
 }
 
 fn cpu_is_set(cpu: usize, set: &libc::cpu_set_t) -> bool {
-    // Safety: caller ensures `cpu < max_cpus()`.
+    if cpu >= max_cpus() {
+        return false;
+    }
+    // Safety: `cpu < max_cpus()`, so the index fits in `cpu_set_t`.
     unsafe { libc::CPU_ISSET(cpu, set) }
+}
+
+fn set_cpu(cpu: usize, set: &mut libc::cpu_set_t) {
+    assert!(
+        cpu < max_cpus(),
+        "CPU index {cpu} does not fit in cpu_set_t"
+    );
+    // Safety: `cpu < max_cpus()` is asserted above.
+    unsafe {
+        libc::CPU_SET(cpu, set);
+    }
 }
 
 fn max_cpus() -> usize {
@@ -208,5 +217,14 @@ mod tests {
 
         let homogeneous = [(0, 1024), (1, 1024)];
         assert_eq!(select_top_group(&homogeneous, 100), None);
+    }
+
+    #[test]
+    fn cpu_set_bounds() {
+        let mut set = zeroed_cpu_set();
+        let last = max_cpus() - 1;
+        set_cpu(last, &mut set);
+        assert!(cpu_is_set(last, &set));
+        assert!(!cpu_is_set(max_cpus(), &set));
     }
 }
