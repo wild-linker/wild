@@ -1878,13 +1878,33 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
                 section_index,
             )?
         } else if sym.is_common(e) {
-            let section_id = if sym.st_type() == STT_TLS {
-                output_section_id::TBSS
-            } else {
-                output_section_id::BSS
-            };
+            if layout.args().should_output_partial_object() {
+                // A COMMON symbol's value is its alignment, the strictest of all its declarations.
+                let alignment = match platform::Symbol::as_common(sym) {
+                    Some(common) => layout
+                        .symbol_db
+                        .merged_common_symbol(symbol_id, common)
+                        .alignment
+                        .value(),
+                    None => sym.st_value(e).into(),
+                };
 
-            Some(self.copy_symbol(sym, name, section_id, value, flags)?)
+                Some(self.copy_symbol_to_section(
+                    sym,
+                    name,
+                    object::elf::SHN_COMMON.into(),
+                    alignment,
+                    flags,
+                )?)
+            } else {
+                let section_id = if sym.st_type() == STT_TLS {
+                    output_section_id::TBSS
+                } else {
+                    output_section_id::BSS
+                };
+
+                Some(self.copy_symbol(sym, name, section_id, value, flags)?)
+            }
         } else if sym.is_absolute(e) {
             self.copy_absolute_symbol(sym, name, flags)
                 .with_context(|| {
@@ -2003,16 +2023,22 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         value: u64,
         flags: ValueFlags,
     ) -> Result<&mut elf::SymtabEntry<C>> {
+        self.copy_symbol_to_section(sym, name, SymbolSection::Index(shndx), value, flags)
+    }
+
+    #[inline(always)]
+    fn copy_symbol_to_section(
+        &mut self,
+        sym: &elf::SymtabEntry<C>,
+        name: &[u8],
+        section: SymbolSection,
+        value: u64,
+        flags: ValueFlags,
+    ) -> Result<&mut elf::SymtabEntry<C>> {
         let e = LittleEndian;
         let is_local = flags.is_symtab_local(sym);
         let size = sym.st_size(e).into();
-        let entry = self.define_symbol(
-            is_local,
-            SymbolSection::Index(shndx),
-            value,
-            size,
-            Some(name),
-        )?;
+        let entry = self.define_symbol(is_local, section, value, size, Some(name))?;
         entry.set_info(sym.st_info());
         entry.set_other(sym.st_other());
         // Fix binding if symbol was downgraded to local by version script
@@ -2035,31 +2061,8 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
         name: &[u8],
         flags: ValueFlags,
     ) -> Result<&mut elf::SymtabEntry<C>> {
-        let e = LittleEndian;
-        let is_local = flags.is_symtab_local(sym);
-        let value = sym.st_value(e).into();
-        let size = sym.st_size(e).into();
-        let entry = self.define_symbol(
-            is_local,
-            object::elf::SHN_ABS.into(),
-            value,
-            size,
-            Some(name),
-        )?;
-        entry.set_info(sym.st_info());
-        entry.set_other(sym.st_other());
-        // Fix binding if symbol was downgraded to local by version script
-        if flags.is_downgraded_to_local() {
-            entry.set_binding_and_type(object::elf::STB_LOCAL, sym.st_type());
-        }
-        if flags.contains(ValueFlags::HIDDEN) {
-            // Replace only the visibility, the low two bits. Some architectures use the others.
-            let hidden: object::elf::SymbolOther = object::elf::STV_HIDDEN.into();
-            entry.set_other(object::elf::SymbolOther(
-                (sym.st_other().0 & !0x3) | hidden.0,
-            ));
-        }
-        Ok(entry)
+        let value = sym.st_value(LittleEndian).into();
+        self.copy_symbol_to_section(sym, name, object::elf::SHN_ABS.into(), value, flags)
     }
 
     #[inline(always)]
@@ -4755,6 +4758,20 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
     })
 }
 
+/// Returns whether an object defines `symbol_id` with an absolute value. The `ABSOLUTE` flag
+/// alone doesn't tell us this, since it's also set for undefined symbols and for symbols defined
+/// by `--defsym` or a linker script, which can turn out to be addresses.
+fn is_defined_as_absolute<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> bool {
+    let canonical = layout.symbol_db.definition(symbol_id);
+    let file_id = layout.symbol_db.file_id_for_symbol(canonical);
+    if let FileLayout::Object(obj) = layout.file_layout(file_id)
+        && let Ok(sym) = obj.object.symbol(canonical.to_input(obj.symbol_id_range))
+    {
+        return crate::platform::Symbol::is_absolute(sym);
+    }
+    false
+}
+
 /// Returns the `st_other` byte of the canonical definition of `symbol_id`, or 0 if it isn't
 /// defined by a regular object. Used for ppc64 local-entry-point computation.
 fn callee_st_other<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> u8 {
@@ -5028,6 +5045,17 @@ fn apply_relocation<
             A::rel_type_to_string(r_type)
         );
     }
+    if layout.symbol_db.output_kind.is_position_independent()
+        && flags.is_absolute()
+        && A::is_disallowed_for_absolute_symbols_in_pic(r_type)
+        && is_defined_as_absolute(layout, local_symbol_id)
+    {
+        bail!(
+            "relocation {} cannot refer to absolute symbol `{}` in position-independent output",
+            A::rel_type_to_string(r_type),
+            layout.symbol_db.symbol_name_for_display(local_symbol_id)
+        );
+    }
     if addend != 0 && A::requires_zero_addend(r_type) {
         bail!(
             "relocation {} with non-zero addend {addend} is not supported",
@@ -5205,7 +5233,18 @@ fn apply_relocation<
                     .plt_address
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
-                A::local_entry_offset(callee_st_other(layout, local_symbol_id))
+                let st_other = callee_st_other(layout, local_symbol_id);
+                // GNU ld routes such a call through a stub that saves r2, and restores r2 after
+                // the call. We don't have that stub yet. Branching directly would leave the caller
+                // with whatever the callee left in r2.
+                if A::callee_clobbers_toc(st_other) {
+                    bail!(
+                        "call to `{}`, which doesn't preserve the TOC pointer, from code that \
+                         relies on it is not supported",
+                        layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                    );
+                }
+                A::local_entry_offset(st_other)
             } else {
                 0
             };

@@ -1038,6 +1038,13 @@ fn assign_section_ids<'data, P: Platform>(
                     obj_part_ids,
                     output_sections,
                 );
+
+                P::apply_special_section_secondaries(
+                    &s.format_specific,
+                    s.sections.as_slice(),
+                    obj_part_ids,
+                    output_sections,
+                );
             }
         }
     }
@@ -1850,6 +1857,16 @@ fn resolve_section<'data, P: Platform>(
                     || output_info.sort_by_init_priority
                     || args.sort_sections_by_name());
             unloaded_section.sort_by_init_priority = output_info.sort_by_init_priority;
+
+            if P::is_special_section(section_name) {
+                P::record_special_section(
+                    &mut obj.format_specific,
+                    input_section_index.into(),
+                    section_name,
+                    output_info.section_id,
+                    alignment,
+                );
+            }
         }
         SectionRuleOutcome::SortedSection(output_info) => {
             part_id = output_info.section_id.part_id::<P>(alignment);

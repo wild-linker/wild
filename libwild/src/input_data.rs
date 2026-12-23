@@ -24,7 +24,9 @@ use crate::macho_stub_library::parse_defined_library;
 use crate::parsing::ParsedInputObject;
 use crate::platform;
 use crate::platform::Args;
+use crate::platform::ObjectFile as _;
 use crate::platform::Platform;
+use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use bumpalo_herd::Herd;
@@ -585,7 +587,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             *entry = Some(file.state);
         }
         let mut loaded = self.extract_all(&mut files_by_index, plugin)?;
-        self.include_synthetic_objects(args, &mut loaded, plugin, herd)?;
+        self.include_synthetic_objects(args, &mut loaded, herd, args.synthetic_objects(), false)?;
         Ok(loaded)
     }
 
@@ -660,15 +662,17 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         Ok(loaded)
     }
 
-    fn include_synthetic_objects<P: Platform>(
+    pub(crate) fn include_synthetic_objects<P: Platform>(
         &mut self,
         args: &'data P::Args,
         loaded: &mut LoadedInputs<'data, P>,
-        plugin: &mut Option<LtoBackend<'data>>,
         herd: &'data Herd,
-    ) -> Result {
+        objects: impl Iterator<Item = (&'data Path, &'data [u8])>,
+        archive_semantics: bool,
+    ) -> Result<Vec<&'data [u8]>> {
+        let mut hidden_names = Vec::new();
         let allocator = herd.get();
-        for (path, bytes) in args.synthetic_objects() {
+        for (path, bytes) in objects {
             let input_file = &*self.inputs_arena.alloc(InputFile {
                 filename: path.to_owned(),
                 original_filename: path.to_owned(),
@@ -677,6 +681,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 // as an object file.
                 modifiers: Modifiers {
                     temporary: true,
+                    archive_semantics,
                     ..Default::default()
                 },
                 data: InputStorage::Empty,
@@ -694,12 +699,21 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 data: bytes,
                 modifiers: input_ref.file.modifiers,
             };
-            let record =
-                InputRecord::Object(ParsedInputObject::new(&input_bytes, args, &allocator));
-            loaded.add_record(record, plugin);
-            self.loaded_files.push(input_file);
+            let parsed = ParsedInputObject::<P>::new(&input_bytes, args, &allocator);
+            if !archive_semantics {
+                self.loaded_files.push(input_file);
+            } else if self.has_dynamic
+                && let Ok(obj) = &parsed
+            {
+                for sym in obj.object.symbols_iter() {
+                    if sym.is_hidden() && !sym.is_local() && !sym.is_undefined() {
+                        hidden_names.push(obj.object.symbol_name(sym)?);
+                    }
+                }
+            }
+            loaded.objects.push(parsed);
         }
-        Ok(())
+        Ok(hidden_names)
     }
 
     fn extract_file<P: Platform>(

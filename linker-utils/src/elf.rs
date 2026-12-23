@@ -914,6 +914,10 @@ pub enum Ppc64Instruction {
     Branch14,
     /// I-form branch (`b`/`bl`): 24-bit displacement field in instruction bits [25:2].
     Branch24,
+    /// Prefixed instruction (Power ISA 3.1, e.g. `pla`, `pld`): an 8-byte instruction with a
+    /// 34-bit field. The high 18 bits are in bits [17:0] of the prefix word and the low 16 bits
+    /// are in bits [15:0] of the suffix word.
+    Prefixed34,
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -926,8 +930,8 @@ pub enum RelocationInstruction {
 
 impl RelocationInstruction {
     #[must_use]
-    pub fn bit_mask(&self, range: BitRange) -> [u8; 4] {
-        let mut mask = [0; 4];
+    pub fn bit_mask(&self, range: BitRange) -> Vec<u8> {
+        let mut mask = vec![0; self.write_windows_size()];
 
         // To figure out which bits are part of the relocation, we write a value with
         // all ones into a buffer that initially contains zeros.
@@ -970,6 +974,7 @@ impl RelocationInstruction {
     pub fn min_write_len(self) -> usize {
         match self {
             Self::AArch64(..) => 4,
+            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
             Self::RiscV(..) | Self::LoongArch64(..) | Self::Ppc64(..) => 0,
         }
     }
@@ -981,6 +986,7 @@ impl RelocationInstruction {
             Self::AArch64(..) => 4,
             Self::RiscV(..) => 4,
             Self::LoongArch64(..) => 4,
+            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
             Self::Ppc64(..) => 4,
         }
     }
@@ -1305,8 +1311,11 @@ impl RelocationKindInfo {
             anyhow::bail!("Unexpected size for the addition/subtraction relocation");
         };
         let rel_size = usize::from(rel_size);
-        read_data[..rel_size]
-            .copy_from_slice(&content[offset_in_section..offset_in_section + rel_size]);
+        let field = offset_in_section
+            .checked_add(rel_size)
+            .and_then(|end| content.get(offset_in_section..end))
+            .context("Relocation outside of bounds of section")?;
+        read_data[..rel_size].copy_from_slice(field);
         let current_value = u64::from_le_bytes(read_data);
 
         match self.kind {

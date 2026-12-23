@@ -208,8 +208,12 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
         num_symbols: 0,
     });
 
-    let finalise_sizes_ext =
-        P::create_finalise_sizes_ext::<A>(symbol_db.args, &mut group_states, &symbol_db)?;
+    let finalise_sizes_ext = P::create_finalise_sizes_ext::<A>(
+        symbol_db.args,
+        &mut group_states,
+        &symbol_db,
+        &output_sections,
+    )?;
 
     // Compute address-independent layout metadata alongside size finalisation, address
     // assignment and metadata resolution.
@@ -546,6 +550,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &mut group_states,
         &starting_mem_offsets_by_group,
         &mut script_sorted_sections,
+        finalise_sizes_ext,
     );
 
     let mut symbol_resolutions = SymbolResolutions {
@@ -1662,7 +1667,10 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for ObjectLayoutState<'d
                     self.file_id,
                     gc_unit,
                 )));
-        } else if let Some(common_symbol) = local_symbol.as_common() {
+        } else if let Some(common_symbol) = local_symbol.as_common()
+            // A relocatable object keeps its COMMON symbols as COMMON, so they don't get any space.
+            && !resources.symbol_db.args.should_output_partial_object()
+        {
             // A relocation that needs nothing from the symbol (e.g. one that's been relaxed to a
             // no-op) still requests it, so we can get here before the symbol has a resolution, or
             // more than once. Space is only assigned to COMMON symbols that have a resolution, so
@@ -5375,7 +5383,17 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         tracing::debug!(loaded_section = %self.object.section_display_name(section_index), file = %self.input);
 
-        self.sections[section_index.0] = if unloaded.needs_sorting {
+        self.sections[section_index.0] = if unloaded.needs_sorting
+            && P::is_special_section(self.object.section_name(section_index).unwrap_or_default())
+        {
+            P::record_loaded_special_section(&mut self.format_specific, section_index.into());
+            SectionSlot::Sorted(SortedSection {
+                // Filled in later.
+                address: 0,
+                section,
+                is_debug_info: false,
+            })
+        } else if unloaded.needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
                 sort_by_init_priority: unloaded.sort_by_init_priority,
@@ -5756,6 +5774,12 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             &self.section_relax_deltas,
         )? {
             ObjectSymbolValue::Value(value) => value,
+            ObjectSymbolValue::Common(_)
+                if resources.symbol_db.args.should_output_partial_object() =>
+            {
+                // A COMMON symbol has no address.
+                0
+            }
             ObjectSymbolValue::Common(common) => {
                 let common = resources.symbol_db.merged_common_symbol(symbol_id, common);
                 let offset = memory_offsets.get_mut(common.part_id);
@@ -5950,7 +5974,12 @@ impl<'data> SymbolCopyInfo<'data> {
             return None;
         }
 
-        if sym.as_common().is_some() && !symbol_state.has_resolution() {
+        // An unreferenced COMMON symbol is only kept by a partial link that doesn't GC.
+        if sym.as_common().is_some()
+            && !symbol_state.has_resolution()
+            && (!symbol_db.args.should_output_partial_object()
+                || symbol_db.args.should_gc_sections())
+        {
             return None;
         }
 
@@ -7035,6 +7064,9 @@ fn compute_layout_sections<'data, P: Platform>(
         output_order.has_custom_layout() || !output_sections.has_custom_base_address();
     let mut current_load_segment_delta: Option<u64> = None;
     let mut current_load_segment_alignment: Option<Alignment> = None;
+    // The file offset as it was when the current load segment started, before any alignment. Only
+    // set until we reach the first section that will actually be part of that segment.
+    let mut current_load_segment_unaligned_file_offset: Option<usize> = None;
     let mut current_region: Option<&'data [u8]> = None;
 
     for event in output_order {
@@ -7097,6 +7129,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         .copied()
                         .unwrap_or_else(|| args.loadable_segment_alignment());
                     current_load_segment_alignment = Some(segment_alignment);
+                    let unaligned_file_offset = file_offset;
                     if let Some(addr) = pending_location {
                         // The OrderEvent::SetLocation is ELF-specific only.
                         mem_offset = addr;
@@ -7120,6 +7153,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     current_load_segment_delta =
                         Some(mem_offset.saturating_sub(file_offset as u64));
+                    current_load_segment_unaligned_file_offset = Some(unaligned_file_offset);
                 }
             }
             OrderEvent::SegmentEnd(segment_id) => {
@@ -7127,6 +7161,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     current_load_segment_alignment = None;
                     current_load_segment_delta = None;
                     headers_segment_active = false;
+                    current_load_segment_unaligned_file_offset = None;
                 }
             }
             OrderEvent::Section(section_id) => {
@@ -7144,6 +7179,12 @@ fn compute_layout_sections<'data, P: Platform>(
 
                 let section_info = output_sections.output_info(section_id);
                 let section_offset = pending_location.take();
+                // Whether this section takes up address space in a load segment. TLS sections with
+                // no data only take up space in the TLS segment.
+                let occupies_load_segment = is_alloc
+                    && !section_info
+                        .section_attributes
+                        .occupies_only_tls_address_space();
 
                 if section_info
                     .section_attributes
@@ -7206,6 +7247,20 @@ fn compute_layout_sections<'data, P: Platform>(
                             })?;
                             file_offset += new_offset as usize;
                         }
+                    } else if occupies_load_segment
+                        && let Some(segment_alignment) = current_load_segment_alignment
+                        && let Some(unaligned) = current_load_segment_unaligned_file_offset
+                    {
+                        // No section has been placed in this load segment yet, so if we emit
+                        // this section, its address is where the segment starts. When the segment
+                        // started, we made the file offset and the location counter congruent
+                        // modulo the page size, but the linker script has since moved the location
+                        // counter, e.g. `. = ALIGN(0x10000); .text 0x404000 : {...}`. Redo it for
+                        // the address we're actually using.
+                        file_offset =
+                            align_file_offset_to_mem(segment_alignment, offset, unaligned);
+                        current_load_segment_delta =
+                            Some(offset.saturating_sub(file_offset as u64));
                     }
                     mem_offset = offset;
                 } else if let Some(region) = region {
@@ -7225,6 +7280,18 @@ fn compute_layout_sections<'data, P: Platform>(
                     headers_segment_active = false;
                 }
                 current_region = section_info.region_name;
+                // This mirrors how `compute_segment_layout` decides which sections a load segment
+                // covers. An empty section that we emit, e.g. because the linker script defines a
+                // symbol in it, determines where its segment starts. One that we don't emit
+                // doesn't.
+                if occupies_load_segment
+                    && (section_has_data
+                        || output_sections
+                            .output_index_of_section(merge_target)
+                            .is_some())
+                {
+                    current_load_segment_unaligned_file_offset = None;
+                }
 
                 let mut is_first_part = true;
 
@@ -8094,14 +8161,15 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
         .collect()
 }
 
-fn assign_addresses_to_sorted_sections<P: Platform>(
-    group_states: &mut [GroupState<P>],
+fn assign_addresses_to_sorted_sections<'data, P: Platform>(
+    group_states: &mut [GroupState<'data, P>],
     starting_mem_offsets_by_group: &[OutputSectionPartMap<u64>],
-    sorted_sections: &mut [InputSortedSection],
+    script_sorted_sections: &mut [InputSortedSection],
+    finalise_sizes_ext: &P::FinaliseSizesExt<'data>,
 ) {
     let mut epilogue_offsets = starting_mem_offsets_by_group.last().unwrap().clone();
 
-    for sec in sorted_sections {
+    for sec in script_sorted_sections {
         let offset = epilogue_offsets.get_mut(sec.part_id);
         *offset = sec.alignment.align_up(*offset);
 
@@ -8118,4 +8186,6 @@ fn assign_addresses_to_sorted_sections<P: Platform>(
         slot.address = *offset;
         *offset += sec.size;
     }
+
+    P::assign_special_section_addresses(group_states, &mut epilogue_offsets, finalise_sizes_ext);
 }

@@ -290,9 +290,9 @@
 //! test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements are
 //! met and no tests are skipped.
 //!
-//! RequiresLinkerFlags:{flag} Checks if every enabled reference linker supports the flag(s) and
-//! skips the test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all
-//! requirements are met and no tests are skipped.
+//! RequiresLinkerFlags:{flag} Skips the test if any enabled reference linker rejects the flag(s)
+//! or emits a warning. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements
+//! are met and no tests are skipped.
 //!
 //! RequiresRustMusl:{bool} Defaults to false. Set to true to clarify that this test requires the
 //! musl Rust toolchain.
@@ -463,13 +463,17 @@
 //! is_abs: Type: bool. Asserts whether the symbol is absolute. `is_abs=true` cannot be used with
 //! `section`.
 //!
+//! is_common: Type: bool. Asserts whether the symbol is a COMMON symbol. `is_common=true` cannot be
+//! used with `section`.
+//!
 //! segment="segment-name": Type: string. Asserts the name of the segment containing the symbol's
 //! section. Requires that section is also specified.
 //!
 //! offset-in-section=N: Type: Integer. Asserts the offset of the symbol within the section.
 //! Requires that section is also specified.
 //!
-//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N.
+//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N. For a COMMON
+//! symbol, which doesn't have an address, asserts that its alignment is N.
 //!
 //! address=N: Type: Integer. Asserts the absolute address of the symbol in the binary.
 //! For Wasm global exports, asserts the `i32.const` initializer.
@@ -2018,6 +2022,15 @@ impl Architecture {
         }
     }
 
+    /// Returns the CPU model that qemu should emulate, or `None` to use qemu's default.
+    fn qemu_cpu(self) -> Option<&'static str> {
+        match self {
+            // qemu defaults to POWER9, which can't run tests that use Power ISA 3.1 instructions.
+            Architecture::Ppc64 => Some("power10"),
+            _ => None,
+        }
+    }
+
     /// Returns extra library directories that should be added to `LD_LIBRARY_PATH` when running
     /// binaries under qemu.
     fn qemu_extra_lib_paths(self) -> Vec<String> {
@@ -2583,7 +2596,11 @@ int main(void) {
     }
 
     let run_result = if is_cross {
-        std::process::Command::new(format!("qemu-{arch}"))
+        let mut command = std::process::Command::new(format!("qemu-{arch}"));
+        if let Some(cpu) = arch.qemu_cpu() {
+            command.arg("-cpu").arg(cpu);
+        }
+        command
             .arg("-L")
             .arg(arch.get_cross_sysroot_path())
             .arg(&binary_path)
@@ -3037,6 +3054,8 @@ struct SymtabAssertions {
 
     is_abs: Option<bool>,
 
+    is_common: Option<bool>,
+
     #[serde(rename = "segment")]
     segment_name: Option<String>,
 
@@ -3080,6 +3099,10 @@ impl ExpectedSymtabEntry {
         ensure!(
             assertions.is_abs != Some(true) || assertions.section_name.is_none(),
             "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
+        );
+        ensure!(
+            assertions.is_common != Some(true) || assertions.section_name.is_none(),
+            "`is_common=true` and `section` are mutually exclusive for symbol `{name}`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -4731,6 +4754,9 @@ impl LinkOutput {
 
         let mut command = if let Some(arch) = cross_arch {
             let mut c = Command::new(format!("qemu-{arch}"));
+            if let Some(cpu) = arch.qemu_cpu() {
+                c.arg("-cpu").arg(cpu);
+            }
             c.arg("-L");
             c.arg(arch.get_cross_sysroot_path());
 
@@ -9915,14 +9941,37 @@ where
             );
         }
 
+        if let Some(expected_is_common) = exp.assertions.is_common {
+            let section = sym.section();
+            let is_common = section == object::SymbolSection::Common;
+
+            ensure!(
+                is_common == expected_is_common,
+                "Expected symbol `{}` to have is_common={expected_is_common}, \
+                 but it was {section:?}",
+                exp.name
+            );
+        }
+
         if let Some(expected_alignment) = exp.assertions.alignment {
-            let addr = address;
-            if !addr.is_multiple_of(expected_alignment) {
-                bail!(
-                    "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
-                     but its address was {addr:#x}",
-                    exp.name
-                );
+            if sym.section() == object::SymbolSection::Common {
+                let actual_alignment = common_symbol_alignment(obj, &sym)?;
+                if actual_alignment != expected_alignment {
+                    bail!(
+                        "Expected COMMON symbol `{}` to have alignment {expected_alignment:#x}, \
+                         but its alignment was {actual_alignment:#x}",
+                        exp.name
+                    );
+                }
+            } else {
+                let addr = address;
+                if !addr.is_multiple_of(expected_alignment) {
+                    bail!(
+                        "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
+                         but its address was {addr:#x}",
+                        exp.name
+                    );
+                }
             }
         }
 
@@ -10048,6 +10097,27 @@ fn symbol_address<'data>(
                 .get(LittleEndian),
         ),
         _ => sym.address(),
+    })
+}
+
+/// ELF stores a COMMON symbol's alignment as its value, which `object` doesn't expose.
+fn common_symbol_alignment<'data>(
+    obj: &object::File,
+    sym: &impl object::ObjectSymbol<'data>,
+) -> Result<u64> {
+    use object::read::elf::Sym as _;
+
+    Ok(match obj {
+        object::File::Elf32(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian())
+            .into(),
+        object::File::Elf64(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian()),
+        _ => bail!("Checking the alignment of a COMMON symbol is only supported for ELF"),
     })
 }
 
@@ -11788,11 +11858,27 @@ fn verify_platform_requirements(
             .iter()
             .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
         {
-            verify_command_success(
-                Command::new(linker.path(cross_arch))
-                    .arg("-v")
-                    .args(&config.requires_linker_flags),
-            )?;
+            let mut command = Command::new(linker.path(cross_arch));
+            let input;
+
+            if linker.is_bfd() {
+                // With just -v, BFD can exit before checking -z options. Link an empty script
+                // and specify an entry point to avoid a warning about a missing _start.
+                input = tempfile::NamedTempFile::new()?;
+                command
+                    .args(["-e", "0", "-o", "/dev/null"])
+                    .arg(input.path());
+            } else {
+                command.arg("-v");
+            }
+
+            let output = verify_command_success(command.args(&config.requires_linker_flags))?;
+
+            ensure!(
+                output.stderr.is_empty(),
+                "Unexpected diagnostics from {command:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
         }
     }
 
@@ -11899,7 +11985,7 @@ fn verify_linker_plugin_requirements(
     Ok(())
 }
 
-fn verify_command_success(command: &mut Command) -> Result {
+fn verify_command_success(command: &mut Command) -> Result<std::process::Output> {
     let output = command
         .stdin(Stdio::null())
         .output()
@@ -11912,7 +11998,7 @@ fn verify_command_success(command: &mut Command) -> Result {
         );
     }
 
-    Ok(())
+    Ok(output)
 }
 
 fn full_test_platform_required() -> bool {

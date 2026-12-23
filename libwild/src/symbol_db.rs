@@ -131,15 +131,12 @@ struct AtomicSymbolDb<'data, 'db, P: Platform> {
 
 #[derive(Debug)]
 struct SymbolBucket<'data> {
-    /// Mapping from global symbol names to a symbol ID with that name. If there are multiple
-    /// globals with the same name, then this will point to the one we encountered first, which may
-    /// not be the selected definition. In order to find the selected definition, you still need to
-    /// look at `symbol_definitions`.
+    /// Initial lookup candidates. See `symbol_definitions` for the selected definitions.
     name_to_id: PassThroughHashMap<UnversionedSymbolName<'data>, SymbolId>,
 
     versioned_name_to_id: PassThroughHashMap<VersionedSymbolName<'data>, SymbolId>,
 
-    /// Global symbols that have multiple definitions keyed by the first symbol with that name.
+    /// Other definitions keyed by the first candidate for each name.
     alternative_definitions: HashMap<SymbolId, Vec<SymbolId>>,
 
     /// Alternative definitions, but only for versioned symbols. This might be more efficient with
@@ -664,6 +661,26 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             {
                 self.override_name(UnversionedSymbolName::prehashed(name_bytes), orig_id);
             }
+        }
+    }
+
+    /// Call before archive extraction so a DSO cannot prevent a local helper from loading.
+    pub(crate) fn prefer_non_dynamic(&mut self, name: &'data [u8]) {
+        let key = UnversionedSymbolName::prehashed(name);
+        let index = key.hash() as usize % self.buckets.len();
+        let bucket = &self.buckets[index];
+        if let Some(&first) = bucket.name_to_id.get(&key)
+            && self.file(self.file_id_for_symbol(first)).is_dynamic()
+            && let Some(local) = bucket.get_non_dynamic(first, self)
+            && let Some(mut alternatives) =
+                self.buckets[index].alternative_definitions.remove(&first)
+        {
+            // LTO adds new definitions under the ID in `name_to_id`.
+            let bucket = &mut self.buckets[index];
+            alternatives.retain(|&id| id != local);
+            alternatives.insert(0, first);
+            bucket.alternative_definitions.insert(local, alternatives);
+            bucket.name_to_id.insert(key, local);
         }
     }
 

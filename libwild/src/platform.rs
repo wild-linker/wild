@@ -246,6 +246,16 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns true if the given relocation type cannot be used against a symbol with an absolute
+    /// value when the output is position-independent. A PC-relative reference would need the
+    /// place's load address to be subtracted at runtime, which a dynamic relocation can't express
+    /// for a field narrower than an address. Default is false (allow).
+    fn is_disallowed_for_absolute_symbols_in_pic(
+        _r_type: <Self::Platform as Platform>::RelocationInfo,
+    ) -> bool {
+        false
+    }
+
     /// Returns true if the given relocation type cannot be used when making a shared object,
     /// regardless of whether the symbol is interposable. Default is false (allow).
     fn is_disallowed_in_shared_object(
@@ -313,6 +323,13 @@ pub(crate) trait Arch: Send + Sync + 'static {
     /// dual-entry functions); defaults to 0.
     fn local_entry_offset(_st_other: u8) -> u64 {
         0
+    }
+
+    /// Returns whether a function with the supplied `st_other` may change the TOC pointer without
+    /// restoring it. A caller that relies on the TOC pointer can't branch directly to such a
+    /// function. Only meaningful on ppc64.
+    fn callee_clobbers_toc(_st_other: u8) -> bool {
+        false
     }
 
     /// Tries to create a relaxation for the relocation of the specified kind, to be applied at the
@@ -419,6 +436,11 @@ pub(crate) trait Arch: Send + Sync + 'static {
 
     fn fill_section_padding(buf: &mut [u8], _section_flags: object::elf::SectionFlags) {
         buf.fill(0);
+    }
+
+    /// Returns linker-synthesized archive-semantics objects for this architecture.
+    fn synthetic_archive_objects() -> &'static [(&'static str, Vec<u8>)] {
+        &[]
     }
 }
 
@@ -926,6 +948,7 @@ pub(crate) trait Platform:
         args: &Self::Args,
         groups: &'files mut [layout::GroupState<'data, Self>],
         symbol_db: &crate::symbol_db::SymbolDb<'data, Self>,
+        output_sections: &OutputSections<'data, Self>,
     ) -> Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,
@@ -1096,6 +1119,40 @@ pub(crate) trait Platform:
     /// Given the name of an init/fini section, returns the sort priority, if any.
     fn init_section_priority(_name: &[u8]) -> Option<u32> {
         None
+    }
+
+    fn is_special_section(_name: &[u8]) -> bool {
+        false
+    }
+
+    fn record_special_section(
+        _ext: &mut Self::ResolvedObjectExt<'_>,
+        _index: crate::input_section_id::InputSectionIndex,
+        _name: &[u8],
+        _primary: OutputSectionId,
+        _alignment: crate::alignment::Alignment,
+    ) {
+    }
+
+    fn apply_special_section_secondaries(
+        _ext: &Self::ResolvedObjectExt<'_>,
+        _sections: &[crate::resolution::SectionSlot],
+        _section_part_ids: &mut [crate::part_id::PartId],
+        _output_sections: &mut OutputSections<Self>,
+    ) {
+    }
+
+    fn record_loaded_special_section(
+        _ext: &mut Self::ObjectLayoutStateExt<'_>,
+        _index: crate::input_section_id::InputSectionIndex,
+    ) {
+    }
+
+    fn assign_special_section_addresses<'data>(
+        _group_states: &mut [crate::layout::GroupState<'data, Self>],
+        _epilogue_offsets: &mut OutputSectionPartMap<u64>,
+        _finalise_sizes_ext: &Self::FinaliseSizesExt<'data>,
+    ) {
     }
 
     /// Check that there aren't any platform-specific symbols defined that shouldn't be.

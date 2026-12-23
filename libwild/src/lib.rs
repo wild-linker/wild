@@ -384,7 +384,7 @@ impl<F: FileSystem> Linker<F> {
 
         args.common().save_dir.finish(file_loader, args)?;
 
-        let loaded = loaded?;
+        let mut loaded = loaded?;
 
         if incremental_reserve.is_some() {
             for script in &loaded.linker_scripts {
@@ -397,6 +397,17 @@ impl<F: FileSystem> Linker<F> {
         }
 
         let output_kind = OutputKind::new(args, file_loader);
+
+        let hidden_synthetic_names = if output_kind.is_partial_link()
+            || (loaded.objects.is_empty() && loaded.lto_objects.is_empty())
+        {
+            Vec::new()
+        } else {
+            let helpers = A::synthetic_archive_objects()
+                .iter()
+                .map(|(name, data)| (Path::new(name), data.as_slice()));
+            file_loader.include_synthetic_objects(args, &mut loaded, &self.herd, helpers, true)?
+        };
 
         let input_that_is_output = file_loader.find_inputs_that_are_output(args.output());
         let output = file_writer::Output::new::<P>(
@@ -439,6 +450,9 @@ impl<F: FileSystem> Linker<F> {
             loaded,
         )?;
 
+        for name in hidden_synthetic_names {
+            symbol_db.prefer_non_dynamic(name);
+        }
         symbol_db.apply_wrapped_symbol_overrides();
 
         let mut resolver = resolution::Resolver::default();
