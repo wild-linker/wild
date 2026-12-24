@@ -481,12 +481,13 @@ fn collect_relaxation_deltas<
     for rel in ordered_relocations(relocations) {
         match rel.raw_type() {
             object::elf::R_RISCV_ALIGN => {
+                prev_call = None;
+                prev_hi20 = None;
+                prev_lo12 = None;
+
                 let addend = rel.addend::<A>(section_bytes).unwrap_or(0) as u64;
                 let input_offset = rel.offset();
                 if addend == 0 || existing_deltas.is_some_and(|d| d.has_delta_at(input_offset)) {
-                    prev_call = None;
-                    prev_hi20 = None;
-                    prev_lo12 = None;
                     continue;
                 }
 
@@ -496,9 +497,6 @@ fn collect_relaxation_deltas<
                     .checked_add(addend)
                     .is_none_or(|end| end > section_bytes.len() as u64)
                 {
-                    prev_call = None;
-                    prev_hi20 = None;
-                    prev_lo12 = None;
                     continue;
                 }
 
@@ -530,10 +528,6 @@ fn collect_relaxation_deltas<
                     raw_deltas.push((input_offset, bytes_to_remove));
                     new_cumulative_delta += u64::from(bytes_to_remove);
                 }
-
-                prev_call = None;
-                prev_hi20 = None;
-                prev_lo12 = None;
             }
             object::elf::R_RISCV_CALL | object::elf::R_RISCV_CALL_PLT => {
                 prev_call = rel.symbol().map(|sym_idx| (rel.offset(), sym_idx));
