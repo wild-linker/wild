@@ -4378,7 +4378,16 @@ impl<'data, C: ElfClass> platform::ObjectFile<'data> for File<'data, C> {
         symbol: &SymtabEntry<C>,
         index: object::SymbolIndex,
     ) -> Result<Option<object::SectionIndex>> {
-        Ok(self.symbols.symbol_section(LittleEndian, symbol, index)?)
+        let section_index = self.symbols.symbol_section(LittleEndian, symbol, index)?;
+        if let Some(section_index) = section_index {
+            ensure!(
+                section_index.0 < self.sections.len(),
+                "Symbol {} has out-of-range section index {}",
+                index.0,
+                section_index.0
+            );
+        }
+        Ok(section_index)
     }
 
     fn dynamic_tags(&self) -> Result<&'data [DynamicEntry<C>]> {
