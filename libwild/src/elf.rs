@@ -4408,6 +4408,17 @@ impl<'data, C: ElfClass> platform::ObjectFile<'data> for File<'data, C> {
         self.dynamic_tag_values.is_some()
     }
 
+    fn needed_libraries(&self) -> impl Iterator<Item = Option<&'data [u8]>> {
+        self.dynamic_tags()
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.d_tag(LittleEndian) == object::elf::DT_NEEDED)
+            .map(|entry| {
+                let offset: u64 = entry.d_val(LittleEndian).into();
+                self.symbols.strings().get(offset.try_into().ok()?).ok()
+            })
+    }
+
     fn dynamic_tag_values(&self) -> Option<DynamicTagValues<'data>> {
         self.dynamic_tag_values
     }
@@ -7763,30 +7774,8 @@ fn has_complete_deps<'data, C: ElfClass>(
     file: &File<'data, C>,
     resources: &layout::GraphResources<'data, '_, Elf<C>>,
 ) -> bool {
-    let Ok(dynamic_tags) = file.dynamic_tags() else {
-        return true;
-    };
-
-    let e = LittleEndian;
-    for entry in dynamic_tags {
-        let value: u64 = entry.d_val(e).into();
-        match entry.d_tag(e) {
-            object::elf::DT_NEEDED => {
-                let Ok(value) = value.try_into() else {
-                    return false;
-                };
-                let Ok(name) = file.symbols.strings().get(value) else {
-                    return false;
-                };
-                if !resources.layout_resources_ext.sonames.contains(name) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    true
+    file.needed_libraries()
+        .all(|name| name.is_some_and(|name| resources.layout_resources_ext.sonames.contains(name)))
 }
 
 #[derive(Debug)]
