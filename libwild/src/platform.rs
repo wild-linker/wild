@@ -325,6 +325,12 @@ pub(crate) trait Arch: Send + Sync + 'static {
         0
     }
 
+    /// Returns whether the relocation is a call from code that doesn't maintain the TOC pointer.
+    /// Only meaningful on ppc64.
+    fn is_notoc_call(_r_type: <Self::Platform as Platform>::RelocationInfo) -> bool {
+        false
+    }
+
     /// Returns whether a function with the supplied `st_other` may change the TOC pointer without
     /// restoring it. A caller that relies on the TOC pointer can't branch directly to such a
     /// function. Only meaningful on ppc64.

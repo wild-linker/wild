@@ -225,6 +225,13 @@ impl crate::platform::Arch for ElfPpc64 {
         u64::from(((1u32 << k) >> 2) << 2)
     }
 
+    fn is_notoc_call(r_type: object::elf::RelocationType) -> bool {
+        matches!(
+            r_type,
+            object::elf::R_PPC64_REL24_NOTOC | object::elf::R_PPC64_REL24_P9NOTOC
+        )
+    }
+
     fn callee_clobbers_toc(st_other: u8) -> bool {
         // A value of 1 in st_other bits [7:5] means that the function has a single entry point
         // and doesn't preserve r2. That's what code that addresses its data PC-relatively gets.

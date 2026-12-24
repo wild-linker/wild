@@ -1,11 +1,11 @@
 //! Relocation utilities for the ppc64 (PowerPC64 LE, ELFv2) target.
 //!
-//! The decoded static relocations cover absolute data, PC-relative branches and `@ha`/`@lo`
-//! halves, TOC-relative and GOT-indirect data access, the PC-relative and GOT-indirect data access
-//! of prefixed instructions, and the medium-model TLS sequences (local-exec, initial-exec,
-//! local-dynamic, and general-dynamic). Unsupported relocation types
-//! return `None`, which causes the linker to emit a clean "unsupported relocation" error rather
-//! than producing incorrect output.
+//! The decoded static relocations cover absolute data, PC-relative branches (including calls from
+//! code that doesn't maintain the TOC pointer) and `@ha`/`@lo` halves, TOC-relative and
+//! GOT-indirect data access, the PC-relative and GOT-indirect data access of prefixed instructions,
+//! and the medium-model TLS sequences (local-exec, initial-exec, local-dynamic, and
+//! general-dynamic). Unsupported relocation types return `None`, which causes the linker to emit a
+//! clean "unsupported relocation" error rather than producing incorrect output.
 //!
 //! The TOC base (the value of `r2` / the `.TOC.` symbol) is the start of the GOT. The conventional
 //! 0x8000 bias used to centre the addressable TOC window is folded into the `@ha` relocation's
@@ -225,7 +225,11 @@ pub const fn relocation_type_from_raw(
             0,
         ),
         // PC-relative branches.
-        object::elf::R_PPC64_REL24 => (
+        // The `NOTOC` variants are calls from code that doesn't maintain the TOC pointer. They
+        // differ from `R_PPC64_REL24` in which callees can be reached without a stub.
+        object::elf::R_PPC64_REL24
+        | object::elf::R_PPC64_REL24_NOTOC
+        | object::elf::R_PPC64_REL24_P9NOTOC => (
             RelocationKind::Relative,
             RelocationSize::bit_mask_ppc64(0, 26, Ppc64Instruction::Branch24),
             AllowedRange::from_bit_size(26, Sign::Signed),

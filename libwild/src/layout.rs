@@ -254,6 +254,7 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
         thunk_block_addresses,
         thunk_landing_pad_addresses,
         thunk_landing_pads,
+        assignment_sources,
         gdb_index_data,
         script_sorted_sections,
         partial_link,
@@ -288,6 +289,7 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
         thunk_block_addresses,
         thunk_landing_pad_addresses,
         thunk_landing_pads,
+        assignment_sources,
         compressed_debug_sections: OutputSectionMap::with_size(num_sections),
         gdb_index_data,
         script_sorted_sections,
@@ -321,6 +323,7 @@ struct AddressLayout<'data, P: Platform> {
     thunk_block_addresses: Vec<BTreeMap<SymbolId, u64>>,
     thunk_landing_pad_addresses: HashMap<SymbolId, u64>,
     thunk_landing_pads: crate::thunks::LandingPadPlan,
+    assignment_sources: HashMap<SymbolId, SymbolId>,
     gdb_index_data: Option<P::GdbIndexScanResult<'data>>,
     script_sorted_sections: Vec<InputSortedSection>,
     partial_link: PartialLinkSingletons,
@@ -617,7 +620,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &group_layouts,
         &mut symbol_resolutions.resolutions,
     );
-    update_redirect_resolutions(
+    let assignment_sources = update_redirect_resolutions(
         symbol_db,
         &mut group_layouts,
         &mut symbol_resolutions.resolutions,
@@ -656,6 +659,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         thunk_block_addresses,
         thunk_landing_pad_addresses,
         thunk_landing_pads,
+        assignment_sources,
         gdb_index_data,
         script_sorted_sections,
         partial_link,
@@ -769,7 +773,8 @@ pub(crate) fn section_after_folding<'a, 'data, P: Platform>(
     }
 }
 
-/// Update resolutions for symbol redirects.
+/// Update resolutions for symbol redirects. Returns, for each symbol that was assigned the value of
+/// a single other symbol, the symbol that the value came from.
 fn update_redirect_resolutions<'data, P: Platform>(
     symbol_db: &SymbolDb<'data, P>,
     group_layouts: &mut [GroupLayout<'data, P>],
@@ -780,8 +785,10 @@ fn update_redirect_resolutions<'data, P: Platform>(
     sizeof_headers: u64,
     memory_regions: &HashMap<&[u8], MemoryRegion>,
     resolved_location_counters: &[ResolvedLocationCounter],
-) -> Result {
+) -> Result<HashMap<SymbolId, SymbolId>> {
     verbose_timing_phase!("Update symdef resolutions");
+
+    let mut assignment_sources = HashMap::new();
 
     for group in group_layouts {
         for file in &mut group.files {
@@ -798,6 +805,7 @@ fn update_redirect_resolutions<'data, P: Platform>(
                         memory_regions,
                         sizeof_headers,
                         &[],
+                        &mut assignment_sources,
                     )?;
                 }
                 FileLayout::LinkerScript(script) => {
@@ -812,6 +820,7 @@ fn update_redirect_resolutions<'data, P: Platform>(
                         memory_regions,
                         sizeof_headers,
                         resolved_location_counters,
+                        &mut assignment_sources,
                     )?;
                 }
                 _ => {}
@@ -819,7 +828,7 @@ fn update_redirect_resolutions<'data, P: Platform>(
         }
     }
 
-    Ok(())
+    Ok(assignment_sources)
 }
 
 fn update_internal_symbols_resolutions<'data, P: Platform>(
@@ -833,6 +842,7 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
     memory_regions: &HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
     resolved_location_counters: &[ResolvedLocationCounter],
+    assignment_sources: &mut HashMap<SymbolId, SymbolId>,
 ) -> Result {
     let range = SymbolIdRange::input(
         internal_symbols.start_symbol_id,
@@ -871,6 +881,11 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
             merged_section_layouts
         };
 
+        // Which symbol the value comes from, provided that the expression only has one.
+        let mut num_symbols = 0;
+        let mut source = None;
+        let prior_sources = &*assignment_sources;
+
         let evaluated = ExpressionContext {
             expr_loc: &redirect.loc,
             input_ref,
@@ -895,6 +910,16 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
             let resolution = resolutions[canonical_target_id.as_usize()]
                 .as_ref()
                 .ok_or_else(|| redirect.missing_resolution(name))?;
+
+            // The target may have been assigned from another symbol itself. Using what was
+            // recorded for it at this point keeps us consistent with the value that we just read.
+            num_symbols += 1;
+            source = Some(
+                prior_sources
+                    .get(&canonical_target_id)
+                    .copied()
+                    .unwrap_or(canonical_target_id),
+            );
 
             let section_id = if range.contains(canonical_target_id)
                 && let SymbolPlacement::Redirect(r) = &internal_symbols.symbol_definitions
@@ -923,6 +948,14 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
             resolution.raw_value = evaluated.value;
             if evaluated.is_absolute() {
                 resolution.flags |= ValueFlags::ABSOLUTE;
+            }
+            match source {
+                Some(source) if num_symbols == 1 => {
+                    assignment_sources.insert(canonical_symbol_id, source);
+                }
+                _ => {
+                    assignment_sources.remove(&canonical_symbol_id);
+                }
             }
         }
     }
@@ -1135,6 +1168,10 @@ pub struct Layout<'data, P: Platform> {
     /// Landing pads that thunks branch to instead of their targets, on architectures that need
     /// them.
     pub(crate) thunk_landing_pads: crate::thunks::LandingPadPlan,
+    /// For each symbol that `--defsym` or a linker script assigned an expression with a single
+    /// symbol in it, the symbol that its value came from. That's the symbol at the end of a chain
+    /// of such assignments, as they were evaluated.
+    pub(crate) assignment_sources: HashMap<SymbolId, SymbolId>,
 
     pub(crate) compressed_debug_sections: OutputSectionMap<Option<CompressedSection>>,
     pub(crate) gdb_index_data: Option<P::GdbIndexScanResult<'data>>,

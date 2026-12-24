@@ -4772,13 +4772,23 @@ fn is_defined_as_absolute<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolI
     false
 }
 
-/// Returns the `st_other` byte of the canonical definition of `symbol_id`, or 0 if it isn't
-/// defined by a regular object. Used for ppc64 local-entry-point computation.
+/// Returns the `st_other` byte of the function that a call to `symbol_id` reaches, or 0 if that
+/// isn't a symbol defined by a regular object. Used for ppc64 local-entry-point computation.
 fn callee_st_other<C: ElfClass>(layout: &ElfLayout<C>, symbol_id: SymbolId) -> u8 {
-    let canonical = layout.symbol_db.definition(symbol_id);
-    let file_id = layout.symbol_db.file_id_for_symbol(canonical);
+    let symbol_id = layout.symbol_db.definition(symbol_id);
+
+    // A symbol that `--defsym` or a linker script assigned the value of a function has the entry
+    // points of that function, whether or not an object defines the symbol too. GNU ld does this
+    // if the assigned expression has a single symbol in it.
+    let symbol_id = layout
+        .assignment_sources
+        .get(&symbol_id)
+        .copied()
+        .unwrap_or(symbol_id);
+
+    let file_id = layout.symbol_db.file_id_for_symbol(symbol_id);
     if let FileLayout::Object(obj) = layout.file_layout(file_id)
-        && let Ok(sym) = obj.object.symbol(canonical.to_input(obj.symbol_id_range))
+        && let Ok(sym) = obj.object.symbol(symbol_id.to_input(obj.symbol_id_range))
     {
         return sym.st_other().0;
     }
@@ -5198,6 +5208,20 @@ fn apply_relocation<
                 )?
             };
 
+            // Our PLT stubs find the JMP_SLOT relative to r2, which a caller that doesn't maintain
+            // the TOC pointer hasn't set up. GNU ld uses a PC-relative stub for these calls.
+            let is_notoc_call = A::is_notoc_call(r_type);
+            if is_notoc_call
+                && flags.needs_plt()
+                && (flags.is_interposable() || !flags.has_link_time_address())
+            {
+                bail!(
+                    "call to `{}` through the PLT from code that doesn't maintain the TOC \
+                     pointer is not supported",
+                    layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                );
+            }
+
             // A function defined in this object resolves to its global entry point. An
             // interposable branch lands on the PLT stub instead, so the stub can load the
             // JMP_SLOT into r12. A hidden reference stays on the local entry point. GCC omits
@@ -5234,17 +5258,29 @@ fn apply_relocation<
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
                 let st_other = callee_st_other(layout, local_symbol_id);
-                // GNU ld routes such a call through a stub that saves r2, and restores r2 after
-                // the call. We don't have that stub yet. Branching directly would leave the caller
-                // with whatever the callee left in r2.
-                if A::callee_clobbers_toc(st_other) {
+                let local_entry = A::local_entry_offset(st_other);
+                if is_notoc_call {
+                    // A callee with a separate local entry point expects r2 to be set up there,
+                    // and its global entry point computes r2 from r12. This caller provides
+                    // neither. GNU ld routes such a call through a stub that sets r12.
+                    if local_entry != 0 {
+                        bail!(
+                            "call to `{}`, which needs the TOC pointer, from code that doesn't \
+                             maintain it is not supported",
+                            layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                        );
+                    }
+                } else if A::callee_clobbers_toc(st_other) {
+                    // GNU ld routes such a call through a stub that saves r2, and restores r2
+                    // after the call. We don't have that stub yet. Branching directly would leave
+                    // the caller with whatever the callee left in r2.
                     bail!(
                         "call to `{}`, which doesn't preserve the TOC pointer, from code that \
                          relies on it is not supported",
                         layout.symbol_db.symbol_name_for_display(local_symbol_id)
                     );
                 }
-                A::local_entry_offset(st_other)
+                local_entry
             } else {
                 0
             };
