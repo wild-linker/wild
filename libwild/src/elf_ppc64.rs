@@ -256,6 +256,16 @@ impl crate::platform::Arch for ElfPpc64 {
         )
     }
 
+    fn plt_entry_point_for_call(r_type: object::elf::RelocationType) -> Option<u64> {
+        match r_type {
+            object::elf::R_PPC64_REL24_NOTOC => Some(NOTOC_PLT_ENTRY_POINT),
+            // This caller doesn't maintain r2 either, but it may run on a CPU that lacks prefixed
+            // instructions, which our PC-relative entry point uses.
+            object::elf::R_PPC64_REL24_P9NOTOC => None,
+            _ => Some(0),
+        }
+    }
+
     fn callee_clobbers_toc(st_other: u8) -> bool {
         // A value of 1 in st_other bits [7:5] means that the function has a single entry point
         // and doesn't preserve r2. That's what code that addresses its data PC-relatively gets.
