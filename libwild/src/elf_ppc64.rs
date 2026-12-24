@@ -82,6 +82,8 @@ impl crate::platform::Arch for ElfPpc64 {
                 | object::elf::R_PPC64_PLT16_HA
                 | object::elf::R_PPC64_PLT16_LO_DS
                 | object::elf::R_PPC64_GOT_PCREL34
+                | object::elf::R_PPC64_PLT_PCREL34
+                | object::elf::R_PPC64_PLT_PCREL34_NOTOC
         )
     }
 
