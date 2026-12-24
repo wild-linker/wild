@@ -36,6 +36,7 @@ use crate::parsing::SyntheticSymbols;
 use crate::part_id::PartId;
 use crate::platform;
 use crate::platform::Args;
+use crate::platform::DynamicTagValues as _;
 use crate::platform::ObjectFile;
 use crate::platform::Platform;
 use crate::platform::RawSymbolName as _;
@@ -67,6 +68,7 @@ use rayon::iter::IntoParallelRefMutIterator as _;
 use rayon::iter::ParallelIterator;
 use std::fmt::Display;
 use std::mem::take;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use symbolic_demangle::demangle;
@@ -1475,6 +1477,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
     let error_queue = SegQueue::new();
     let common_alignments = SegQueue::new();
 
+    let transitive = OnceLock::new();
     buckets.par_iter_mut().for_each(|bucket| {
         verbose_timing_phase!("Resolve alternative for bucket");
         bucket.shadowed_dynamic_definitions.clear();
@@ -1486,6 +1489,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
+            &transitive,
             false,
         );
 
@@ -1496,6 +1500,7 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
+            &transitive,
             true,
         );
         if !retain_alternatives {
@@ -1532,6 +1537,49 @@ pub(crate) enum Visibility {
     Hidden,
 }
 
+/// Follow dependencies from the DSOs retained by the link. This is only needed
+/// when an otherwise unused DSO defines a symbol shadowed by a regular object.
+fn transitive_dependencies<'data, P: Platform>(
+    groups: &[Group<'data, P>],
+    resolved: &[ResolvedGroup<'data, P>],
+) -> HashSet<FileId> {
+    let mut inputs = HashMap::new();
+    let mut pending = Vec::new();
+    for group in groups {
+        let Group::Objects(objects) = group else {
+            continue;
+        };
+        for input in *objects {
+            let object = &input.parsed.object;
+            let Some(tags) = object.dynamic_tag_values() else {
+                continue;
+            };
+            let name = tags.lib_name(&input.parsed.input);
+            let id = input.file_id;
+            if matches!(
+                resolved[id.group()].files[id.file()],
+                ResolvedFile::Dynamic(_)
+            ) {
+                pending.extend(object.needed_libraries().flatten());
+                // A loaded DSO takes precedence over another input with the same name.
+                inputs.insert(name, None);
+            } else {
+                inputs.entry(name).or_insert(Some(input));
+            }
+        }
+    }
+
+    let mut needed = HashSet::new();
+    while let Some(name) = pending.pop() {
+        // Removing the input also breaks dependency cycles.
+        if let Some(Some(input)) = inputs.remove(name) {
+            needed.insert(input.file_id);
+            pending.extend(input.parsed.object.needed_libraries().flatten());
+        }
+    }
+    needed
+}
+
 fn process_alternatives<'data, P: Platform>(
     bucket: &mut SymbolBucket<'data>,
     error_queue: &SegQueue<Error>,
@@ -1539,6 +1587,7 @@ fn process_alternatives<'data, P: Platform>(
     symbol_db: &AtomicSymbolDb<'data, '_, P>,
     per_symbol_flags: &AtomicPerSymbolFlags,
     resolved: &[ResolvedGroup<'data, P>],
+    transitive: &OnceLock<HashSet<FileId>>,
     versioned: bool,
 ) {
     let alternative_definitions = if versioned {
@@ -1577,12 +1626,15 @@ fn process_alternatives<'data, P: Platform>(
                     if !check_dsos || !per_symbol_flags.flags_for_symbol(id).is_dynamic() {
                         continue;
                     }
-                    // An --as-needed input that wasn't loaded cannot satisfy a reference.
+                    // --as-needed can omit a direct dependency that another DSO still needs.
                     let file = symbol_db.file_id_for_symbol(id);
                     if matches!(
                         resolved[file.group()].files[file.file()],
                         ResolvedFile::Dynamic(_)
-                    ) {
+                    ) || transitive
+                        .get_or_init(|| transitive_dependencies(&symbol_db.db.groups, resolved))
+                        .contains(&file)
+                    {
                         bucket
                             .shadowed_dynamic_definitions
                             .insert((first, versioned));

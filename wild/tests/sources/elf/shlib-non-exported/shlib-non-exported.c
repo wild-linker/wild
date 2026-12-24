@@ -1,13 +1,15 @@
-//#AbstractConfig:base
+//#AbstractConfig:common
 //#Mode:dynamic
 //#Object:runtime.c
 //#CompArgs:-fPIE
 //#CompSoArgs:-fPIC
 //#LinkArgs:-no-pie
-//#Shared:shlib-non-exported-lib.c
 //#DiffIgnore:.dynamic.DT_NEEDED
 //#DiffIgnore:.dynamic.DT_RELA
 //#DiffIgnore:.dynamic.DT_RELAENT
+
+//#AbstractConfig:base:common
+//#Shared:shlib-non-exported-lib.c
 
 //#Config:exported:base
 //#ExpectDynSym:need
@@ -63,6 +65,31 @@
 // A provider dropped by --as-needed cannot satisfy the reference.
 //#Config:unused-provider:hidden
 //#ReferenceLinkers:bfd
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-provider.c
+
+// The provider is still needed by the caller even when --as-needed drops it
+// from the executable's direct dependencies.
+//#Config:transitive-provider:common
+//#CompArgs:-DHIDDEN
+//#Shared:shlib-non-exported-caller.c
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-provider.c
+//#NoDynSym:need
+//#DoesNotContain:shlib-non-exported-provider.c
+
+// Neither dependency of the chain is needed directly by the executable.
+//#Config:multi-hop:common
+//#CompArgs:-DHIDDEN
+//#Shared:shlib-non-exported-chain.c
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-middle.c
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-provider.c
+//#NoDynSym:need
+//#DoesNotContain:shlib-non-exported-middle.c
+//#DoesNotContain:shlib-non-exported-provider.c
+
+// An unused DSO's dependencies are not loaded either.
+//#Config:unused-chain:hidden
+//#ReferenceLinkers:bfd
+//#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-middle.c
 //#Shared:template(--push-state --as-needed $O --pop-state):shlib-non-exported-provider.c
 
 // BFD can accept this case with the GCC LTO plugin.
