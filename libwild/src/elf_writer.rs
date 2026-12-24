@@ -1122,7 +1122,11 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
                 )?;
             }
             elf::GotRelocationKind::Ifunc => {
-                *got_entry = elf::Word::<C>::from_u64(0)?;
+                *got_entry = elf::Word::<C>::from_u64(if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+                    res.raw_value
+                } else {
+                    0
+                })?;
                 self.write_ifunc_relocation::<A>(res)?;
             }
             elf::GotRelocationKind::LinkerScript => {
@@ -1136,7 +1140,11 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
                         A::get_dynamic_relocation_type(DynamicRelocationKind::Relative),
                         res.raw_value as i64,
                     )?;
-                    0
+                    if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+                        res.raw_value
+                    } else {
+                        0
+                    }
                 };
                 *got_entry = elf::Word::<C>::from_u64(value)?;
             }
@@ -1228,6 +1236,9 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             address.wrapping_sub(base)
         };
         if matches!(kind, elf::TlsOffsetRelocationKind::Local) {
+            if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+                *got_entry = elf::Word::<C>::from_u64(offset)?;
+            }
             self.write_tpoff_relocation::<A>(got_address, 0, offset as i64)?;
         } else {
             *got_entry = elf::Word::<C>::from_u64(offset)?;
@@ -1289,8 +1300,18 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         got_address: u64,
     ) -> Result {
         // TLS descriptor occupies 2 entries
+        let addend = if res.dynamic_symbol_index.is_none() {
+            res.raw_value.sub(self.tls.start) as i64
+        } else {
+            0
+        };
         *self.take_next_got_entry()? = elf::Word::<C>::from_u64(0)?;
-        *self.take_next_got_entry()? = elf::Word::<C>::from_u64(0)?;
+        *self.take_next_got_entry()? =
+            elf::Word::<C>::from_u64(if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+                addend as u64
+            } else {
+                0
+            })?;
 
         ensure!(
             !self.output_kind.is_static_executable(),
@@ -1305,11 +1326,6 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             "Tried to write TLS descriptor with no allocation. {}",
             res.flags
         );
-        let addend = if res.dynamic_symbol_index.is_none() {
-            res.raw_value.sub(self.tls.start) as i64
-        } else {
-            0
-        };
         self.write_tls_descriptor_relocation::<A>(got_address, dynamic_symbol_index, addend)?;
 
         Ok(())
@@ -5161,7 +5177,11 @@ fn apply_relocation<
                     addend,
                 )?;
 
-                0
+                if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+                    addend as u64
+                } else {
+                    0
+                }
             } else {
                 let canonical = layout.symbol_db.definition(local_symbol_id);
 
@@ -5419,6 +5439,13 @@ fn apply_relocation<
                 && offset_in_section > 0
                 && (out[offset_in_section as usize - 1] & 0xc7) == 0x5;
             if is_i386_abs_got {
+                if layout.symbol_db.output_kind.is_position_independent() {
+                    bail!(
+                        "relocation {} cannot be used when making a PIE or shared object; \
+                         recompile with -fPIC",
+                        A::rel_type_to_string(r_type)
+                    );
+                }
                 value
             } else {
                 value.wrapping_sub(layout.got_base().bitand(mask.got))
@@ -5524,11 +5551,22 @@ fn apply_relocation<
             resolution.got_address()?.wrapping_add(addend as u64),
             place,
         ),
-        RelocationKind::GotTpOffGot => resolution
-            .got_address()?
-            .wrapping_add(addend as u64)
-            .wrapping_add(bias)
-            .bitand(mask.got_entry),
+        RelocationKind::GotTpOffGot => {
+            if A::arch_identifier() == object::elf::EM_386
+                && layout.symbol_db.output_kind.is_position_independent()
+            {
+                bail!(
+                    "relocation {} cannot be used when making a PIE or shared object; \
+                     recompile with -fPIC",
+                    A::rel_type_to_string(r_type)
+                );
+            }
+            resolution
+                .got_address()?
+                .wrapping_add(addend as u64)
+                .wrapping_add(bias)
+                .bitand(mask.got_entry)
+        }
         RelocationKind::GotTpOffGotBase => resolution
             .got_address()?
             .wrapping_add(addend as u64)
@@ -5932,7 +5970,11 @@ fn write_absolute_relocation<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>
             DynamicRelocationKind::Absolute,
         )?;
 
-        Ok(0)
+        Ok(if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+            addend as u64
+        } else {
+            0
+        })
     } else if resolution.flags.is_ifunc()
         && A::absolute_ifunc_needs_irelative(table_writer.output_kind, section_info.is_writable)
     {
@@ -5940,9 +5982,13 @@ fn write_absolute_relocation<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>
             rel_size == RelocationSize::ByteSize(C::ADDRESS_SIZE as u8),
             "Relocation against an ifunc is narrower than an address"
         );
-        table_writer
-            .write_ifunc_relocation_for_data::<A>(place, resolution.raw_value as i64 + addend)?;
-        Ok(0)
+        let addend = resolution.raw_value as i64 + addend;
+        table_writer.write_ifunc_relocation_for_data::<A>(place, addend)?;
+        Ok(if A::DEFAULT_RELOCATION_TYPE == sht::REL {
+            addend as u64
+        } else {
+            0
+        })
     } else if table_writer.output_kind.is_position_independent() {
         let address = resolution.value_with_addend(
             addend,
