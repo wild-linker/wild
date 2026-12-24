@@ -25,9 +25,12 @@ macro_rules! rel_info_from_type {
 
 pub(crate) struct ElfPpc64;
 
+/// The offset within a PLT entry of the entry point for callers that maintain the TOC pointer.
+const TOC_PLT_ENTRY_POINT: u64 = 12;
+
 /// The offset within a PLT entry of the entry point for callers that don't maintain the TOC
 /// pointer.
-const NOTOC_PLT_ENTRY_POINT: u64 = 20;
+const NOTOC_PLT_ENTRY_POINT: u64 = 32;
 
 impl crate::platform::Arch for ElfPpc64 {
     type Relaxation = Relaxation;
@@ -106,25 +109,36 @@ impl crate::platform::Arch for ElfPpc64 {
         plt_address: u64,
         toc_base: u64,
     ) -> crate::error::Result {
-        let offset = (got_address as i64).wrapping_sub(toc_base as i64);
-        let Some(ha) = offset
-            .checked_add(0x8000)
-            .and_then(|adjusted| i16::try_from(adjusted >> 16).ok())
-        else {
-            bail!(
-                "ppc64 PLT stub GOT displacement {offset:#x} from TOC {toc_base:#x} does not fit in a signed 32-bit TOC-relative immediate"
+        // The offset of the GOT entry from `base`, split for an `addis` and an `ld`.
+        let split_offset = |base: u64, what: &str| -> crate::error::Result<(u32, u32)> {
+            let offset = (got_address as i64).wrapping_sub(base as i64);
+            let Some(ha) = offset
+                .checked_add(0x8000)
+                .and_then(|adjusted| i16::try_from(adjusted >> 16).ok())
+            else {
+                bail!(
+                    "ppc64 PLT stub GOT displacement {offset:#x} from {what} {base:#x} does not \
+                     fit in a signed 32-bit immediate"
+                );
+            };
+            ensure!(
+                (offset & 3) == 0,
+                "ppc64 PLT stub GOT displacement {offset:#x} from {what} {base:#x} is not \
+                 4-byte aligned"
             );
+            Ok((u32::from(ha as u16), (offset as u32) & 0xfffc))
         };
-        ensure!(
-            (offset & 3) == 0,
-            "ppc64 PLT stub GOT displacement {offset:#x} from TOC {toc_base:#x} is not 4-byte aligned"
-        );
-        let ha = u32::from(ha as u16);
-        let lo = (offset as u32) & 0xfffc;
 
-        // The second entry point is for callers that don't maintain r2. It finds the GOT entry
-        // relative to its own address, then joins the first one. A CPU that lacks prefixed
-        // instructions never gets here, since only code that uses them itself makes such calls.
+        // The start of the entry is the address of the function wherever that needs to be the
+        // same in every module, so it can be reached by an indirect call from anywhere. All that
+        // such a call provides is the address that it branched to, in r12.
+        let (self_ha, self_lo) = split_offset(plt_address, "the stub")?;
+
+        // A caller that maintains r2 branches here, and restores r2 after the call.
+        let (toc_ha, toc_lo) = split_offset(toc_base, "TOC")?;
+
+        // A caller that doesn't maintain r2 branches here. Only code that uses prefixed
+        // instructions itself makes such calls, so a CPU that lacks them never gets here.
         let pld_address = plt_address.wrapping_add(NOTOC_PLT_ENTRY_POINT);
         // A prefixed instruction mustn't cross a 64-byte boundary.
         ensure!(
@@ -142,17 +156,21 @@ impl crate::platform::Arch for ElfPpc64 {
         let pcrel_lo = (pcrel as u32) & 0xffff;
 
         let insns = [
-            0xf841_0018u32,         // std r2, 24(r1)
-            0x3d82_0000 | ha,       // addis r12, r2, offset@ha
-            0xe98c_0000 | lo,       // ld r12, offset@l(r12)
-            0x7d89_03a6,            // 1: mtctr r12
-            0x4e80_0420,            // bctr
-            0x0410_0000 | pcrel_hi, // pld r12, got_entry@pcrel
+            0x3d8c_0000u32 | self_ha, // addis r12, r12, offset@ha
+            0xe98c_0000 | self_lo,    // ld r12, offset@l(r12)
+            0x4800_0010,              // b 1f
+            0xf841_0018,              // std r2, 24(r1)
+            0x3d82_0000 | toc_ha,     // addis r12, r2, offset@ha
+            0xe98c_0000 | toc_lo,     // ld r12, offset@l(r12)
+            0x7d89_03a6,              // 1: mtctr r12
+            0x4e80_0420,              // bctr
+            0x0410_0000 | pcrel_hi,   // pld r12, got_entry@pcrel
             0xe580_0000 | pcrel_lo,
-            0x4bff_fff0, // b 1b
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0420, // bctr
         ];
         let (slots, _) = plt_entry.as_chunks_mut::<4>();
-        ensure!(slots.len() >= insns.len(), "ppc64 PLT entry is 32 bytes");
+        ensure!(slots.len() == insns.len(), "ppc64 PLT entry is 48 bytes");
         for (dest, insn) in slots.iter_mut().zip(insns) {
             *dest = insn.to_le_bytes();
         }
@@ -262,7 +280,7 @@ impl crate::platform::Arch for ElfPpc64 {
             // This caller doesn't maintain r2 either, but it may run on a CPU that lacks prefixed
             // instructions, which our PC-relative entry point uses.
             object::elf::R_PPC64_REL24_P9NOTOC => None,
-            _ => Some(0),
+            _ => Some(TOC_PLT_ENTRY_POINT),
         }
     }
 
