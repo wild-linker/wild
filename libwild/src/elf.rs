@@ -1069,6 +1069,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     type GcUnit = SectionGcUnit;
 
     fn validate_layout(layout: &layout::Layout<Self>) -> Result {
+        if layout.segment_layouts.tls_layout.is_some() {
+            validate_tls_layout(layout)?;
+        }
         check_segment_permissions(layout)
     }
 
@@ -3904,6 +3907,21 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             }
         }
     }
+}
+
+fn validate_tls_layout<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {
+    // compute_segment_layout retains only the last PT_TLS, even if it is empty.
+    // Symbols in earlier segments would be relative to the wrong TLS base.
+    let tls_segments = layout
+        .segment_layouts
+        .segments
+        .iter()
+        .filter(|segment| layout.program_segments.is_tls_segment(segment.id))
+        .count();
+    if tls_segments > 1 {
+        bail!("Multiple PT_TLS segments are not supported");
+    }
+    Ok(())
 }
 
 fn check_segment_permissions<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {
