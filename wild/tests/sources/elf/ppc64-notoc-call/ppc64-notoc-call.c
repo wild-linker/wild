@@ -29,16 +29,59 @@
 //#ReferenceLinkers:
 //#ExpectErrorWild:call to `add_one_alias`, which needs the TOC pointer
 
-// GNU ld uses a PLT stub that finds the callee's address PC-relatively. We don't support that yet.
+// The call goes through the entry point of the PLT stub that finds the callee's address
+// PC-relatively.
 //#Config:shared-callee:default
 //#Shared:pcrel-callee.c
 //#CompSoArgs:-fPIC
+
+// A caller that maintains r2 calls the same function, so both entry points of the stub get used.
+//#Config:shared-callee-mixed:default
+//#Shared:pcrel-callee.c
+//#CompSoArgs:-fPIC
+//#Object:toc-caller.s
+//#CompArgs:-mcpu=power10 -fPIE -DMIXED_CALLERS
+
+// A call within a shared object to a function that it exports goes through the PLT too.
+//#Config:exported-callee:default
+//#Shared:exported-callee.c
+//#CompSoArgs:-mcpu=power10 -fPIC
+
+//#Config:ifunc-callee:default
+//#Object:ifunc-callee.c
+
+// This caller may run on a CPU that lacks prefixed instructions, which our stub uses. GNU ld gives
+// it a longer stub.
+//#Config:p9notoc-shared-callee:default
+//#Shared:pcrel-callee.c
+//#CompSoArgs:-fPIC
+//#Object:p9notoc-caller.s
+//#CompArgs:-mcpu=power10 -fPIE -DP9NOTOC_CALLER
 //#ReferenceLinkers:
-//#ExpectErrorWild:call to `add_one` through the PLT
+//#ExpectErrorWild:call to `add_one` through the PLT.*can't use prefixed instructions
 
 // Code for POWER10 doesn't maintain the TOC pointer in r2, so its calls use R_PPC64_REL24_NOTOC
 // rather than R_PPC64_REL24.
 
 extern long add_one(long value);
 
+#if defined(MIXED_CALLERS)
+
+extern long call_add_one(long value);
+
+// `call_add_one` has a global entry point that needs r12, which an indirect call sets.
+long (*volatile toc_caller)(long value) = call_add_one;
+
+int main(void) { return add_one(20) + toc_caller(20); }
+
+#elif defined(P9NOTOC_CALLER)
+
+extern long call_add_one(long value);
+
+int main(void) { return call_add_one(41); }
+
+#else
+
 int main(void) { return add_one(41); }
+
+#endif
