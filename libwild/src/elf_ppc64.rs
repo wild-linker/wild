@@ -203,6 +203,13 @@ impl crate::platform::Arch for ElfPpc64 {
         Ok(())
     }
 
+    /// In a dynamically linked executable, absolute references to an ifunc get an IRELATIVE
+    /// relocation, so references through the GOT need to produce the implementation's address as
+    /// well. Otherwise the two wouldn't compare equal.
+    fn ifunc_address_uses_plt(output_kind: crate::output_kind::OutputKind) -> bool {
+        output_kind.has_fixed_load_address() && !output_kind.needs_dynamic()
+    }
+
     fn absolute_ifunc_needs_irelative(
         output_kind: crate::output_kind::OutputKind,
         _section_is_writable: bool,
