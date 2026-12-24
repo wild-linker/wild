@@ -5396,7 +5396,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         } else if unloaded.needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
-                sort_by_init_priority: unloaded.sort_by_init_priority,
+                sort_kind: unloaded.sort_kind,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -5489,7 +5489,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         self.sections[section_index.0] = if needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
-                sort_by_init_priority: false,
+                sort_kind: crate::layout_rules::SortKind::None,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -8132,7 +8132,9 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
                             .object
                             .section_name(sorted_section.index.into())
                             .unwrap_or_default();
-                        let init_priority = if sorted_section.sort_by_init_priority {
+                        let init_priority = if sorted_section.sort_kind
+                            == crate::layout_rules::SortKind::InitPriority
+                        {
                             P::init_section_priority(name).unwrap_or(u32::MAX)
                         } else {
                             0

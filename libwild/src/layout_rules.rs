@@ -257,12 +257,26 @@ impl SectionRuleOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SortKind {
+    #[default]
+    None,
+    Name,
+    Alignment,
+    InitPriority,
+}
+
+impl SortKind {
+    pub(crate) const fn is_sorted(self) -> bool {
+        matches!(self, SortKind::Name | SortKind::InitPriority)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SectionOutputInfo {
     pub(crate) section_id: OutputSectionId,
     pub(crate) must_keep: bool,
-    pub(crate) sorted: bool,
-    pub(crate) sort_by_init_priority: bool,
+    pub(crate) sort_kind: SortKind,
 }
 
 impl SectionOutputInfo {
@@ -270,8 +284,7 @@ impl SectionOutputInfo {
         Self {
             section_id,
             must_keep: false,
-            sorted: false,
-            sort_by_init_priority: false,
+            sort_kind: SortKind::None,
         }
     }
 
@@ -279,8 +292,7 @@ impl SectionOutputInfo {
         Self {
             section_id,
             must_keep: true,
-            sorted: false,
-            sort_by_init_priority: false,
+            sort_kind: SortKind::None,
         }
     }
 }
@@ -462,8 +474,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                         for (pattern_idx, pattern) in
                                             matcher.input_section_name_patterns.iter().enumerate()
                                         {
-                                            let pattern_is_sorted =
-                                                pattern.sorted || pattern.sort_by_init_priority;
+                                            let pattern_is_sorted = pattern.sort_kind.is_sorted();
                                             let section_id = if last_section_id.is_none()
                                                 && inner_lc_idx == inner_lc_start_idx
                                             {
@@ -497,9 +508,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                             let output_info = SectionOutputInfo {
                                                 section_id,
                                                 must_keep: matcher.must_keep,
-                                                sorted: pattern.sorted,
-                                                sort_by_init_priority: pattern
-                                                    .sort_by_init_priority,
+                                                sort_kind: pattern.sort_kind,
                                             };
 
                                             let outcome = SectionRuleOutcome::section_rule_from_id::<
@@ -1000,8 +1009,7 @@ fn test_section_mapping() {
         SectionRuleOutcome::Section(SectionOutputInfo {
             section_id: crate::elf::output_section_id::COMMENT,
             must_keep: true,
-            sorted: false,
-            sort_by_init_priority: false,
+            sort_kind: SortKind::None,
         })
     );
 }

@@ -834,7 +834,7 @@ pub(crate) struct UnloadedSection {
     pub(crate) start_stop_eligible: bool,
 
     pub(crate) needs_sorting: bool,
-    pub(crate) sort_by_init_priority: bool,
+    pub(crate) sort_kind: crate::layout_rules::SortKind,
 }
 
 impl UnloadedSection {
@@ -843,7 +843,7 @@ impl UnloadedSection {
             last_frame_index: None,
             start_stop_eligible: false,
             needs_sorting: false,
-            sort_by_init_priority: false,
+            sort_kind: crate::layout_rules::SortKind::None,
         }
     }
 }
@@ -864,7 +864,7 @@ pub(crate) struct ResolvedCommon<'data, P: Platform> {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptSortedSectionDetail {
     pub(crate) index: InputSectionIndex,
-    pub(crate) sort_by_init_priority: bool,
+    pub(crate) sort_kind: crate::layout_rules::SortKind,
 }
 
 #[derive(Debug)]
@@ -1853,10 +1853,8 @@ fn resolve_section<'data, P: Platform>(
             unloaded_section = UnloadedSection::new();
             unloaded_section.needs_sorting = Some(output_info.section_id)
                 != P::PARTIAL_SINGLETONS_ID
-                && (output_info.sorted
-                    || output_info.sort_by_init_priority
-                    || args.sort_sections_by_name());
-            unloaded_section.sort_by_init_priority = output_info.sort_by_init_priority;
+                && (output_info.sort_kind.is_sorted() || args.sort_sections_by_name());
+            unloaded_section.sort_kind = output_info.sort_kind;
 
             if P::is_special_section(section_name) {
                 P::record_special_section(

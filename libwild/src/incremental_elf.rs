@@ -1289,7 +1289,9 @@ impl<'data> PreparedObject<'data> {
                     self.parts[index.0] = part_id::EH_FRAME;
                     continue;
                 }
-                SectionRuleOutcome::Section(info) if !info.sorted => Some(info.section_id),
+                SectionRuleOutcome::Section(info) if !info.sort_kind.is_sorted() => {
+                    Some(info.section_id)
+                }
                 SectionRuleOutcome::Custom | SectionRuleOutcome::CustomKeep => layout
                     .output_sections
                     .custom_identity_to_id(Elf64::section_identity(
