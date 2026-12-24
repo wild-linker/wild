@@ -167,9 +167,9 @@
 //! the DIE named {name}. Also traverses all compilation units, line programs, address tables,
 //! debug frame records, and referenced range/location lists. Optional properties, at least one
 //! of which is required:
-//!   address=N: For a variable, asserts the address in its `DW_AT_location` expression
-//!   (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts `DW_AT_low_pc`. Dead code is
-//!   reported as `0xffffffff`.
+//!   address=N: For a variable or template value parameter, asserts the address in its
+//!   `DW_AT_location` expression (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts
+//!   `DW_AT_low_pc`. Dead code is reported as `0xffffffff`.
 //!   address-symbol=NAME: Asserts that the address equals the named output symbol.
 //!   frame-base-global=N: For a subprogram, asserts the global index in `DW_AT_frame_base`.
 
@@ -1490,7 +1490,12 @@ fn lookup_dwarf_values<'expected>(
                 while locations.next()?.is_some() {}
             }
 
-            if entry.tag() != gimli::DW_TAG_subprogram && entry.tag() != gimli::DW_TAG_variable {
+            if !matches!(
+                entry.tag(),
+                gimli::DW_TAG_subprogram
+                    | gimli::DW_TAG_variable
+                    | gimli::DW_TAG_template_value_parameter
+            ) {
                 continue;
             }
             let Some(name_attr) = entry.attr_value(gimli::DW_AT_name) else {

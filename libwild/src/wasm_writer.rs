@@ -8,7 +8,6 @@ use crate::file_writer::SizedOutput;
 use crate::file_writer::split_output_into_sections;
 use crate::layout::Layout;
 use crate::platform::Arch;
-use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use crate::wasm::CustomSectionInput;
@@ -1685,15 +1684,10 @@ fn apply_debug_reloc(
                 sym.kind == object::wasm::SYM_TYPE_FUNCTION,
                 "R_WASM_FUNCTION_OFFSET_I32 references a non-function symbol"
             );
-            // Imported functions have no body, so there is no output offset to write. Dead
-            // functions were already tombstoned above.
-            if sym.is_undefined() {
-                return Ok(());
-            }
             let output_index = index_map.output_function_index(reloc.r_index as usize, sym)?;
             let Some(body_index) = output_index.checked_sub(function_imports) else {
                 // Imported functions have no body in the output.
-                return Ok(());
+                return apply_relocation(buf, reloc, tombstone);
             };
             // function body offsets points at the start of locals declaration
             // which is where the DWARF code addresses start
