@@ -158,14 +158,19 @@
 //!
 //! ExpectDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count} segments.
 //!
+//! ExpectTagCount:{count} (Wasm) Asserts the tag section defines exactly {count} tags.
+//!
 //! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
 //! {index} is {name}. May be repeated.
 //!
-//! ExpectDwarf:{name} [properties] (Wasm) Asserts a value in the output's DWARF debug info for the
-//! DIE named {name}. Optional properties, at least one of which is required:
-//!   address=N: For a variable, asserts the address in its `DW_AT_location` expression
-//!   (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts `DW_AT_low_pc`. Dead code is
-//!   reported as `0xffffffff`.
+//! ExpectDwarf:{name} [properties] (ELF, Wasm) Asserts a value in the output's DWARF debug info for
+//! the DIE named {name}. Also traverses all compilation units, line programs, address tables,
+//! debug frame records, and referenced range/location lists. Optional properties, at least one
+//! of which is required:
+//!   address=N: For a variable or template value parameter, asserts the address in its
+//!   `DW_AT_location` expression (`DW_OP_addr` or `DW_OP_addrx`). For a subprogram, asserts
+//!   `DW_AT_low_pc`. Dead code is reported as `0xffffffff`.
+//!   address-symbol=NAME: Asserts that the address equals the named output symbol.
 //!   frame-base-global=N: For a subprogram, asserts the global index in `DW_AT_frame_base`.
 
 //! ExpectSection:{section_name} [properties] Checks that the specified section exists in the
@@ -285,9 +290,9 @@
 //! test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements are
 //! met and no tests are skipped.
 //!
-//! RequiresLinkerFlags:{flag} Checks if every enabled reference linker supports the flag(s) and
-//! skips the test if it doesn't. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all
-//! requirements are met and no tests are skipped.
+//! RequiresLinkerFlags:{flag} Skips the test if any enabled reference linker rejects the flag(s)
+//! or emits a warning. Set WILD_VERIFY_PLATFORM_REQUIREMENTS=1 to verify that all requirements
+//! are met and no tests are skipped.
 //!
 //! RequiresRustMusl:{bool} Defaults to false. Set to true to clarify that this test requires the
 //! musl Rust toolchain.
@@ -458,13 +463,17 @@
 //! is_abs: Type: bool. Asserts whether the symbol is absolute. `is_abs=true` cannot be used with
 //! `section`.
 //!
+//! is_common: Type: bool. Asserts whether the symbol is a COMMON symbol. `is_common=true` cannot be
+//! used with `section`.
+//!
 //! segment="segment-name": Type: string. Asserts the name of the segment containing the symbol's
 //! section. Requires that section is also specified.
 //!
 //! offset-in-section=N: Type: Integer. Asserts the offset of the symbol within the section.
 //! Requires that section is also specified.
 //!
-//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N.
+//! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N. For a COMMON
+//! symbol, which doesn't have an address, asserts that its alignment is N.
 //!
 //! address=N: Type: Integer. Asserts the absolute address of the symbol in the binary.
 //! For Wasm global exports, asserts the `i32.const` initializer.
@@ -746,6 +755,7 @@ struct WasmModuleInfo {
     tables: Vec<wasmparser::TableType>,
     table_imports: Vec<(String, String, wasmparser::TableType)>,
     data_segment_count: usize,
+    tag_count: usize,
 }
 
 fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
@@ -776,6 +786,7 @@ impl WasmModuleInfo {
         let mut tables = Vec::new();
         let mut table_imports = Vec::new();
         let mut data_segment_count = 0usize;
+        let mut tag_count = 0usize;
 
         for payload in Parser::new(0).parse_all(&bytes) {
             match payload? {
@@ -860,6 +871,10 @@ impl WasmModuleInfo {
                         defined_global_i32.push(i32_const_from_expr(&global.init_expr));
                     }
                 }
+                Payload::TagSection(section) => {
+                    section_names.insert("Tag".to_owned());
+                    tag_count += section.count() as usize;
+                }
                 Payload::ExportSection(section) => {
                     section_names.insert("Export".to_owned());
                     for export in section {
@@ -910,6 +925,7 @@ impl WasmModuleInfo {
             tables,
             table_imports,
             data_segment_count,
+            tag_count,
         })
     }
 
@@ -1342,6 +1358,19 @@ impl WasmModuleInfo {
         }
     }
 
+    fn ensure_tag_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        ensure!(
+            self.tag_count == expected,
+            "Expected {expected} tag(s) in {linker_name} output ({}), found {}",
+            self.path.display(),
+            self.tag_count
+        );
+        Ok(())
+    }
+
     fn ensure_data_segment_count(&self, expected: Option<usize>, linker_name: &str) -> Result {
         let Some(expected) = expected else {
             return Ok(());
@@ -1410,72 +1439,18 @@ impl WasmModuleInfo {
         }
         Ok(())
     }
-
-    fn ensure_dwarf_values(&self, expected: &[ExpectedDwarfValue], linker_name: &str) -> Result {
-        if expected.is_empty() {
-            return Ok(());
-        }
-        let obj = object::File::parse(self.bytes.as_slice()).context("Failed to parse Wasm")?;
-        for exp in expected {
-            let values = lookup_wasm_dwarf_values(&obj, &exp.name).with_context(|| {
-                format!(
-                    "Error reading DWARF values for `{}` in {linker_name} output ({})",
-                    exp.name,
-                    self.path.display()
-                )
-            })?;
-            let values = values.with_context(|| {
-                format!(
-                    "Failed to find a DWARF DIE named `{}` in {linker_name} output ({})",
-                    exp.name,
-                    self.path.display()
-                )
-            })?;
-            if let Some(expected_address) = exp.assertions.address {
-                let actual = values.address.with_context(|| {
-                    format!(
-                        "DWARF DIE `{}` has no address in {linker_name} output ({})",
-                        exp.name,
-                        self.path.display()
-                    )
-                })?;
-                ensure!(
-                    actual == expected_address,
-                    "Expected DWARF address 0x{expected_address:x} for `{}` in {linker_name} \
-                     output ({}), found 0x{actual:x}",
-                    exp.name,
-                    self.path.display()
-                );
-            }
-            if let Some(expected_global) = exp.assertions.frame_base_global {
-                let actual = values.frame_base_global.with_context(|| {
-                    format!(
-                        "DWARF subprogram `{}` has no frame-base global in {linker_name} output \
-                         ({})",
-                        exp.name,
-                        self.path.display()
-                    )
-                })?;
-                ensure!(
-                    actual == expected_global,
-                    "Expected DWARF frame-base global {expected_global} for `{}` in {linker_name} \
-                     output ({}), found {actual}",
-                    exp.name,
-                    self.path.display()
-                );
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
-struct WasmDwarfValues {
+struct DwarfValues {
     address: Option<u64>,
     frame_base_global: Option<u64>,
 }
 
-fn lookup_wasm_dwarf_values(obj: &object::File, name: &str) -> Result<Option<WasmDwarfValues>> {
+fn lookup_dwarf_values<'expected>(
+    obj: &object::File,
+    expected: &'expected [ExpectedDwarfValue],
+) -> Result<HashMap<&'expected str, Option<DwarfValues>>> {
     let load_section = |id: gimli::SectionId| -> Result<std::borrow::Cow<[u8]>> {
         match obj.section_by_name(id.name()) {
             Some(section) => section
@@ -1494,22 +1469,56 @@ fn lookup_wasm_dwarf_values(obj: &object::File, name: &str) -> Result<Option<Was
 
     let dwarf = dwarf_sections.borrow(borrow_section);
 
+    let mut found: HashMap<_, _> = expected
+        .iter()
+        .map(|exp| (exp.name.as_str(), None))
+        .collect();
     let mut iter = dwarf.units();
     while let Some(header) = iter.next()? {
         let unit = dwarf.unit(header)?;
         let mut entries = unit.entries();
         while let Some(entry) = entries.next_dfs()? {
-            if entry.tag() != gimli::DW_TAG_subprogram && entry.tag() != gimli::DW_TAG_variable {
+            if let Some(value) = entry.attr_value(gimli::DW_AT_ranges)
+                && let Some(mut ranges) = dwarf.attr_ranges(&unit, value)?
+            {
+                while ranges.next()?.is_some() {}
+            }
+
+            if let Some(value) = entry.attr_value(gimli::DW_AT_location)
+                && let Some(mut locations) = dwarf.attr_locations(&unit, value)?
+            {
+                while locations.next()?.is_some() {}
+            }
+
+            if !matches!(
+                entry.tag(),
+                gimli::DW_TAG_subprogram
+                    | gimli::DW_TAG_variable
+                    | gimli::DW_TAG_template_value_parameter
+            ) {
                 continue;
             }
             let Some(name_attr) = entry.attr_value(gimli::DW_AT_name) else {
                 continue;
             };
-            if dwarf.attr_string(&unit, name_attr)?.to_string_lossy() != name {
+            let name = dwarf.attr_string(&unit, name_attr)?;
+            let name = name.to_string_lossy();
+            let Some(value) = found.get_mut(name.as_ref()) else {
+                continue;
+            };
+
+            if value.is_some() {
                 continue;
             }
 
-            let mut values = WasmDwarfValues::default();
+            if matches!(
+                entry.attr_value(gimli::DW_AT_declaration),
+                Some(gimli::AttributeValue::Flag(true))
+            ) {
+                continue;
+            }
+
+            let mut values = DwarfValues::default();
             if entry.tag() == gimli::DW_TAG_subprogram {
                 if let Some(low_pc) = entry.attr_value(gimli::DW_AT_low_pc) {
                     values.address = dwarf.attr_address(&unit, low_pc)?;
@@ -1524,11 +1533,71 @@ fn lookup_wasm_dwarf_values(obj: &object::File, name: &str) -> Result<Option<Was
             {
                 values.frame_base_global = dwarf_expr_frame_base_global(&unit, expr)?;
             }
-            return Ok(Some(values));
+            *value = Some(values);
         }
     }
 
-    Ok(None)
+    validate_dwarf_tables(&dwarf, obj)?;
+    Ok(found)
+}
+
+fn validate_dwarf_tables(
+    dwarf: &gimli::Dwarf<gimli::EndianSlice<'_, gimli::LittleEndian>>,
+    obj: &object::File,
+) -> Result {
+    use gimli::Reader as _;
+    use gimli::Section as _;
+    use gimli::UnwindSection as _;
+
+    let address_size = if obj.is_64() { 8 } else { 4 };
+    let mut offset = 0;
+
+    while offset < dwarf.debug_line.reader().len() {
+        let program =
+            dwarf
+                .debug_line
+                .program(gimli::DebugLineOffset(offset), address_size, None, None)?;
+        let header = program.header();
+        offset +=
+            header.unit_length() + usize::from(header.encoding().format.initial_length_size());
+        let mut rows = program.rows();
+
+        while rows.next_row()?.is_some() {}
+    }
+
+    let mut headers = dwarf.debug_addr.headers();
+
+    while let Some(header) = headers.next()? {
+        let mut entries = header.entries();
+
+        while entries.next()?.is_some() {}
+    }
+
+    if let Some(section) = obj.section_by_name(".debug_frame") {
+        let data = section.uncompressed_data()?;
+        let mut frame = gimli::DebugFrame::new(&data, gimli::LittleEndian);
+        frame.set_address_size(address_size);
+        let bases = gimli::BaseAddresses::default();
+        let mut entries = frame.entries(&bases);
+
+        while let Some(entry) = entries.next()? {
+            match entry {
+                gimli::CieOrFde::Cie(cie) => {
+                    let mut instructions = cie.instructions(&frame, &bases);
+
+                    while instructions.next()?.is_some() {}
+                }
+                gimli::CieOrFde::Fde(fde) => {
+                    let fde = fde.parse(gimli::DebugFrame::cie_from_offset)?;
+                    let mut instructions = fde.instructions(&frame, &bases);
+
+                    while instructions.next()?.is_some() {}
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn dwarf_expr_address<R: gimli::Reader>(
@@ -1955,6 +2024,15 @@ impl Architecture {
             format!("/usr/{triplet}/sys-root")
         } else {
             format!("/usr/{triplet}")
+        }
+    }
+
+    /// Returns the CPU model that qemu should emulate, or `None` to use qemu's default.
+    fn qemu_cpu(self) -> Option<&'static str> {
+        match self {
+            // qemu defaults to POWER9, which can't run tests that use Power ISA 3.1 instructions.
+            Architecture::Ppc64 => Some("power10"),
+            _ => None,
         }
     }
 
@@ -2523,7 +2601,11 @@ int main(void) {
     }
 
     let run_result = if is_cross {
-        std::process::Command::new(format!("qemu-{arch}"))
+        let mut command = std::process::Command::new(format!("qemu-{arch}"));
+        if let Some(cpu) = arch.qemu_cpu() {
+            command.arg("-cpu").arg(cpu);
+        }
+        command
             .arg("-L")
             .arg(arch.get_cross_sysroot_path())
             .arg(&binary_path)
@@ -2735,6 +2817,8 @@ struct Assertions {
     expected_module_name: Option<ExpectedModuleName>,
     /// Wasm: total number of segments in the data section.
     expected_data_segment_count: Option<usize>,
+    /// Wasm: total number of tags defined in the tag section.
+    expected_tag_count: Option<usize>,
     /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
     expected_data_segment_names: Vec<(u32, String)>,
     /// Wasm: DWARF values expected for named DIEs.
@@ -2975,6 +3059,8 @@ struct SymtabAssertions {
 
     is_abs: Option<bool>,
 
+    is_common: Option<bool>,
+
     #[serde(rename = "segment")]
     segment_name: Option<String>,
 
@@ -3019,6 +3105,10 @@ impl ExpectedSymtabEntry {
             assertions.is_abs != Some(true) || assertions.section_name.is_none(),
             "`is_abs=true` and `section` are mutually exclusive for symbol `{name}`"
         );
+        ensure!(
+            assertions.is_common != Some(true) || assertions.section_name.is_none(),
+            "`is_common=true` and `section` are mutually exclusive for symbol `{name}`"
+        );
         Ok(Self {
             name: name.to_owned(),
             assertions,
@@ -3037,6 +3127,9 @@ struct ExpectedDwarfValue {
 struct DwarfAssertions {
     address: Option<u64>,
 
+    #[serde(rename = "address-symbol")]
+    address_symbol: Option<String>,
+
     #[serde(rename = "frame-base-global")]
     frame_base_global: Option<u64>,
 }
@@ -3048,8 +3141,14 @@ impl ExpectedDwarfValue {
         };
         let assertions: DwarfAssertions = serde_keyvalue::from_key_values(config_str)?;
         ensure!(
-            assertions.address.is_some() || assertions.frame_base_global.is_some(),
-            "ExpectDwarf for `{name}` requires `address` or `frame-base-global`"
+            assertions.address.is_some()
+                || assertions.address_symbol.is_some()
+                || assertions.frame_base_global.is_some(),
+            "ExpectDwarf for `{name}` requires `address`, `address-symbol` or `frame-base-global`"
+        );
+        ensure!(
+            assertions.address.is_none() || assertions.address_symbol.is_none(),
+            "ExpectDwarf cannot combine `address` and `address-symbol`"
         );
         Ok(Self {
             name: name.to_owned(),
@@ -3681,6 +3780,13 @@ fn process_directive(
                 arg.trim()
                     .parse()
                     .with_context(|| format!("Invalid ExpectDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectTagCount" => {
+            config.assertions.expected_tag_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectTagCount: `{arg}`"))?,
             );
         }
         "ExpectDataSegmentName" => {
@@ -4653,6 +4759,9 @@ impl LinkOutput {
 
         let mut command = if let Some(arch) = cross_arch {
             let mut c = Command::new(format!("qemu-{arch}"));
+            if let Some(cpu) = arch.qemu_cpu() {
+                c.arg("-cpu").arg(cpu);
+            }
             c.arg("-L");
             c.arg(arch.get_cross_sysroot_path());
 
@@ -6933,6 +7042,73 @@ fn get_script(inputs: &[LinkerInput]) -> Option<(PathBuf, &[LinkerInput])> {
 }
 
 impl Assertions {
+    fn verify_dwarf_values(&self, obj: &object::File, path: &Path, linker_name: &str) -> Result {
+        if self.expected_dwarf_values.is_empty() {
+            return Ok(());
+        }
+
+        let values = lookup_dwarf_values(obj, &self.expected_dwarf_values).with_context(|| {
+            format!(
+                "Error reading DWARF values in {linker_name} output ({})",
+                path.display()
+            )
+        })?;
+
+        for exp in &self.expected_dwarf_values {
+            let values = values[exp.name.as_str()].as_ref().with_context(|| {
+                format!(
+                    "Failed to find a DWARF DIE named `{}` in {linker_name} output ({})",
+                    exp.name,
+                    path.display()
+                )
+            })?;
+            let expected_address = if let Some(name) = &exp.assertions.address_symbol {
+                Some(
+                    obj.symbols()
+                        .find(|symbol| symbol.name().ok() == Some(name.as_str()))
+                        .with_context(|| format!("Missing DWARF comparison symbol `{name}`"))?
+                        .address(),
+                )
+            } else {
+                exp.assertions.address
+            };
+            if let Some(expected_address) = expected_address {
+                let actual = values.address.with_context(|| {
+                    format!(
+                        "DWARF DIE `{}` has no address in {linker_name} output ({})",
+                        exp.name,
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_address,
+                    "Expected DWARF address 0x{expected_address:x} for `{}` in {linker_name} \
+                     output ({}), found 0x{actual:x}",
+                    exp.name,
+                    path.display()
+                );
+            }
+            if let Some(expected_global) = exp.assertions.frame_base_global {
+                let actual = values.frame_base_global.with_context(|| {
+                    format!(
+                        "DWARF subprogram `{}` has no frame-base global in {linker_name} output \
+                         ({})",
+                        exp.name,
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    actual == expected_global,
+                    "Expected DWARF frame-base global {expected_global} for `{}` in {linker_name} \
+                     output ({}), found {actual}",
+                    exp.name,
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, link_output: &LinkOutput) -> Result {
         // If the output file doesn't exist and we have no assertions, then skip parsing the output
         // file. This allows tests like the one that writes to /dev/null to succeed, while still
@@ -6991,6 +7167,7 @@ impl Assertions {
             return self.check_macho_path(&obj, &bytes, linker_used);
         }
 
+        self.verify_dwarf_values(&obj, path, linker_used.name())?;
         self.verify_file_kind(&obj)?;
         verify_symbol_assertions(&obj, &self.expected_symtab_entries, obj.symbols(), "symtab")?;
         verify_symbol_assertions(
@@ -7124,6 +7301,7 @@ impl Assertions {
             expected_table_maximum: self.expected_table_maximum,
             expected_module_name: self.expected_module_name.clone(),
             expected_data_segment_count: self.expected_data_segment_count,
+            expected_tag_count: self.expected_tag_count,
             expected_data_segment_names: self.expected_data_segment_names.clone(),
             expected_section_bytes: self.expected_section_bytes.clone(),
             expected_dwarf_values: self.expected_dwarf_values.clone(),
@@ -7165,9 +7343,10 @@ impl Assertions {
         info.ensure_table(self.expected_table_maximum, linker_name)?;
         info.ensure_module_name(self.expected_module_name.as_ref(), linker_name)?;
         info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
+        info.ensure_tag_count(self.expected_tag_count, linker_name)?;
         info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
-        info.ensure_dwarf_values(&self.expected_dwarf_values, linker_name)?;
         let obj = object::File::parse(info.bytes.as_slice()).context("Failed to parse Wasm")?;
+        self.verify_dwarf_values(&obj, path, linker_name)?;
         self.verify_section_bytes(&obj)?;
         self.verify_strings(&info.bytes)?;
         Ok(())
@@ -7422,7 +7601,15 @@ impl Assertions {
             };
             let mut actual = Vec::new();
             let mut found = false;
-            for (offset, reloc) in section.relocations() {
+            let is_dyn_reloc_section =
+                matches!(expected.section_name.as_str(), ".rel.dyn" | ".rela.dyn");
+            let relocs: Box<dyn Iterator<Item = (u64, object::Relocation)>> =
+                if is_dyn_reloc_section {
+                    Box::new(obj.dynamic_relocations().into_iter().flatten())
+                } else {
+                    Box::new(section.relocations())
+                };
+            for (offset, reloc) in relocs {
                 let target_name = match reloc.target() {
                     object::RelocationTarget::Symbol(sym_idx) => {
                         let symbol = obj.symbol_by_index(sym_idx)?;
@@ -7437,6 +7624,7 @@ impl Assertions {
                             symbol.name()?
                         }
                     }
+                    object::RelocationTarget::Absolute => "",
                     _ => continue,
                 };
 
@@ -9758,14 +9946,37 @@ where
             );
         }
 
+        if let Some(expected_is_common) = exp.assertions.is_common {
+            let section = sym.section();
+            let is_common = section == object::SymbolSection::Common;
+
+            ensure!(
+                is_common == expected_is_common,
+                "Expected symbol `{}` to have is_common={expected_is_common}, \
+                 but it was {section:?}",
+                exp.name
+            );
+        }
+
         if let Some(expected_alignment) = exp.assertions.alignment {
-            let addr = address;
-            if !addr.is_multiple_of(expected_alignment) {
-                bail!(
-                    "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
-                     but its address was {addr:#x}",
-                    exp.name
-                );
+            if sym.section() == object::SymbolSection::Common {
+                let actual_alignment = common_symbol_alignment(obj, &sym)?;
+                if actual_alignment != expected_alignment {
+                    bail!(
+                        "Expected COMMON symbol `{}` to have alignment {expected_alignment:#x}, \
+                         but its alignment was {actual_alignment:#x}",
+                        exp.name
+                    );
+                }
+            } else {
+                let addr = address;
+                if !addr.is_multiple_of(expected_alignment) {
+                    bail!(
+                        "Expected symbol `{}` to have address aligned to {expected_alignment:#x}, \
+                         but its address was {addr:#x}",
+                        exp.name
+                    );
+                }
             }
         }
 
@@ -9891,6 +10102,27 @@ fn symbol_address<'data>(
                 .get(LittleEndian),
         ),
         _ => sym.address(),
+    })
+}
+
+/// ELF stores a COMMON symbol's alignment as its value, which `object` doesn't expose.
+fn common_symbol_alignment<'data>(
+    obj: &object::File,
+    sym: &impl object::ObjectSymbol<'data>,
+) -> Result<u64> {
+    use object::read::elf::Sym as _;
+
+    Ok(match obj {
+        object::File::Elf32(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian())
+            .into(),
+        object::File::Elf64(elf) => elf
+            .symbol_by_index(sym.index())?
+            .elf_symbol()
+            .st_value(elf.endian()),
+        _ => bail!("Checking the alignment of a COMMON symbol is only supported for ELF"),
     })
 }
 
@@ -11631,11 +11863,27 @@ fn verify_platform_requirements(
             .iter()
             .filter(|linker| !linker.is_wild() && config.is_linker_enabled(linker))
         {
-            verify_command_success(
-                Command::new(linker.path(cross_arch))
-                    .arg("-v")
-                    .args(&config.requires_linker_flags),
-            )?;
+            let mut command = Command::new(linker.path(cross_arch));
+            let input;
+
+            if linker.is_bfd() {
+                // With just -v, BFD can exit before checking -z options. Link an empty script
+                // and specify an entry point to avoid a warning about a missing _start.
+                input = tempfile::NamedTempFile::new()?;
+                command
+                    .args(["-e", "0", "-o", "/dev/null"])
+                    .arg(input.path());
+            } else {
+                command.arg("-v");
+            }
+
+            let output = verify_command_success(command.args(&config.requires_linker_flags))?;
+
+            ensure!(
+                output.stderr.is_empty(),
+                "Unexpected diagnostics from {command:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
         }
     }
 
@@ -11742,7 +11990,7 @@ fn verify_linker_plugin_requirements(
     Ok(())
 }
 
-fn verify_command_success(command: &mut Command) -> Result {
+fn verify_command_success(command: &mut Command) -> Result<std::process::Output> {
     let output = command
         .stdin(Stdio::null())
         .output()
@@ -11755,7 +12003,7 @@ fn verify_command_success(command: &mut Command) -> Result {
         );
     }
 
-    Ok(())
+    Ok(output)
 }
 
 fn full_test_platform_required() -> bool {

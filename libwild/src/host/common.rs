@@ -6,7 +6,7 @@ use crate::args::CounterKind;
 use crate::bail;
 use crate::error::Context as _;
 use crate::error::Result;
-use crate::host::fs::FilesystemKind;
+use crate::host::fs::FilesystemInfo;
 use crate::host::process::LinkerFork;
 use std::fs::File;
 use std::path::Path;
@@ -39,8 +39,11 @@ pub(crate) fn map_input(file: &File, path: &Path, prepopulate: bool) -> Result<m
 }
 
 /// `preallocate` for hosts without `fallocate`.
-pub(crate) fn preallocate_unsupported(_file: &File, _size: u64) -> Result {
-    bail!("fallocate is only supported on Linux")
+pub(crate) fn preallocate_unsupported(_file: &File, _size: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "fallocate is only supported on Linux",
+    ))
 }
 
 /// `advise_huge_pages` for hosts without `MADV_HUGEPAGE`.
@@ -51,8 +54,8 @@ pub(crate) fn advise_huge_pages_unsupported(_mmap: &memmap2::MmapMut) -> Result 
 /// `invalidate_mapped_output` for hosts with nothing to invalidate.
 pub(crate) fn invalidate_mapped_output_noop(_mmap: &mut memmap2::MmapMut, _len: usize) {}
 
-/// `filesystem_kind` for hosts where detection wouldn't change the output defaults.
-pub(crate) fn filesystem_kind_unknown(_file: &File) -> Option<FilesystemKind> {
+/// `filesystem_info` for hosts where detection wouldn't change the output defaults.
+pub(crate) fn filesystem_info_unknown(_file: &File) -> Option<FilesystemInfo> {
     None
 }
 

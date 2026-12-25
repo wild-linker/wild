@@ -1,9 +1,9 @@
 use crate::bit_misc::BitExtraction;
 use crate::bit_misc::BitRange;
+use anyhow::Context as _;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fmt;
-use std::io::Cursor;
 
 macro_rules! const_or_literal {
     ($name:ident $prefix:ident $const:ident = $value:expr) => {
@@ -271,8 +271,12 @@ pub mod secnames {
     pub const RELA_SECTION_NAME: &[u8] = RELA_SECTION_NAME_STR.as_bytes();
     pub const CREL_SECTION_NAME_STR: &str = ".crel";
     pub const CREL_SECTION_NAME: &[u8] = CREL_SECTION_NAME_STR.as_bytes();
+    pub const REL_SECTION_NAME_STR: &str = ".rel";
+    pub const REL_SECTION_NAME: &[u8] = REL_SECTION_NAME_STR.as_bytes();
     pub const RELA_PLT_SECTION_NAME_STR: &str = ".rela.plt";
     pub const RELA_PLT_SECTION_NAME: &[u8] = RELA_PLT_SECTION_NAME_STR.as_bytes();
+    pub const REL_PLT_SECTION_NAME_STR: &str = ".rel.plt";
+    pub const REL_PLT_SECTION_NAME: &[u8] = REL_PLT_SECTION_NAME_STR.as_bytes();
     pub const COMMENT_SECTION_NAME_STR: &str = ".comment";
     pub const COMMENT_SECTION_NAME: &[u8] = COMMENT_SECTION_NAME_STR.as_bytes();
     pub const DYNAMIC_SECTION_NAME_STR: &str = ".dynamic";
@@ -283,6 +287,8 @@ pub mod secnames {
     pub const DYNSTR_SECTION_NAME: &[u8] = DYNSTR_SECTION_NAME_STR.as_bytes();
     pub const RELA_DYN_SECTION_NAME_STR: &str = ".rela.dyn";
     pub const RELA_DYN_SECTION_NAME: &[u8] = RELA_DYN_SECTION_NAME_STR.as_bytes();
+    pub const REL_DYN_SECTION_NAME_STR: &str = ".rel.dyn";
+    pub const REL_DYN_SECTION_NAME: &[u8] = REL_DYN_SECTION_NAME_STR.as_bytes();
     pub const RELR_DYN_SECTION_NAME_STR: &str = ".relr.dyn";
     pub const RELR_DYN_SECTION_NAME: &[u8] = RELR_DYN_SECTION_NAME_STR.as_bytes();
     pub const GCC_EXCEPT_TABLE_SECTION_NAME_STR: &str = ".gcc_except_table";
@@ -814,13 +820,21 @@ impl DynamicRelocationKind {
     }
 
     #[must_use]
-    pub fn from_i386_r_type(_r_type: object::elf::RelocationType) -> Option<Self> {
-        None
+    pub fn from_i386_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
+        let kind = match r_type {
+            object::elf::R_386_RELATIVE => DynamicRelocationKind::Relative,
+            _ => return None,
+        };
+
+        Some(kind)
     }
 
     #[must_use]
     pub fn i386_r_type(self) -> object::elf::RelocationType {
-        todo!()
+        match self {
+            DynamicRelocationKind::Relative => object::elf::R_386_RELATIVE,
+            _ => todo!(),
+        }
     }
 }
 
@@ -900,6 +914,10 @@ pub enum Ppc64Instruction {
     Branch14,
     /// I-form branch (`b`/`bl`): 24-bit displacement field in instruction bits [25:2].
     Branch24,
+    /// Prefixed instruction (Power ISA 3.1, e.g. `pla`, `pld`): an 8-byte instruction with a
+    /// 34-bit field. The high 18 bits are in bits [17:0] of the prefix word and the low 16 bits
+    /// are in bits [15:0] of the suffix word.
+    Prefixed34,
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -912,8 +930,8 @@ pub enum RelocationInstruction {
 
 impl RelocationInstruction {
     #[must_use]
-    pub fn bit_mask(&self, range: BitRange) -> [u8; 4] {
-        let mut mask = [0; 4];
+    pub fn bit_mask(&self, range: BitRange) -> Vec<u8> {
+        let mut mask = vec![0; self.write_windows_size()];
 
         // To figure out which bits are part of the relocation, we write a value with
         // all ones into a buffer that initially contains zeros.
@@ -956,6 +974,7 @@ impl RelocationInstruction {
     pub fn min_write_len(self) -> usize {
         match self {
             Self::AArch64(..) => 4,
+            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
             Self::RiscV(..) | Self::LoongArch64(..) | Self::Ppc64(..) => 0,
         }
     }
@@ -967,6 +986,7 @@ impl RelocationInstruction {
             Self::AArch64(..) => 4,
             Self::RiscV(..) => 4,
             Self::LoongArch64(..) => 4,
+            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
             Self::Ppc64(..) => 4,
         }
     }
@@ -1226,13 +1246,21 @@ impl RelocationKindInfo {
             RelocationKind::PairSubtractionULEB128RiscV
                 | RelocationKind::PairSubtractionULEB128LoongArch
         ) {
-            let mut writer = Cursor::new([0u8; u64::BITS.div_ceil(7) as usize]);
-            let n = leb128::write::unsigned(&mut writer, value).expect("Must fit into the buffer");
+            let last = output
+                .iter()
+                .position(|byte| byte & 0x80 == 0)
+                .context("Unterminated ULEB128 at relocation")?;
+            let mut remaining = value;
+            for byte in &mut output[..last] {
+                *byte = (remaining as u8) | 0x80;
+                remaining >>= 7;
+            }
             anyhow::ensure!(
-                output.len() >= n,
-                "cannot write encoded ULEB128 value of {n} bytes"
+                remaining < 0x80,
+                "ULEB128 value {value:#x} does not fit in the {} reserved bytes",
+                last + 1
             );
-            output[..n].copy_from_slice(&writer.into_inner()[..n]);
+            output[last] = remaining as u8;
         } else {
             match self.size {
                 RelocationSize::ByteSize(byte_size) => {
@@ -1283,8 +1311,11 @@ impl RelocationKindInfo {
             anyhow::bail!("Unexpected size for the addition/subtraction relocation");
         };
         let rel_size = usize::from(rel_size);
-        read_data[..rel_size]
-            .copy_from_slice(&content[offset_in_section..offset_in_section + rel_size]);
+        let field = offset_in_section
+            .checked_add(rel_size)
+            .and_then(|end| content.get(offset_in_section..end))
+            .context("Relocation outside of bounds of section")?;
+        read_data[..rel_size].copy_from_slice(field);
         let current_value = u64::from_le_bytes(read_data);
 
         match self.kind {

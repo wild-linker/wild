@@ -548,6 +548,7 @@ fn resolve_sections<'data, P: Platform>(
                             let (sections, part_ids) = resolve_sections_for_object(
                                 &mut *obj,
                                 symbol_db.args,
+                                symbol_db.incremental,
                                 allocator,
                                 &loaded_metrics,
                                 layout_rules,
@@ -759,6 +760,12 @@ pub(crate) struct NotLoaded {
     pub(crate) section_id_range: SectionIdRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcfLeader {
+    pub(crate) file_id: FileId,
+    pub(crate) section_index: InputSectionIndex,
+}
+
 /// A section, but where we may or may not yet have decided to load it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SectionSlot {
@@ -773,6 +780,9 @@ pub(crate) enum SectionSlot {
 
     /// We've already loaded the section.
     Loaded(crate::layout::Section),
+
+    /// Folded into an identical leader section by ICF.
+    IcfFolded(IcfLeader),
 
     /// As for `Loaded`, but responsibility for allocating and writing the section is held by the
     /// epilogue due to being part of a sorted section.
@@ -793,6 +803,7 @@ pub(crate) enum SectionSlot {
     // Debug info in a group containing allocatable sections follows the group's liveness.
     UnloadedDebugInfo {
         must_load: bool,
+        needs_sorting: bool,
     },
 
     // Loaded section with debug info content.
@@ -956,7 +967,7 @@ fn assign_section_ids<'data, P: Platform>(
                     let Ok(input_header) = s.common.object.section(custom.index.into()) else {
                         continue;
                     };
-                    if args.emit_relocs() && input_header.is_rela() {
+                    if args.emit_relocs() && (input_header.is_rela() || input_header.is_rel()) {
                         let Some(target_sec_idx) = input_header.relocation_target() else {
                             obj_part_ids[custom.index.as_usize()] = part_id::UNMAPPED;
                             continue;
@@ -980,9 +991,14 @@ fn assign_section_ids<'data, P: Platform>(
                             continue;
                         };
 
+                        let prefix: &[u8] = if input_header.is_rel() {
+                            b".rel"
+                        } else {
+                            b".rela"
+                        };
                         let mut full_name =
-                            Vec::with_capacity(5 + primary_target_name.bytes().len());
-                        full_name.extend_from_slice(b".rela");
+                            Vec::with_capacity(prefix.len() + primary_target_name.bytes().len());
+                        full_name.extend_from_slice(prefix);
                         full_name.extend_from_slice(primary_target_name.bytes());
                         let name_bytes: &'data [u8] = allocator.alloc_slice_copy(&full_name);
 
@@ -1014,6 +1030,13 @@ fn assign_section_ids<'data, P: Platform>(
 
                 apply_init_fini_secondaries(
                     &s.init_fini_sections,
+                    s.sections.as_slice(),
+                    obj_part_ids,
+                    output_sections,
+                );
+
+                P::apply_special_section_secondaries(
+                    &s.format_specific,
                     s.sections.as_slice(),
                     obj_part_ids,
                     output_sections,
@@ -1689,6 +1712,7 @@ impl<'data, P: Platform> ResolvedDynamic<'data, P> {
 fn resolve_sections_for_object<'data, P: Platform>(
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1732,6 +1756,7 @@ fn resolve_sections_for_object<'data, P: Platform>(
             input_section,
             obj,
             args,
+            incremental,
             allocator,
             loaded_metrics,
             layout_rules,
@@ -1755,6 +1780,7 @@ fn resolve_section<'data, P: Platform>(
     input_section: &'data P::SectionHeader,
     obj: &mut ResolvedObject<'data, P>,
     args: &P::Args,
+    incremental: bool,
     allocator: &bumpalo_herd::Member<'data>,
     loaded_metrics: &LoadedMetrics,
     layout_rules: &LayoutRules,
@@ -1771,40 +1797,30 @@ fn resolve_section<'data, P: Platform>(
 
     let raw_alignment = obj.common.object.section_alignment(input_section)?;
     let alignment = Alignment::new(raw_alignment.max(1))?;
-    let should_merge_sections = part_id::should_merge_sections(input_section, raw_alignment, args);
+    let should_merge_sections =
+        !incremental && part_id::should_merge_sections(input_section, raw_alignment, args);
 
     let mut unloaded_section;
     let mut is_debug_info = false;
     let mut must_load = input_section.should_retain() || input_section.is_note();
     let part_id: PartId;
 
-    let file_name = if let Some(entry) = &obj.common.input.entry {
-        // For archive members, match against the member name (e.g., "app.o"),
-        // not the archive filename (e.g., "libfoo.a").
-        Some(entry.identifier.as_slice())
-    } else {
-        obj.common
-            .input
-            .file
-            .filename
-            .file_name()
-            .map(|n| n.as_encoded_bytes())
-    };
+    let file = Some(&obj.common.input);
 
     let rule_outcome = if args.should_output_partial_object() {
         P::lookup_for_partial_link(section_name, input_section, args)
     } else if args.emit_relocs() && input_section.is_crel() {
         bail!("CREL with --emit-relocs isn't yet supported: {obj}");
-    } else if args.emit_relocs() && input_section.is_rela() {
+    } else if args.emit_relocs() && (input_section.is_rela() || input_section.is_rel()) {
         SectionRuleOutcome::Custom
     } else {
         layout_rules
             .section_rules
-            .lookup::<P>(section_name, file_name, input_section)
+            .lookup::<P>(section_name, file, input_section)
     };
 
     if args.orphan_handling() != OrphanHandling::Place
-        && layout_rules.is_orphan::<P>(section_name, file_name, input_section)
+        && layout_rules.is_orphan::<P>(section_name, file, input_section)
         && check_orphan_placement::<P>(args, &obj.common.input, section_name)
             .map_err(|e| error_builder.lock().unwrap().add_error(e))
             .is_ok_and(|is_discarded| is_discarded)
@@ -1813,15 +1829,37 @@ fn resolve_section<'data, P: Platform>(
     }
 
     match rule_outcome {
-        SectionRuleOutcome::Section(output_info) => {
+        outcome @ (SectionRuleOutcome::Section(output_info)
+        | SectionRuleOutcome::SectionNonAlloc(output_info)
+        | SectionRuleOutcome::SectionDebug(output_info)) => {
+            if matches!(outcome, SectionRuleOutcome::SectionDebug(_)) && args.should_strip_debug() {
+                return Ok((SectionSlot::Discard, crate::part_id::UNMAPPED));
+            }
+
             part_id = output_info.section_id.part_id::<P>(alignment);
 
             must_load |= output_info.must_keep;
+
+            is_debug_info = match outcome {
+                SectionRuleOutcome::SectionDebug(_) => true,
+                SectionRuleOutcome::SectionNonAlloc(_) => !must_load && args.should_gc_sections(),
+                _ => false,
+            };
 
             unloaded_section = UnloadedSection::new();
             unloaded_section.needs_sorting = Some(output_info.section_id)
                 != P::PARTIAL_SINGLETONS_ID
                 && (output_info.sorted || args.sort_sections_by_name());
+
+            if P::is_special_section(section_name) {
+                P::record_special_section(
+                    &mut obj.format_specific,
+                    input_section_index.into(),
+                    section_name,
+                    output_info.section_id,
+                    alignment,
+                );
+            }
         }
         SectionRuleOutcome::SortedSection(output_info) => {
             part_id = output_info.section_id.part_id::<P>(alignment);
@@ -1959,7 +1997,10 @@ fn resolve_section<'data, P: Platform>(
                         .is_alloc()
                 })
             });
-        SectionSlot::UnloadedDebugInfo { must_load }
+        SectionSlot::UnloadedDebugInfo {
+            must_load,
+            needs_sorting: unloaded_section.needs_sorting,
+        }
     } else if must_load {
         SectionSlot::MustLoad(unloaded_section)
     } else {

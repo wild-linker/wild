@@ -100,6 +100,7 @@ pub(crate) struct OutputSections<'data, P: Platform> {
     /// The base address for our output binary.
     pub(crate) base_address: Expression<'data>,
     pub(crate) has_custom_base_address: bool,
+    pub(crate) has_section_table: bool,
     pub(crate) section_infos: OutputSectionMap<SectionOutputInfo<'data, P>>,
 
     // TODO: Consider moving this to Layout. We can't populate this until we know which output
@@ -111,6 +112,7 @@ pub(crate) struct OutputSections<'data, P: Platform> {
     custom_by_identity: HashMap<SectionIdentity<'data, P>, OutputSectionId>,
 
     init_fini_by_priority: HashMap<(OutputSectionId, u32), OutputSectionId>,
+    pub(crate) special_by_priority: HashMap<(OutputSectionId, u32), OutputSectionId>,
 
     rosegment: bool,
 
@@ -290,11 +292,13 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         let mut keyed: Vec<(u32, OutputSectionId)> = secondaries
             .iter()
             .map(|&sid| {
-                // default: put non-initfini after all initfini, and keep their relative order
+                // default: put non-ordered sections after ordered ones, and keep their relative
+                // order
                 let key_pri = match self.output_sections.secondary_order(sid) {
-                    Some(crate::output_section_id::SecondaryOrder::InitFini { priority }) => {
-                        priority
-                    }
+                    Some(
+                        SecondaryOrder::InitFini { priority }
+                        | SecondaryOrder::Special { priority },
+                    ) => priority,
                     None => u32::MAX,
                 };
                 (key_pri, sid)
@@ -783,9 +787,10 @@ impl Debug for SectionName<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecondaryOrder {
     InitFini { priority: u32 },
+    Special { priority: u32 },
 }
 
 impl<'data, P: Platform> OutputSections<'data, P> {
@@ -993,9 +998,11 @@ impl<'data, P: Platform> OutputSections<'data, P> {
             section_infos: OutputSectionMap::from_values(section_infos),
             base_address,
             has_custom_base_address: false,
+            has_section_table: false,
             custom_by_identity: HashMap::new(),
             output_section_indexes: Default::default(),
             init_fini_by_priority: HashMap::new(),
+            special_by_priority: HashMap::new(),
             rosegment: true,
             output_kind,
         }
@@ -1042,16 +1049,10 @@ impl<'data, P: Platform> OutputSections<'data, P> {
     ) -> Result<(OutputOrder<'data>, ProgramSegments<P::ProgramSegmentDef>)> {
         verbose_timing_phase!("Compute output order");
 
-        let mut has_custom_phdrs = false;
-        let mut has_section_table = false;
-        for script in linker_scripts {
-            has_custom_phdrs |= !script.parsed.program_headers.is_empty();
-            has_section_table |= !script.parsed.ordered_sections.is_empty();
-            if has_custom_phdrs && has_section_table {
-                break;
-            }
-        }
-        let has_custom_layout = has_custom_phdrs || has_section_table;
+        let has_custom_phdrs = linker_scripts
+            .iter()
+            .any(|script| !script.parsed.program_headers.is_empty());
+        let has_custom_layout = has_custom_phdrs || self.has_section_table;
 
         let mut custom = CustomSectionIds::default();
 
@@ -1125,7 +1126,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
                 linker_scripts,
                 location_counters,
             )
-        } else if has_section_table {
+        } else if self.has_section_table {
             P::build_output_order_with_section_table(
                 &custom,
                 output_kind,

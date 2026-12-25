@@ -884,9 +884,7 @@ fn write_prelude<A: Arch<Platform = Coff>>(
         from_bytes_mut(buffers.get_mut(part_id::NT_HEADER))
             .map_err(|_| insufficient_allocation("NT header"))?;
     populate_nt_header::<A>(layout, &prelude.header_info, nt_header)?;
-    // TODO: `object` doesn't include this in `coff::NtHeader`, so just wipe remaining bytes for
-    // now.
-    data_directory_bytes.fill(0);
+    write_data_directory(layout, data_directory_bytes)?;
 
     write_section_headers(table_writer, layout)?;
 
@@ -1182,13 +1180,64 @@ fn populate_nt_header<A: Arch<Platform = Coff>>(
 
 fn write_epilogue<A: Arch<Platform = Coff>>(
     _epilogue: &EpilogueLayout<Coff>,
-    _buffers: &mut OutputSectionPartMap<&mut [u8]>,
+    buffers: &mut OutputSectionPartMap<&mut [u8]>,
     _table_writer: &mut TableWriter<'_, '_>,
-    _layout: &CoffLayout<'_>,
-    _trace: &TraceOutput,
+    layout: &CoffLayout<'_>,
+    trace: &TraceOutput,
 ) -> Result {
     verbose_timing_phase!("Write epilogue");
 
+    for idata_section in &layout.format_specific.idata_sections {
+        let FileLayout::Object(object) = layout.file_layout(idata_section.file_id) else {
+            unreachable!();
+        };
+
+        if let SectionSlot::Sorted(sec) = &object.sections[idata_section.section_index.as_usize()] {
+            write_object_section::<A>(
+                object,
+                layout,
+                sec.section,
+                idata_section.section_index.into(),
+                buffers,
+                trace,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_data_directory(layout: &CoffLayout, bytes: &mut [u8]) -> Result {
+    let data_directory: &mut [object::pe::ImageDataDirectory] = slice_from_all_bytes_mut(bytes);
+    for (i, entry) in data_directory.iter_mut().enumerate() {
+        let (mut address, mut size) = (0, 0);
+        if i == object::pe::IMAGE_DIRECTORY_ENTRY_IMPORT {
+            if let Some(section) = coff::find_special_secondary(
+                &layout.output_sections,
+                output_section_id::IDATA,
+                coff::IdataSubsection::ImportDirectoryTable.subsection_index(),
+            )
+            .map(|id| layout.section_layouts.get(id))
+            {
+                address = u64::from(va_to_rva(section.mem_offset, layout));
+                size = section.mem_size;
+            }
+        } else if i == object::pe::IMAGE_DIRECTORY_ENTRY_IAT
+            && let Some(section) = coff::find_special_secondary(
+                &layout.output_sections,
+                output_section_id::IDATA,
+                coff::IdataSubsection::ImportAddressTable.subsection_index(),
+            )
+            .map(|id| layout.section_layouts.get(id))
+        {
+            address = u64::from(va_to_rva(section.mem_offset, layout));
+            size = section.mem_size;
+        }
+        entry
+            .virtual_address
+            .set(LittleEndian, u32::try_from(address)?);
+        entry.size.set(LittleEndian, u32::try_from(size)?);
+    }
     Ok(())
 }
 

@@ -59,8 +59,7 @@ impl RelaxationKind {
             RelaxationKind::NoOp => {}
             RelaxationKind::ReplaceWithNop => {
                 section_bytes[offset..offset + 4].copy_from_slice(&[
-                    0x01, 0x0, // nop
-                    0x01, 0x0, // nop
+                    0x13, 0x0, 0x0, 0x0, // nop
                 ]);
             }
             RelaxationKind::CallToJal => {
@@ -101,10 +100,14 @@ impl RelaxationKind {
     /// Returns true if the HI20 value is zero, meaning the `lui` instruction can be deleted
     /// entirely and the following LO12 instruction's rs1 changed to x0.
     #[must_use]
-    pub fn hi20_is_zero(value: u64) -> bool {
+    pub fn hi20_is_zero(value: u64, address_size: u64) -> bool {
         let hi20 = value.wrapping_add(0x800) >> 12;
 
-        (hi20 & 0xf_ffff) == 0
+        if address_size == 4 {
+            (hi20 & 0xf_ffff) == 0
+        } else {
+            hi20 == 0
+        }
     }
 
     /// Returns true if the HI20 value (i.e. `(value + 0x800) >> 12`) fits in the

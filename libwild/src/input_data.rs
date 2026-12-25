@@ -24,7 +24,9 @@ use crate::macho_stub_library::parse_defined_library;
 use crate::parsing::ParsedInputObject;
 use crate::platform;
 use crate::platform::Args;
+use crate::platform::ObjectFile as _;
 use crate::platform::Platform;
+use crate::platform::Symbol as _;
 use crate::timing_phase;
 use crate::verbose_timing_phase;
 use bumpalo_herd::Herd;
@@ -68,6 +70,8 @@ pub(crate) struct FileLoader<'data, F: FileSystem> {
     pub(crate) resolved_lib_search_path: Vec<Box<Path>>,
 
     inputs_arena: &'data Arena<InputFile<F::Input>>,
+
+    script_paths: &'data Arena<PathBuf>,
 
     // File system used for reading and writing of the data.
     file_system: Arc<F>,
@@ -118,6 +122,9 @@ pub(crate) struct InputFile<D: InputFileData> {
     /// The filename prior to path search and virtual-root mapping.
     original_filename: PathBuf,
 
+    /// The path found by library search, retained for linker-script matching.
+    searched_filename: Option<PathBuf>,
+
     pub(crate) modifiers: Modifiers,
 
     data: InputStorage<D>,
@@ -136,6 +143,8 @@ enum InputStorage<D: InputFileData> {
 pub(crate) struct InputFileRef<'data> {
     pub(crate) filename: &'data Path,
     original_filename: &'data Path,
+    pub(crate) script_filename: &'data Path,
+    pub(crate) thin_archive_filename: Option<&'data Path>,
     pub(crate) modifiers: Modifiers,
 }
 
@@ -145,6 +154,8 @@ impl InputFileRef<'_> {
         Self {
             filename: Path::new(""),
             original_filename: Path::new(""),
+            script_filename: Path::new(""),
+            thin_archive_filename: None,
             modifiers: Modifiers::default(),
         }
     }
@@ -154,6 +165,7 @@ impl<I: InputFileData> InputFile<I> {
     pub(crate) fn replacement(filename: PathBuf, data: I, modifiers: Modifiers) -> Self {
         Self {
             original_filename: filename.clone(),
+            searched_filename: None,
             filename,
             modifiers,
             data: InputStorage::File(data),
@@ -186,10 +198,18 @@ impl<I: InputFileData> InputFile<I> {
         }
     }
 
+    fn script_filename(&self) -> &Path {
+        self.searched_filename
+            .as_deref()
+            .unwrap_or(&self.original_filename)
+    }
+
     fn as_ref(&self) -> InputFileRef<'_> {
         InputFileRef {
             filename: &self.filename,
             original_filename: &self.original_filename,
+            script_filename: self.script_filename(),
+            thin_archive_filename: None,
             modifiers: self.modifiers,
         }
     }
@@ -212,6 +232,10 @@ struct InputPath {
     /// The file as specified on the command line. In the case of an argument like -lfoo, this will
     /// be "libfoo.so".
     original: PathBuf,
+
+    /// The path we found by searching. For files next to a linker script, we leave this
+    /// unset and work out the path later, once we know which path to use for the script.
+    searched: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -257,10 +281,16 @@ struct LoadedFile<'data, P: Platform, I: InputFileData> {
 enum LoadedFileState<'data, P: Platform, I: InputFileData> {
     Loaded(&'data InputFile<I>, InputRecord<'data, P>),
     Archive(&'data InputFile<I>, Vec<InputRecord<'data, P>>),
-    ThinArchive(Vec<&'data InputFile<I>>, Vec<InputRecord<'data, P>>),
+    ThinArchive(Vec<ThinMember<'data, P, I>>),
     LinkerScript(&'data InputFile<I>, LoadedLinkerScriptState<'data>),
     StubLibrary(&'data InputFile<I>, DefinedStubLibrary<'data>),
     Error(Error),
+}
+
+struct ThinMember<'data, P: Platform, I: InputFileData> {
+    file: &'data InputFile<I>,
+    name: archive::Identifier<'data>,
+    record: InputRecord<'data, P>,
 }
 
 enum InputRecord<'data, P: Platform> {
@@ -275,12 +305,22 @@ struct UnclaimedLtoInput<'data> {
 }
 
 struct LoadedLinkerScriptState<'data> {
-    /// The indexes of the files requested by the linker script. Some of these indexes may turn out
-    /// to have been claimed earlier in the command-line, so we'll only load those that haven't.
-    file_indexes: Vec<FileLoadIndex>,
-
-    /// The parsed linker script.
+    inputs: Vec<ScriptInput>,
     script: InputLinkerScript<'data>,
+}
+
+struct ScriptInput {
+    index: FileLoadIndex,
+
+    // A script and the command line can use different paths for the same file.
+    // EXCLUDE_FILE uses whichever path comes first in input order. Since we load files
+    // in parallel, we can't just use the path we opened the file with.
+    path: ScriptPath,
+}
+
+enum ScriptPath {
+    RelativeToScript(PathBuf),
+    Resolved(PathBuf),
 }
 
 /// A temporary ID for files that we loaded. Files specified on the command-line will have
@@ -304,6 +344,8 @@ struct OpenFileRequest {
 
 struct LoadedLinkerScript<'data> {
     script: InputLinkerScript<'data>,
+    /// Physical directory of the script, already resolved through `--chroot`.
+    directory: PathBuf,
     extra_inputs: Vec<Input>,
 }
 
@@ -326,9 +368,9 @@ impl<'data> AuxiliaryFiles<'data> {
             if file_system.file_type(&resolved).is_ok() {
                 resolved.into_owned()
             } else if let Some(found) =
-                search_for_file(file_system, args.common(), lib_search_path, None, path)
+                search_for_file(file_system, args.common(), lib_search_path, path)
             {
-                found
+                found.physical
             } else {
                 resolved.into_owned()
             }
@@ -365,12 +407,14 @@ impl<'data> AuxiliaryFiles<'data> {
 impl<'data, F: FileSystem> FileLoader<'data, F> {
     pub(crate) fn new(
         inputs_arena: &'data Arena<InputFile<F::Input>>,
+        script_paths: &'data Arena<PathBuf>,
         file_system: Arc<F>,
     ) -> Self {
         Self {
             loaded_files: Vec::new(),
             inputs_replaced_by_output: Vec::new(),
             inputs_arena,
+            script_paths,
             file_system,
             has_dynamic: false,
             resolved_framework_search_path: Vec::new(),
@@ -408,6 +452,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
 
         let file = self.inputs_arena.alloc(InputFile {
             original_filename: path.clone(),
+            searched_filename: None,
             filename: path,
             modifiers: Modifiers::default(),
             data: InputStorage::Llvm(output),
@@ -463,7 +508,6 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                     .resolve_sysroot_path(path, self.logical_sysroot.as_deref())
                     .map(|path| Input {
                         spec: InputSpec::File(path),
-                        search_first: input.search_first.clone(),
                         modifiers: input.modifiers,
                     }),
                 _ => None,
@@ -473,6 +517,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 args.common(),
                 &self.resolved_lib_search_path,
                 &self.resolved_framework_search_path,
+                None,
                 self.file_system.as_ref(),
             )?;
             inputs_by_path
@@ -542,7 +587,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             *entry = Some(file.state);
         }
         let mut loaded = self.extract_all(&mut files_by_index, plugin)?;
-        self.include_synthetic_objects(args, &mut loaded, plugin, herd)?;
+        self.include_synthetic_objects(args, &mut loaded, herd, args.synthetic_objects(), false)?;
         Ok(loaded)
     }
 
@@ -611,28 +656,32 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         };
 
         for i in 0..files.len() {
-            self.extract_file(FileLoadIndex(i), files, &mut loaded, plugin)?;
+            self.extract_file(FileLoadIndex(i), None, files, &mut loaded, plugin)?;
         }
 
         Ok(loaded)
     }
 
-    fn include_synthetic_objects<P: Platform>(
+    pub(crate) fn include_synthetic_objects<P: Platform>(
         &mut self,
         args: &'data P::Args,
         loaded: &mut LoadedInputs<'data, P>,
-        plugin: &mut Option<LtoBackend<'data>>,
         herd: &'data Herd,
-    ) -> Result {
+        objects: impl Iterator<Item = (&'data Path, &'data [u8])>,
+        archive_semantics: bool,
+    ) -> Result<Vec<&'data [u8]>> {
+        let mut hidden_names = Vec::new();
         let allocator = herd.get();
-        for (path, bytes) in args.synthetic_objects() {
+        for (path, bytes) in objects {
             let input_file = &*self.inputs_arena.alloc(InputFile {
                 filename: path.to_owned(),
                 original_filename: path.to_owned(),
+                searched_filename: None,
                 // Mark it as temporary so linker-diff doesn't try to parse the payload
                 // as an object file.
                 modifiers: Modifiers {
                     temporary: true,
+                    archive_semantics,
                     ..Default::default()
                 },
                 data: InputStorage::Empty,
@@ -650,24 +699,38 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 data: bytes,
                 modifiers: input_ref.file.modifiers,
             };
-            let record =
-                InputRecord::Object(ParsedInputObject::new(&input_bytes, args, &allocator));
-            loaded.add_record(record, plugin);
-            self.loaded_files.push(input_file);
+            let parsed = ParsedInputObject::<P>::new(&input_bytes, args, &allocator);
+            if !archive_semantics {
+                self.loaded_files.push(input_file);
+            } else if self.has_dynamic
+                && let Ok(obj) = &parsed
+            {
+                for sym in obj.object.symbols_iter() {
+                    if sym.is_hidden() && !sym.is_local() && !sym.is_undefined() {
+                        hidden_names.push(obj.object.symbol_name(sym)?);
+                    }
+                }
+            }
+            loaded.objects.push(parsed);
         }
-        Ok(())
+        Ok(hidden_names)
     }
 
     fn extract_file<P: Platform>(
         &mut self,
         index: FileLoadIndex,
+        script_path: Option<&'data Path>,
         files: &mut [Option<LoadedFileState<'data, P, F::Input>>],
         loaded: &mut LoadedInputs<'data, P>,
         plugin: &mut Option<LtoBackend<'data>>,
     ) -> Result {
         match core::mem::take(&mut files[index.0]) {
             None => {}
-            Some(LoadedFileState::Loaded(input_file, parse_result)) => {
+            Some(LoadedFileState::Loaded(input_file, mut parse_result)) => {
+                if let Some(path) = script_path {
+                    parse_result.set_script_path(path, None);
+                }
+
                 if parse_result.is_dynamic_object() {
                     self.has_dynamic = true;
                 }
@@ -675,22 +738,51 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 self.loaded_files.push(input_file);
             }
             Some(LoadedFileState::Archive(input_file, parsed_parts)) => {
-                loaded.add_records(parsed_parts, plugin);
+                for mut part in parsed_parts {
+                    if let Some(path) = script_path {
+                        part.set_script_path(path, None);
+                    }
+
+                    loaded.add_record(part, plugin);
+                }
+
                 self.loaded_files.push(input_file);
             }
-            Some(LoadedFileState::ThinArchive(mut input_files, parsed_parts)) => {
-                loaded.add_records(parsed_parts, plugin);
-                self.loaded_files.append(&mut input_files);
+            Some(LoadedFileState::ThinArchive(members)) => {
+                for mut member in members {
+                    if let Some(archive) = script_path {
+                        let path = self
+                            .script_paths
+                            .alloc(archive.parent().unwrap().join(member.name.as_path()));
+                        member.record.set_script_path(path, Some(archive));
+                    }
+
+                    loaded.add_record(member.record, plugin);
+                    self.loaded_files.push(member.file);
+                }
             }
             Some(LoadedFileState::LinkerScript(input_file, loaded_linker_script_state)) => {
                 self.loaded_files.push(input_file);
 
-                loaded
-                    .linker_scripts
-                    .push(loaded_linker_script_state.script);
+                let LoadedLinkerScriptState { mut script, inputs } = loaded_linker_script_state;
+                if let Some(path) = script_path {
+                    script.input_file.script_filename = path;
+                }
+                let dir = script.input_file.script_filename.parent().unwrap();
+                loaded.linker_scripts.push(script);
 
-                for i in loaded_linker_script_state.file_indexes {
-                    self.extract_file(i, files, loaded, plugin)?;
+                for input in inputs {
+                    if files[input.index.0].is_none() {
+                        continue;
+                    }
+
+                    let path = match input.path {
+                        ScriptPath::RelativeToScript(name) => dir.join(name),
+                        ScriptPath::Resolved(path) => path,
+                    };
+
+                    let path = self.script_paths.alloc(path);
+                    self.extract_file(input.index, Some(path), files, loaded, plugin)?;
                 }
             }
             Some(LoadedFileState::StubLibrary(input_file, defined_stub_library)) => {
@@ -724,16 +816,14 @@ fn process_linker_script<'data, I: InputFileData>(
     let bytes = input_file.data();
     let script = LinkerScript::parse(bytes, &input_file.filename)?;
 
-    let script_path = file_system.canonicalize(&input_file.filename)?;
-    let directory = script_path.parent().expect("expected an absolute path");
+    let mut script_path = file_system.canonicalize(&input_file.filename)?;
     let script_is_in_sysroot =
         physical_sysroot.is_some_and(|sysroot| script_path.starts_with(sysroot));
 
+    script_path.pop();
     let mut extra_inputs = Vec::new();
 
     script.foreach_input(input_file.modifiers, |mut input| {
-        input.search_first = Some(directory.to_owned());
-
         if let InputSpec::File(file) = &mut input.spec
             && let Some(new_file) = crate::linker_script::maybe_apply_sysroot(
                 script_is_in_sysroot,
@@ -755,6 +845,7 @@ fn process_linker_script<'data, I: InputFileData>(
             input_file: input_file.as_ref(),
             script_bytes: bytes,
         },
+        directory: script_path,
         extra_inputs,
     })
 }
@@ -818,27 +909,25 @@ fn process_thin_archive<'data, P: Platform, F: FileSystem>(
     let modifiers = input_file.modifiers;
     let archive_display = input_path.display().to_string();
 
-    // Collect thin-member paths first.
-    let mut entry_paths = Vec::new();
+    let mut member_names = Vec::new();
+
     for entry in ArchiveIterator::from_archive_bytes(input_file.data())? {
         match entry? {
             ArchiveEntry::Thin(entry) => {
-                let member = entry.ident.as_path();
-
-                entry_paths.push(
-                    state
-                        .args
-                        .common()
-                        .resolve_input_from_physical_dir(&member, parent_path),
-                );
+                member_names.push(entry.ident);
             }
             ArchiveEntry::Regular(_) => {}
         }
     }
 
-    let results = entry_paths
+    let results = member_names
         .into_par_iter()
-        .map(|entry_path| {
+        .map(|name| {
+            let member = name.as_path();
+            let entry_path = state
+                .args
+                .common()
+                .resolve_input_from_physical_dir(&member, parent_path);
             let entry_path = state.file_system.absolute_path(&entry_path)?;
             let (input, file) = state
                 .file_system
@@ -847,9 +936,16 @@ fn process_thin_archive<'data, P: Platform, F: FileSystem>(
                     format!("Failed to open file referenced by thin archive `{archive_display}`")
                 })?;
 
+            let original_filename = input_file.original_filename.parent().unwrap().join(&member);
+            let searched_filename = input_file
+                .searched_filename
+                .as_ref()
+                .map(|path| path.parent().unwrap().join(&member));
+
             let member_file = InputFile {
-                filename: entry_path.clone(),
-                original_filename: entry_path,
+                filename: entry_path,
+                original_filename,
+                searched_filename,
                 modifiers: Modifiers {
                     archive_semantics: true,
                     ..modifiers
@@ -860,7 +956,10 @@ fn process_thin_archive<'data, P: Platform, F: FileSystem>(
             let member_file = &*state.inputs_arena.alloc(member_file);
 
             let input_ref = InputRef {
-                file: member_file.as_ref(),
+                file: InputFileRef {
+                    thin_archive_filename: Some(input_file.script_filename()),
+                    ..member_file.as_ref()
+                },
                 data: member_file.data(),
                 entry: None,
             };
@@ -869,18 +968,15 @@ fn process_thin_archive<'data, P: Platform, F: FileSystem>(
                 .with_context(|| format!("Failed process input `{input_ref}`"))?;
 
             let parsed = state.process_input(input_ref, file.as_ref(), kind)?;
-            Ok::<_, Error>((member_file, parsed))
+            Ok::<_, Error>(ThinMember {
+                file: member_file,
+                name,
+                record: parsed,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut files = Vec::with_capacity(results.len());
-    let mut parsed_files = Vec::with_capacity(results.len());
-    for (member_file, parsed) in results {
-        files.push(member_file);
-        parsed_files.push(parsed);
-    }
-
-    Ok(LoadedFileState::ThinArchive(files, parsed_files))
+    Ok(LoadedFileState::ThinArchive(results))
 }
 
 fn process_fat_macho_object<'data, P: Platform, F: FileSystem>(
@@ -948,6 +1044,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
         let input_file = self.inputs_arena.alloc(InputFile {
             filename: input_path.to_owned(),
             original_filename: request.paths.original,
+            searched_filename: request.paths.searched,
             modifiers: request.modifiers,
             data: InputStorage::File(data),
         });
@@ -976,22 +1073,16 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                     self.file_system.as_ref(),
                 )?;
 
-                let file_indexes = script
+                let inputs = script
                     .extra_inputs
-                    .into_iter()
-                    .map(|input| {
-                        self.load_input(
-                            &input,
-                            scope,
-                            Some(script.script.input_file.filename.to_owned()),
-                        )
-                    })
-                    .collect::<Result<Vec<FileLoadIndex>>>()?;
+                    .iter()
+                    .map(|input| self.load_input(input, scope, &script))
+                    .collect::<Result<Vec<_>>>()?;
 
                 Ok(LoadedFileState::LinkerScript(
                     input_file,
                     LoadedLinkerScriptState {
-                        file_indexes,
+                        inputs,
                         script: script.script,
                     },
                 ))
@@ -1023,14 +1114,20 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
         &'scope self,
         input: &Input,
         scope: &Scope<'scope>,
-        referenced_by: Option<PathBuf>,
-    ) -> Result<FileLoadIndex> {
-        let paths = input.path(
+        script: &LoadedLinkerScript,
+    ) -> Result<ScriptInput> {
+        let mut paths = input.path(
             self.args.common(),
             self.lib_search_path,
             self.framework_search_path,
+            Some(&script.directory),
             self.file_system.as_ref(),
         )?;
+
+        let path = match paths.searched.take() {
+            Some(path) => ScriptPath::Resolved(path),
+            None => ScriptPath::RelativeToScript(paths.original.clone()),
+        };
 
         let mut inputs_by_path = self.inputs_by_path.lock().unwrap();
 
@@ -1054,7 +1151,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                     file_index: new_index,
                     paths,
                     modifiers: input.modifiers,
-                    referenced_by,
+                    referenced_by: Some(script.script.input_file.filename.to_owned()),
                 };
 
                 scope.spawn(|scope| {
@@ -1065,7 +1162,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
             }
         };
 
-        Ok(index)
+        Ok(ScriptInput { index, path })
     }
 
     fn process_input(
@@ -1167,6 +1264,7 @@ fn read_auxiliary_data<'data, F: FileSystem>(
     let file = inputs_arena.alloc(InputFile {
         filename: path.to_owned(),
         original_filename: path.to_owned(),
+        searched_filename: None,
         modifiers: Default::default(),
         data: InputStorage::File(input),
     });
@@ -1180,24 +1278,31 @@ impl Input {
         args: &CommonArgs,
         lib_search_path: &[Box<Path>],
         framework_search_path: &[Box<Path>],
+        script_dir: Option<&Path>,
         file_system: &impl FileSystem,
     ) -> Result<InputPath> {
         match &self.spec {
             InputSpec::File(p) => {
-                if self.search_first.is_some()
-                    && let Some(path) = search_for_file(
-                        file_system,
-                        args,
-                        lib_search_path,
-                        self.search_first.as_ref(),
-                        p.as_ref(),
-                    )
-                {
-                    return Ok(InputPath {
-                        absolute: file_system.absolute_path(&path)?,
-                        original: p.as_ref().to_owned(),
-                    });
+                if let Some(dir) = script_dir {
+                    let physical = args.resolve_input_from_physical_dir(p, dir);
+                    if file_system.file_type(&physical).is_ok() {
+                        return Ok(InputPath {
+                            absolute: file_system.absolute_path(&physical)?,
+                            original: p.as_ref().to_owned(),
+                            searched: None,
+                        });
+                    }
+
+                    let path = SearchedPath::new(p.as_ref().to_owned(), args);
+                    if file_system.file_type(&path.physical).is_ok() {
+                        return path.into_input_path(p.as_ref().to_owned(), file_system);
+                    }
+
+                    if let Some(path) = search_for_file(file_system, args, lib_search_path, p) {
+                        return path.into_input_path(p.as_ref().to_owned(), file_system);
+                    }
                 }
+
                 Ok(InputPath {
                     absolute: if self.modifiers.temporary {
                         file_system.absolute_path(p)?
@@ -1205,6 +1310,7 @@ impl Input {
                         file_system.absolute_path(&args.resolve_input_path(p))?
                     },
                     original: p.as_ref().to_owned(),
+                    searched: None,
                 })
             }
             InputSpec::Lib(lib_name) => {
@@ -1213,45 +1319,22 @@ impl Input {
                     filenames.push(PathBuf::from(format!("lib{lib_name}.so")));
                 }
                 filenames.push(PathBuf::from(format!("lib{lib_name}.a")));
-                if let Some((path, filename_index)) = search_for_files(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    &filenames,
-                ) {
-                    return Ok(InputPath {
-                        absolute: file_system.absolute_path(&path)?,
-                        original: filenames[filename_index].clone(),
-                    });
+                if let Some((path, filename_index)) =
+                    search_for_files(file_system, args, lib_search_path, &filenames)
+                {
+                    return path.into_input_path(filenames[filename_index].clone(), file_system);
                 }
                 let filename = format!("lib{lib_name}.tbd");
-                if let Some(path) = search_for_file(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    &filename,
-                ) {
-                    return Ok(InputPath {
-                        absolute: file_system.absolute_path(&path)?,
-                        original: PathBuf::from(filename),
-                    });
+                if let Some(path) = search_for_file(file_system, args, lib_search_path, &filename) {
+                    return path.into_input_path(PathBuf::from(filename), file_system);
                 }
                 bail!("Couldn't find library `{lib_name}` on library search path");
             }
             InputSpec::Search(filename) => {
-                if let Some(path) = search_for_file(
-                    file_system,
-                    args,
-                    lib_search_path,
-                    self.search_first.as_ref(),
-                    filename.as_ref(),
-                ) {
-                    return Ok(InputPath {
-                        absolute: file_system.absolute_path(&path)?,
-                        original: PathBuf::from(filename.as_ref()),
-                    });
+                if let Some(path) =
+                    search_for_file(file_system, args, lib_search_path, filename.as_ref())
+                {
+                    return path.into_input_path(PathBuf::from(filename.as_ref()), file_system);
                 }
                 bail!("Couldn't find library `{filename}` on library search path");
             }
@@ -1263,15 +1346,45 @@ impl Input {
                 ];
 
                 if let Some((path, filename_index)) =
-                    search_for_files(file_system, args, framework_search_path, None, &filenames)
+                    search_for_files(file_system, args, framework_search_path, &filenames)
                 {
-                    return Ok(InputPath {
-                        absolute: file_system.absolute_path(&path)?,
-                        original: filenames[filename_index].clone(),
-                    });
+                    return path.into_input_path(filenames[filename_index].clone(), file_system);
                 }
                 bail!("Couldn't find framework `{framework_name}` on framework search path");
             }
+        }
+    }
+}
+
+struct SearchedPath {
+    physical: PathBuf,
+    /// Path for matching when it can differ from the physical path.
+    logical: Option<PathBuf>,
+}
+
+impl SearchedPath {
+    fn into_input_path(
+        self,
+        original: PathBuf,
+        file_system: &impl FileSystem,
+    ) -> Result<InputPath> {
+        Ok(InputPath {
+            absolute: file_system.absolute_path(&self.physical)?,
+            original,
+            searched: Some(self.logical.unwrap_or(self.physical)),
+        })
+    }
+
+    fn new(path: PathBuf, args: &CommonArgs) -> Self {
+        match args.resolve_input_path(&path) {
+            std::borrow::Cow::Borrowed(_) => Self {
+                physical: path,
+                logical: None,
+            },
+            std::borrow::Cow::Owned(physical) => Self {
+                physical,
+                logical: Some(path),
+            },
         }
     }
 }
@@ -1280,59 +1393,28 @@ fn search_for_file(
     file_system: &impl FileSystem,
     args: &CommonArgs,
     lib_search_path: &[Box<Path>],
-    search_first: Option<&PathBuf>,
     filename: impl AsRef<Path>,
-) -> Option<PathBuf> {
-    let filename = filename.as_ref();
-
-    if let Some(search_first) = search_first {
-        let path = args.resolve_input_from_physical_dir(filename, search_first);
-
-        if file_system.file_type(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    for dir in lib_search_path {
-        let path = args.resolve_input_path(&dir.join(filename)).into_owned();
-
-        if file_system.file_type(&path).is_ok() {
-            return Some(path);
-        }
-    }
-    None
+) -> Option<SearchedPath> {
+    search_for_files(file_system, args, lib_search_path, &[filename]).map(|(path, _)| path)
 }
 
 fn search_for_files(
     file_system: &impl FileSystem,
     args: &CommonArgs,
     lib_search_path: &[Box<Path>],
-    search_first: Option<&PathBuf>,
-    filenames: &[PathBuf],
-) -> Option<(PathBuf, usize)> {
-    let script_candidates = search_first.into_iter().flat_map(|directory| {
-        filenames
-            .iter()
-            .map(|filename| args.resolve_input_from_physical_dir(filename, directory))
-            .enumerate()
-    });
-    let library_candidates = lib_search_path.iter().flat_map(|directory| {
-        filenames
-            .iter()
-            .map(|filename| {
-                args.resolve_input_path(&directory.join(filename))
-                    .into_owned()
-            })
-            .enumerate()
-    });
+    filenames: &[impl AsRef<Path>],
+) -> Option<(SearchedPath, usize)> {
+    for directory in lib_search_path {
+        for (index, filename) in filenames.iter().enumerate() {
+            let path = SearchedPath::new(directory.join(filename), args);
 
-    script_candidates
-        .chain(library_candidates)
-        .find_map(|(index, path)| {
-            file_system
-                .file_type(&path)
-                .is_ok()
-                .then_some((path, index))
-        })
+            if file_system.file_type(&path.physical).is_ok() {
+                return Some((path, index));
+            }
+        }
+    }
+
+    None
 }
 
 const FILE_INDEX_BITS: u32 = 8;
@@ -1438,19 +1520,20 @@ impl<'data, P: Platform> LoadedInputs<'data, P> {
             }
         }
     }
-
-    fn add_records(
-        &mut self,
-        parsed_parts: Vec<InputRecord<'data, P>>,
-        plugin: &mut Option<LtoBackend<'data>>,
-    ) {
-        for part in parsed_parts {
-            self.add_record(part, plugin);
-        }
-    }
 }
 
 impl<'data, P: Platform> InputRecord<'data, P> {
+    fn set_script_path(&mut self, path: &'data Path, archive: Option<&'data Path>) {
+        let input = match self {
+            Self::Object(Ok(object)) => &mut object.input,
+            Self::Object(Err(_)) => return,
+            Self::LtoInput(object) => &mut object.input_ref,
+        };
+
+        input.file.script_filename = path;
+        input.file.thin_archive_filename = archive;
+    }
+
     fn is_dynamic_object(&self) -> bool {
         match self {
             InputRecord::Object(Ok(obj)) => obj.is_dynamic(),
@@ -1520,10 +1603,10 @@ mod tests {
     fn input_paths_use_file_system_namespace() {
         let args = CommonArgs::default();
         let lib_search_path = [Path::new("libs").into()];
-        for (spec, search_first, filename) in [
+        for (spec, script_dir, filename) in [
             (
                 InputSpec::File(Path::new("main.o").into()),
-                Some(PathBuf::from("libs")),
+                Some(Path::new("libs")),
                 "main.o",
             ),
             (InputSpec::Lib("foo".into()), None, "libfoo.so"),
@@ -1538,45 +1621,42 @@ mod tests {
 
             let input = Input {
                 spec,
-                search_first,
                 modifiers: Default::default(),
             };
 
             let resolved = input
-                .path(&args, &lib_search_path, &[], &file_system)
+                .path(&args, &lib_search_path, &[], script_dir, &file_system)
                 .unwrap();
             assert_eq!(resolved.absolute, path, "{input:?}");
             assert_eq!(resolved.original, Path::new(filename));
 
             let direct = Input {
                 spec: InputSpec::File(path.clone().into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
             assert_eq!(
                 direct
-                    .path(&args, &lib_search_path, &[], &file_system)
+                    .path(&args, &lib_search_path, &[], None, &file_system)
                     .unwrap()
                     .absolute,
                 resolved.absolute
             );
 
             let os_path = direct
-                .path(&args, &lib_search_path, &[], &crate::fs::OsFileSystem)
+                .path(&args, &lib_search_path, &[], None, &crate::fs::OsFileSystem)
                 .unwrap();
 
             assert_eq!(os_path.absolute, std::path::absolute(&path).unwrap());
 
             let absolute = Input {
                 spec: InputSpec::File(os_path.absolute.clone().into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
             assert_eq!(
                 absolute
-                    .path(&args, &lib_search_path, &[], &crate::fs::OsFileSystem)
+                    .path(&args, &lib_search_path, &[], None, &crate::fs::OsFileSystem)
                     .unwrap()
                     .absolute,
                 os_path.absolute
@@ -1594,7 +1674,6 @@ mod tests {
             };
             let input = Input {
                 spec: InputSpec::Framework("Foo".into()),
-                search_first: None,
                 modifiers: Default::default(),
             };
 
@@ -1603,6 +1682,7 @@ mod tests {
                     &CommonArgs::default(),
                     &[],
                     &framework_search_path,
+                    None,
                     &file_system,
                 )
                 .unwrap();
@@ -1644,7 +1724,8 @@ mod tests {
             )
             .unwrap();
             let arena = Arena::new();
-            let mut loader = FileLoader::new(&arena, Arc::new(file_system));
+            let paths = Arena::new();
+            let mut loader = FileLoader::new(&arena, &paths, Arc::new(file_system));
             let herd = Herd::new();
             let result = loader.load_inputs::<crate::macho::MachO>(
                 &args.common.inputs,

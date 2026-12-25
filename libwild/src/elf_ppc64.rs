@@ -14,6 +14,8 @@ use linker_utils::ppc64::RelaxationKind;
 use linker_utils::ppc64::relocation_type_from_raw;
 use linker_utils::ppc64::tls_xform_to_dform;
 use linker_utils::relaxation::RelocationModifier;
+use std::ops::RangeInclusive;
+use std::sync::LazyLock;
 
 macro_rules! rel_info_from_type {
     ($r_type:expr) => {
@@ -42,11 +44,38 @@ impl crate::platform::Arch for ElfPpc64 {
     }
 
     fn is_disallowed_for_interposable_symbols(r_type: object::elf::RelocationType) -> bool {
-        matches!(r_type, object::elf::R_PPC64_ADDR32) || is_tprel(r_type)
+        matches!(
+            r_type,
+            object::elf::R_PPC64_ADDR32 | object::elf::R_PPC64_PCREL34
+        ) || is_tprel(r_type)
+    }
+
+    fn is_disallowed_for_absolute_symbols_in_pic(r_type: object::elf::RelocationType) -> bool {
+        r_type == object::elf::R_PPC64_PCREL34
     }
 
     fn is_disallowed_in_shared_object(r_type: object::elf::RelocationType) -> bool {
         is_tprel(r_type)
+    }
+
+    /// The psABI defines `G` for the GOT16 relocations as the GOT entry holding `S + A`, so a
+    /// non-zero addend needs its own GOT entry rather than an offset from the symbol's entry. GNU
+    /// ld does the same for the PLT16 relocations. We don't allocate those entries.
+    fn requires_zero_addend(r_type: object::elf::RelocationType) -> bool {
+        matches!(
+            r_type,
+            object::elf::R_PPC64_GOT16
+                | object::elf::R_PPC64_GOT16_LO
+                | object::elf::R_PPC64_GOT16_HI
+                | object::elf::R_PPC64_GOT16_HA
+                | object::elf::R_PPC64_GOT16_DS
+                | object::elf::R_PPC64_GOT16_LO_DS
+                | object::elf::R_PPC64_PLT16_LO
+                | object::elf::R_PPC64_PLT16_HI
+                | object::elf::R_PPC64_PLT16_HA
+                | object::elf::R_PPC64_PLT16_LO_DS
+                | object::elf::R_PPC64_GOT_PCREL34
+        )
     }
 
     fn get_dynamic_relocation_type(
@@ -194,6 +223,20 @@ impl crate::platform::Arch for ElfPpc64 {
         let bit = u32::from(object::elf::STO_PPC64_LOCAL_BIT);
         let k = u64::from(st_other).extract_bit_range(bit..bit + 3);
         u64::from(((1u32 << k) >> 2) << 2)
+    }
+
+    fn is_notoc_call(r_type: object::elf::RelocationType) -> bool {
+        matches!(
+            r_type,
+            object::elf::R_PPC64_REL24_NOTOC | object::elf::R_PPC64_REL24_P9NOTOC
+        )
+    }
+
+    fn callee_clobbers_toc(st_other: u8) -> bool {
+        // A value of 1 in st_other bits [7:5] means that the function has a single entry point
+        // and doesn't preserve r2. That's what code that addresses its data PC-relatively gets.
+        let bit = u32::from(object::elf::STO_PPC64_LOCAL_BIT);
+        u64::from(st_other).extract_bit_range(bit..bit + 3) == 1
     }
 
     #[inline(always)]
@@ -367,6 +410,108 @@ impl crate::platform::Arch for ElfPpc64 {
             offset_in_section,
         )
     }
+
+    fn synthetic_archive_objects() -> &'static [(&'static str, Vec<u8>)] {
+        use LrAction::Keep;
+        use LrAction::Restore;
+        use LrAction::Save;
+
+        static OBJECTS: LazyLock<[(&str, Vec<u8>); 8]> = LazyLock::new(|| {
+            const STD_R1: u32 = 0xf801_0000;
+            const LD_R1: u32 = 0xe801_0000;
+            const STD_R12: u32 = 0xf80c_0000;
+            const LD_R12: u32 = 0xe80c_0000;
+            const STFD_R1: u32 = 0xd801_0000;
+            const LFD_R1: u32 = 0xc801_0000;
+
+            [
+                ("<ppc64-savegpr0>", "_savegpr0_", 14..=31, STD_R1, Save),
+                ("<ppc64-restgpr0>", "_restgpr0_", 14..=29, LD_R1, Restore),
+                ("<ppc64-restgpr0-30>", "_restgpr0_", 30..=31, LD_R1, Restore),
+                ("<ppc64-savegpr1>", "_savegpr1_", 14..=31, STD_R12, Keep),
+                ("<ppc64-restgpr1>", "_restgpr1_", 14..=31, LD_R12, Keep),
+                ("<ppc64-savefpr>", "_savefpr_", 14..=31, STFD_R1, Save),
+                ("<ppc64-restfpr>", "_restfpr_", 14..=29, LFD_R1, Restore),
+                ("<ppc64-restfpr-30>", "_restfpr_", 30..=31, LFD_R1, Restore),
+            ]
+            .map(|(name, prefix, entries, op, lr)| {
+                (name, build_save_restore_object(prefix, entries, op, lr))
+            })
+        });
+        OBJECTS.as_slice()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LrAction {
+    Save,
+    Restore,
+    Keep,
+}
+
+/// Power ELFv2 §5.1.2 requires each module to resolve these helpers locally.
+fn build_save_restore_object(
+    prefix: &str,
+    entries: RangeInclusive<u32>,
+    op: u32,
+    lr: LrAction,
+) -> Vec<u8> {
+    let mut code = Vec::with_capacity(21 * 4);
+    let mut emit = |insn: u32| code.extend_from_slice(&insn.to_le_bytes());
+    // Even the 14..=29 restore block falls through to register 31.
+    for reg in *entries.start()..=31 {
+        let restore_lr = lr == LrAction::Restore && reg == *entries.end();
+        if restore_lr {
+            emit(0xe801_0010); // ld r0, 16(r1)
+        }
+        let disp = (-8 * (32 - reg as i32)) as u32 & 0xffff;
+        emit(op | (reg << 21) | disp);
+        if restore_lr {
+            emit(0x7c08_03a6); // mtlr r0
+        }
+    }
+    if lr == LrAction::Save {
+        emit(0xf801_0010); // std r0, 16(r1)
+    }
+    emit(0x4e80_0020); // blr
+
+    let mut obj = object::write::Object::new(
+        object::BinaryFormat::Elf,
+        object::Architecture::PowerPc64,
+        object::Endianness::Little,
+    );
+    obj.flags = object::FileFlags::Elf {
+        os_abi: object::elf::ELFOSABI_NONE,
+        abi_version: 0,
+        e_flags: object::elf::FileFlags(2),
+    };
+
+    let text = obj.section_id(object::write::StandardSection::Text);
+    let total_size = code.len() as u64;
+    obj.set_section_data(text, code, 4);
+    obj.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        object::SectionKind::Other,
+    );
+
+    for (index, reg) in entries.enumerate() {
+        let offset = index as u64 * 4;
+        obj.add_symbol(object::write::Symbol {
+            name: format!("{prefix}{reg}").into_bytes(),
+            value: offset,
+            size: total_size - offset,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Linkage,
+            // A user object may define only some entry points in this group.
+            weak: true,
+            section: object::write::SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+    }
+
+    obj.write()
+        .expect("Failed to construct ppc64 save/restore object")
 }
 
 fn is_addis(insn: u32) -> bool {

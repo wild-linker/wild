@@ -13,6 +13,7 @@ use crate::arch::Architecture;
 use crate::args::RelocationModel;
 use crate::args::elf::BuildIdOption;
 use crate::args::elf::ElfArgs;
+use crate::args::elf::IcfMode;
 use crate::args::elf::Strip;
 use crate::bail;
 use crate::comdat::ObjectSectionGroups;
@@ -812,6 +813,11 @@ fn validate_incremental_args(args: &ElfArgs) -> Result {
     );
 
     ensure!(
+        args.icf == IcfMode::None,
+        "Incremental linking requires --icf=none (default)"
+    );
+
+    ensure!(
         matches!(args.build_id, BuildIdOption::None),
         "Incremental linking requires --build-id=none"
     );
@@ -1205,7 +1211,14 @@ fn validate_allocated_section(name: &[u8], section: &crate::elf::SectionHeader<C
     ensure!(
         flags.contains(elf::SHF_ALLOC)
             && supported_type
-            && flags.0 & !(elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_EXECINSTR | elf::SHF_GROUP).0
+            && flags.0
+                & !(elf::SHF_ALLOC
+                    | elf::SHF_WRITE
+                    | elf::SHF_EXECINSTR
+                    | elf::SHF_GROUP
+                    | elf::SHF_MERGE
+                    | elf::SHF_STRINGS)
+                    .0
                 == 0
             && !matches!(
                 name,
@@ -1257,12 +1270,6 @@ impl<'data> PreparedObject<'data> {
         section_rules: &SectionRules,
         allocator: &mut SectionAllocator,
     ) -> Result {
-        let filename = input
-            .file
-            .filename
-            .file_name()
-            .map(|name| name.as_encoded_bytes());
-
         for (index, section) in object.enumerate_sections() {
             if !section.sh_flags(LittleEndian).contains(elf::SHF_ALLOC)
                 || self.section_groups.is_discarded(index)
@@ -1273,7 +1280,7 @@ impl<'data> PreparedObject<'data> {
             let name = object.section_name(index)?;
             let size = section.sh_size(LittleEndian);
 
-            let section_id = match section_rules.lookup::<Elf64>(name, filename, section) {
+            let section_id = match section_rules.lookup::<Elf64>(name, Some(&input), section) {
                 SectionRuleOutcome::EhFrame => {
                     self.sections[index.0] = SectionSlot::FrameData(index);
                     self.parts[index.0] = part_id::EH_FRAME;
@@ -1472,7 +1479,7 @@ impl<'data> PreparedObject<'data> {
             RetainedRelocations::new(
                 object,
                 index,
-                &self.sections[index.0],
+                &self.sections,
                 &self.section_resolutions,
                 &self.relocations,
             )?
@@ -1942,7 +1949,7 @@ impl<'data> ObjectReferences<'data> {
             RetainedRelocations::new(
                 object.object,
                 index,
-                &object.sections[index.0],
+                &object.sections,
                 &object.section_resolutions,
                 &object.relocations,
             )?
@@ -1968,16 +1975,16 @@ impl<'data> RetainedRelocations<'data> {
     fn new(
         object: &File<'data, Class64>,
         index: SectionIndex,
-        slot: &SectionSlot,
+        sections: &[SectionSlot],
         resolutions: &[SectionResolution],
         relocations: &object::read::elf::RelocationSections,
     ) -> Result<Self> {
-        let frame_ranges = if matches!(slot, SectionSlot::FrameData(_)) {
-            Some(crate::elf_writer::retained_frame_ranges(
-                object,
-                resolutions,
-                index,
-                relocations,
+        let frame_ranges = if matches!(sections[index.0], SectionSlot::FrameData(_)) {
+            Some(crate::elf_writer::retained_frame_ranges::<
+                Class64,
+                crate::elf_x86_64::ElfX86_64,
+            >(
+                object, sections, resolutions, index, relocations
             )?)
         } else {
             None
@@ -1993,20 +2000,21 @@ impl<'data> RetainedRelocations<'data> {
         self,
         mut process: impl FnMut(ElfCrel<Class64>) -> Result<RelocationModifier>,
     ) -> Result {
-        self.relocations.for_each(|relocation| {
-            if let Some(ranges) = &self.frame_ranges {
-                let position = ranges.partition_point(|range| range.end <= relocation.offset());
+        self.relocations
+            .for_each::<crate::elf_x86_64::ElfX86_64>(&[], |relocation| {
+                if let Some(ranges) = &self.frame_ranges {
+                    let position = ranges.partition_point(|range| range.end <= relocation.offset());
 
-                if !ranges
-                    .get(position)
-                    .is_some_and(|range| range.contains(&relocation.offset()))
-                {
-                    return Ok(RelocationModifier::Normal);
+                    if !ranges
+                        .get(position)
+                        .is_some_and(|range| range.contains(&relocation.offset()))
+                    {
+                        return Ok(RelocationModifier::Normal);
+                    }
                 }
-            }
 
-            process(relocation)
-        })
+                process(relocation)
+            })
     }
 }
 
@@ -2112,7 +2120,10 @@ struct SectionAttributes {
 impl SectionAttributes {
     fn from_header(section: &crate::elf::SectionHeader<Class64>) -> Self {
         Self {
-            flags: elf::SectionFlags(section.sh_flags(LittleEndian).0 & !elf::SHF_GROUP.0),
+            flags: elf::SectionFlags(
+                section.sh_flags(LittleEndian).0
+                    & !(elf::SHF_GROUP | elf::SHF_MERGE | elf::SHF_STRINGS).0,
+            ),
             section_type: section.sh_type(LittleEndian),
         }
     }
@@ -2974,15 +2985,17 @@ impl Frames {
             }
 
             let index = SectionIndex(index);
-            let size = crate::elf_writer::retained_frame_ranges(
-                object.object,
-                &object.section_resolutions,
-                index,
-                &object.relocations,
-            )?
-            .iter()
-            .map(|range| (range.end - range.start) as usize)
-            .sum::<usize>();
+            let size =
+                crate::elf_writer::retained_frame_ranges::<Class64, crate::elf_x86_64::ElfX86_64>(
+                    object.object,
+                    &object.sections,
+                    &object.section_resolutions,
+                    index,
+                    &object.relocations,
+                )?
+                .iter()
+                .map(|range| (range.end - range.start) as usize)
+                .sum::<usize>();
 
             if size == 0 {
                 continue;

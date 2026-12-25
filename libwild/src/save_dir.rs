@@ -887,7 +887,9 @@ mod tests {
         args.parse(tokens.iter(), &crate::fs::OsFileSystem)?;
         let state = args.common.save_dir.0.as_ref().unwrap();
         let arena = colosseum::sync::Arena::new();
-        let input_data = FileLoader::new(&arena, std::sync::Arc::new(crate::fs::OsFileSystem));
+        let paths = colosseum::sync::Arena::new();
+        let input_data =
+            FileLoader::new(&arena, &paths, std::sync::Arc::new(crate::fs::OsFileSystem));
         state.finish([&input].into_iter(), &args, &input_data)?;
         std::fs::remove_dir_all(source)?;
 
@@ -936,7 +938,9 @@ mod tests {
             SavedArg::Literal("Foo".into()),
         ];
         let arena = colosseum::sync::Arena::new();
-        let mut input_data = FileLoader::new(&arena, std::sync::Arc::new(crate::fs::OsFileSystem));
+        let paths = colosseum::sync::Arena::new();
+        let mut input_data =
+            FileLoader::new(&arena, &paths, std::sync::Arc::new(crate::fs::OsFileSystem));
         input_data.resolved_framework_search_path = framework_search_path;
         state.finish([&framework].into_iter(), &parsed, &input_data)?;
         std::fs::remove_dir_all(source)?;

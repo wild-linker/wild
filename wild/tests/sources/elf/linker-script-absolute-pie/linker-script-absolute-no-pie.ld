@@ -12,6 +12,6 @@ SECTIONS {
         *(.text .text.*)
         absolute_value = ABSOLUTE(0x1233) + 1;
     } :text
-    . = ALIGN(0x1000);
+    . = ALIGN(0x10000);
     .data : { *(.data .data.*) } :data
 }

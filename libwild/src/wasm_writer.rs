@@ -287,7 +287,11 @@ fn resolve_reloc(
             }
         }
         object::wasm::R_WASM_EVENT_INDEX_LEB => {
-            bail!("event index relocations are not supported yet");
+            ensure!(
+                sym.kind == object::wasm::SYM_TYPE_EVENT,
+                "R_WASM_EVENT_INDEX_LEB references non-tag symbol"
+            );
+            remap_wasm_index(&index_map.tag_indices, sym.index, "tag")
         }
         object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
             bail!("function offset relocations are not supported yet");
@@ -447,6 +451,10 @@ fn write_metadata_sections(
     copy_encoded_section(
         encoded.export.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_EXPORT),
+    )?;
+    copy_encoded_section(
+        encoded.tag.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_TAG),
     )?;
     copy_encoded_section(
         encoded.element.as_ref(),
@@ -994,6 +1002,7 @@ pub(crate) fn build_import_section(imports: &[OutputImport<'_>]) -> Result<Impor
             OutputImportEntity::Global(ty) => {
                 wasm_encoder::EntityType::Global(convert_global_type(ty)?)
             }
+            OutputImportEntity::Tag(ty) => wasm_encoder::EntityType::Tag(ty),
             OutputImportEntity::Memory(ty) => {
                 wasm_encoder::EntityType::Memory(convert_memory_type(ty))
             }
@@ -1081,6 +1090,7 @@ pub(crate) enum OutputImportEntity {
     Global(wasmparser::GlobalType),
     Memory(wasmparser::MemoryType),
     Table(wasmparser::TableType),
+    Tag(wasm_encoder::TagType),
 }
 
 #[derive(Debug, Clone)]
@@ -1114,7 +1124,17 @@ fn convert_val_type(t: wasmparser::ValType) -> Result<wasm_encoder::ValType> {
         wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
         wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
         wasmparser::ValType::V128 => wasm_encoder::ValType::V128,
-        wasmparser::ValType::Ref(_) => bail!("reference value types are not supported yet"),
+        wasmparser::ValType::Ref(ty) => wasm_encoder::ValType::Ref(convert_ref_type(ty)?),
+    })
+}
+
+fn convert_ref_type(ty: wasmparser::RefType) -> Result<wasm_encoder::RefType> {
+    Ok(match ty {
+        wasmparser::RefType::FUNCREF => wasm_encoder::RefType::FUNCREF,
+        wasmparser::RefType::EXTERNREF => wasm_encoder::RefType::EXTERNREF,
+        wasmparser::RefType::EXNREF => wasm_encoder::RefType::EXNREF,
+        // Indices in concrete types would need to be remapped to output type indices.
+        _ => bail!("Wasm reference type {ty} is not supported yet"),
     })
 }
 
@@ -1169,6 +1189,7 @@ pub(crate) struct EncodedMetadata {
     import: Option<Vec<u8>>,
     function: Option<Vec<u8>>,
     global: Option<Vec<u8>>,
+    tag: Option<Vec<u8>>,
     export: Option<Vec<u8>>,
     memory: Option<Vec<u8>>,
     table: Option<Vec<u8>>,
@@ -1208,6 +1229,7 @@ impl EncodedMetadata {
             crate::wasm::part_id::WASM_GLOBAL,
             self.global.as_ref(),
         );
+        add_encoded_section_size(sizes, crate::wasm::part_id::WASM_TAG, self.tag.as_ref());
         add_encoded_section_size(
             sizes,
             crate::wasm::part_id::WASM_EXPORT,
@@ -1290,6 +1312,17 @@ pub(crate) fn encode_metadata_sections(
         let global_section = build_global_section(&layout.globals)?;
         if !global_section.is_empty() {
             encoded.global = Some(encode_wasm_section(&global_section));
+        }
+    }
+
+    {
+        timing_phase!("Encode Wasm tag section");
+        let mut tag_section = wasm_encoder::TagSection::new();
+        for &tag in &layout.tags {
+            tag_section.tag(tag);
+        }
+        if !tag_section.is_empty() {
+            encoded.tag = Some(encode_wasm_section(&tag_section));
         }
     }
 
@@ -1651,15 +1684,10 @@ fn apply_debug_reloc(
                 sym.kind == object::wasm::SYM_TYPE_FUNCTION,
                 "R_WASM_FUNCTION_OFFSET_I32 references a non-function symbol"
             );
-            // Imported functions have no body, so there is no output offset to write. Dead
-            // functions were already tombstoned above.
-            if sym.is_undefined() {
-                return Ok(());
-            }
             let output_index = index_map.output_function_index(reloc.r_index as usize, sym)?;
             let Some(body_index) = output_index.checked_sub(function_imports) else {
                 // Imported functions have no body in the output.
-                return Ok(());
+                return apply_relocation(buf, reloc, tombstone);
             };
             // function body offsets points at the start of locals declaration
             // which is where the DWARF code addresses start
@@ -1724,31 +1752,14 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
                     set_name_first_wins(&mut global_names, next_global_import, import.name);
                     next_global_import += 1;
                 }
-                OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
+                OutputImportEntity::Memory(_)
+                | OutputImportEntity::Table(_)
+                | OutputImportEntity::Tag(_) => {}
             }
         }
 
-        // Linker-synthesised functions / globals.
-        if let Some(idx) = names.memory_base_global {
-            set_name_first_wins(&mut global_names, idx, "__memory_base");
-        }
-        if let Some(idx) = names.table_base_global {
-            set_name_first_wins(&mut global_names, idx, "__table_base");
-        }
-        if let Some(idx) = names.stack_pointer_global {
-            set_name_first_wins(&mut global_names, idx, "__stack_pointer");
-        }
-        if let Some(idx) = names.tls_base_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_base");
-        }
-        if let Some(idx) = names.tls_size_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_size");
-        }
-        if let Some(idx) = names.tls_align_global {
-            set_name_first_wins(&mut global_names, idx, "__tls_align");
-        }
-        for &(known, idx) in &names.data_address_globals {
-            set_name_first_wins(&mut global_names, idx, <&str>::from(known));
+        for &(index, name) in &names.linker_globals {
+            set_name_first_wins(&mut global_names, index, name);
         }
         if let Some(got_base) = names.got_mem_global_base {
             got_mem_names.reserve(names.got_mem.len());
@@ -1785,17 +1796,8 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
                 set_name_first_wins(&mut global_names, got_base + i as u32, name.as_str());
             }
         }
-        if let Some(idx) = names.call_ctors_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_call_ctors");
-        }
-        if let Some(idx) = names.init_tls_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_init_tls");
-        }
-        if let Some(idx) = names.init_memory_func {
-            set_name_first_wins(&mut function_names, idx, "__wasm_init_memory");
-        }
-        for &idx in &names.undefined_stub_funcs {
-            set_name_first_wins(&mut function_names, idx, "undefined_stub");
+        for &(index, name) in &names.linker_functions {
+            set_name_first_wins(&mut function_names, index, name);
         }
     }
 
@@ -2100,9 +2102,7 @@ pub(crate) fn build_target_features_section<'a>(
 ) -> Result<Option<wasm_encoder::CustomSection<'static>>> {
     // `--no-check-features` with `--features` keeps only the explicit names.
     let (mut used, disallowed) = if explicit_features.is_none() || check_features {
-        crate::wasm::collect_target_feature_sets(
-            features.iter().map(|entry| (entry.file_id, entry.feature)),
-        )?
+        crate::wasm::collect_target_feature_sets(features)?
     } else {
         (HashSet::new(), Default::default())
     };

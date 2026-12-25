@@ -35,6 +35,7 @@ pub(crate) mod glob_match;
 pub(crate) mod grouping;
 pub(crate) mod hash;
 pub(crate) mod host;
+pub(crate) mod icf;
 pub mod incremental;
 pub(crate) mod incremental_elf;
 pub(crate) mod input_data;
@@ -176,6 +177,8 @@ pub struct Linker<F: FileSystem = OsFileSystem> {
     /// We store our input files here once we've read them.
     inputs_arena: Arena<input_data::InputFile<F::Input>>,
 
+    script_paths: Arena<std::path::PathBuf>,
+
     linker_plugin_arena: Arena<linker_plugins::LoadedPlugin>,
 
     /// Anything that doesn't need a custom Drop implementation can go in here. In practice, it's
@@ -223,6 +226,7 @@ impl<F: FileSystem> Linker<F> {
         Self {
             file_system: std::sync::Arc::new(file_system),
             inputs_arena: Arena::new(),
+            script_paths: Arena::new(),
             linker_plugin_arena: Arena::new(),
             herd: Default::default(),
             shutdown_scope: Default::default(),
@@ -316,6 +320,7 @@ impl<F: FileSystem> Linker<F> {
     ) -> error::Result<LinkedOutput<'data, P>> {
         let mut file_loader = input_data::FileLoader::new(
             &self.inputs_arena,
+            &self.script_paths,
             std::sync::Arc::clone(&self.file_system),
         );
 
@@ -379,7 +384,7 @@ impl<F: FileSystem> Linker<F> {
 
         args.common().save_dir.finish(file_loader, args)?;
 
-        let loaded = loaded?;
+        let mut loaded = loaded?;
 
         if incremental_reserve.is_some() {
             for script in &loaded.linker_scripts {
@@ -392,6 +397,17 @@ impl<F: FileSystem> Linker<F> {
         }
 
         let output_kind = OutputKind::new(args, file_loader);
+
+        let hidden_synthetic_names = if output_kind.is_partial_link()
+            || (loaded.objects.is_empty() && loaded.lto_objects.is_empty())
+        {
+            Vec::new()
+        } else {
+            let helpers = A::synthetic_archive_objects()
+                .iter()
+                .map(|(name, data)| (Path::new(name), data.as_slice()));
+            file_loader.include_synthetic_objects(args, &mut loaded, &self.herd, helpers, true)?
+        };
 
         let input_that_is_output = file_loader.find_inputs_that_are_output(args.output());
         let output = file_writer::Output::new::<P>(
@@ -434,6 +450,9 @@ impl<F: FileSystem> Linker<F> {
             loaded,
         )?;
 
+        for name in hidden_synthetic_names {
+            symbol_db.prefer_non_dynamic(name);
+        }
         symbol_db.apply_wrapped_symbol_overrides();
 
         let mut resolver = resolution::Resolver::default();
@@ -520,6 +539,7 @@ impl<F: FileSystem> Drop for Linker<F> {
     fn drop(&mut self) {
         timing_phase!("Drop inputs");
         self.inputs_arena = Arena::new();
+        self.script_paths = Arena::new();
         self.herd = Default::default();
     }
 }

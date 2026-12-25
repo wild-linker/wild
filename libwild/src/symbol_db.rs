@@ -36,6 +36,7 @@ use crate::parsing::SyntheticSymbols;
 use crate::part_id::PartId;
 use crate::platform;
 use crate::platform::Args;
+use crate::platform::DynamicTagValues as _;
 use crate::platform::ObjectFile;
 use crate::platform::Platform;
 use crate::platform::RawSymbolName as _;
@@ -67,6 +68,7 @@ use rayon::iter::IntoParallelRefMutIterator as _;
 use rayon::iter::ParallelIterator;
 use std::fmt::Display;
 use std::mem::take;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use symbolic_demangle::demangle;
@@ -131,21 +133,22 @@ struct AtomicSymbolDb<'data, 'db, P: Platform> {
 
 #[derive(Debug)]
 struct SymbolBucket<'data> {
-    /// Mapping from global symbol names to a symbol ID with that name. If there are multiple
-    /// globals with the same name, then this will point to the one we encountered first, which may
-    /// not be the selected definition. In order to find the selected definition, you still need to
-    /// look at `symbol_definitions`.
+    /// Initial lookup candidates. See `symbol_definitions` for the selected definitions.
     name_to_id: PassThroughHashMap<UnversionedSymbolName<'data>, SymbolId>,
 
     versioned_name_to_id: PassThroughHashMap<VersionedSymbolName<'data>, SymbolId>,
 
-    /// Global symbols that have multiple definitions keyed by the first symbol with that name.
+    /// Other definitions keyed by the first candidate for each name.
     alternative_definitions: HashMap<SymbolId, Vec<SymbolId>>,
 
     /// Alternative definitions, but only for versioned symbols. This might be more efficient with
     /// a proper multi-map that doesn't need a separate Vec for each value, however we don't
     /// expect many entries here.
     alternative_versioned_definitions: HashMap<SymbolId, Vec<SymbolId>>,
+
+    /// A loaded DSO can still satisfy other DSOs after a regular definition wins.
+    /// Keep the original lookup ID and namespace, since foo and foo@@V can share an ID.
+    shadowed_dynamic_definitions: HashSet<(SymbolId, bool)>,
 }
 
 /// A global symbol that hasn't been put into our database yet.
@@ -369,6 +372,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             versioned_name_to_id: Default::default(),
             alternative_definitions: HashMap::new(),
             alternative_versioned_definitions: HashMap::new(),
+            shadowed_dynamic_definitions: HashSet::new(),
         });
 
         let mut symbol_db = SymbolDb {
@@ -667,6 +671,26 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
         }
     }
 
+    /// Call before archive extraction so a DSO cannot prevent a local helper from loading.
+    pub(crate) fn prefer_non_dynamic(&mut self, name: &'data [u8]) {
+        let key = UnversionedSymbolName::prehashed(name);
+        let index = key.hash() as usize % self.buckets.len();
+        let bucket = &self.buckets[index];
+        if let Some(&first) = bucket.name_to_id.get(&key)
+            && self.file(self.file_id_for_symbol(first)).is_dynamic()
+            && let Some(local) = bucket.get_non_dynamic(first, self)
+            && let Some(mut alternatives) =
+                self.buckets[index].alternative_definitions.remove(&first)
+        {
+            // LTO adds new definitions under the ID in `name_to_id`.
+            let bucket = &mut self.buckets[index];
+            alternatives.retain(|&id| id != local);
+            alternatives.insert(0, first);
+            bucket.alternative_definitions.insert(local, alternatives);
+            bucket.name_to_id.insert(key, local);
+        }
+    }
+
     /// Overrides `name` to point to `symbol_id`. Returns the old symbol ID for `name`.
     fn override_name(
         &mut self,
@@ -883,6 +907,16 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
     pub(crate) fn file_id_for_symbol(&self, symbol_id: SymbolId) -> FileId {
         self.symbol_file_ids[symbol_id.as_usize()]
+    }
+
+    pub(crate) fn has_shadowed_dynamic_definition(&self, name: &PreHashedSymbolName) -> bool {
+        let bucket = &self.buckets[name.hash() as usize % self.buckets.len()];
+        let versioned = matches!(name, PreHashedSymbolName::Versioned(_));
+        self.get(name, true).is_some_and(|id| {
+            bucket
+                .shadowed_dynamic_definitions
+                .contains(&(id, versioned))
+        })
     }
 
     pub(crate) fn release_alternatives(&mut self) {
@@ -1460,26 +1494,30 @@ pub(crate) fn resolve_alternative_symbol_definitions<'data, P: Platform>(
     let error_queue = SegQueue::new();
     let common_alignments = SegQueue::new();
 
+    let transitive = OnceLock::new();
     buckets.par_iter_mut().for_each(|bucket| {
         verbose_timing_phase!("Resolve alternative for bucket");
+        bucket.shadowed_dynamic_definitions.clear();
 
         process_alternatives(
-            &bucket.alternative_definitions,
+            bucket,
             &error_queue,
             &common_alignments,
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
+            &transitive,
             false,
         );
 
         process_alternatives(
-            &bucket.alternative_versioned_definitions,
+            bucket,
             &error_queue,
             &common_alignments,
             &atomic_symbol_db,
             &atomic_per_symbol_flags,
             resolved,
+            &transitive,
             true,
         );
         if !retain_alternatives {
@@ -1516,15 +1554,64 @@ pub(crate) enum Visibility {
     Hidden,
 }
 
+/// Follow dependencies from the DSOs retained by the link. This is only needed
+/// when an otherwise unused DSO defines a symbol shadowed by a regular object.
+fn transitive_dependencies<'data, P: Platform>(
+    groups: &[Group<'data, P>],
+    resolved: &[ResolvedGroup<'data, P>],
+) -> HashSet<FileId> {
+    let mut inputs = HashMap::new();
+    let mut pending = Vec::new();
+    for group in groups {
+        let Group::Objects(objects) = group else {
+            continue;
+        };
+        for input in *objects {
+            let object = &input.parsed.object;
+            let Some(tags) = object.dynamic_tag_values() else {
+                continue;
+            };
+            let name = tags.lib_name(&input.parsed.input);
+            let id = input.file_id;
+            if matches!(
+                resolved[id.group()].files[id.file()],
+                ResolvedFile::Dynamic(_)
+            ) {
+                pending.extend(object.needed_libraries().flatten());
+                // A loaded DSO takes precedence over another input with the same name.
+                inputs.insert(name, None);
+            } else {
+                inputs.entry(name).or_insert(Some(input));
+            }
+        }
+    }
+
+    let mut needed = HashSet::new();
+    while let Some(name) = pending.pop() {
+        // Removing the input also breaks dependency cycles.
+        if let Some(Some(input)) = inputs.remove(name) {
+            needed.insert(input.file_id);
+            pending.extend(input.parsed.object.needed_libraries().flatten());
+        }
+    }
+    needed
+}
+
 fn process_alternatives<'data, P: Platform>(
-    alternative_definitions: &HashMap<SymbolId, Vec<SymbolId>>,
+    bucket: &mut SymbolBucket<'data>,
     error_queue: &SegQueue<Error>,
     common_alignments: &SegQueue<(SymbolId, Alignment)>,
     symbol_db: &AtomicSymbolDb<'data, '_, P>,
     per_symbol_flags: &AtomicPerSymbolFlags,
     resolved: &[ResolvedGroup<'data, P>],
+    transitive: &OnceLock<HashSet<FileId>>,
     versioned: bool,
 ) {
+    let alternative_definitions = if versioned {
+        &bucket.alternative_versioned_definitions
+    } else {
+        &bucket.alternative_definitions
+    };
     for (&first, alternatives) in alternative_definitions {
         // Compute the most restrictive visibility of any of the alternative definitions. This is
         // the visibility we'll use for our selected symbol. This seems like odd behaviour, but it
@@ -1549,10 +1636,31 @@ fn process_alternatives<'data, P: Platform>(
             });
         match select_symbol(symbol_db, per_symbol_flags, first, candidates, resolved) {
             Ok(selected) => {
-                symbol_db.update_definition(first, selected);
-
-                for &alt in alternatives {
-                    symbol_db.update_definition(alt, selected);
+                let check_dsos = symbol_db.db.output_kind.is_executable()
+                    && !per_symbol_flags.flags_for_symbol(selected).is_dynamic();
+                for id in std::iter::once(first).chain(alternatives.iter().copied()) {
+                    symbol_db.update_definition(id, selected);
+                    if !check_dsos || !per_symbol_flags.flags_for_symbol(id).is_dynamic() {
+                        continue;
+                    }
+                    // --as-needed can omit a direct dependency that another DSO still needs.
+                    let file = symbol_db.file_id_for_symbol(id);
+                    if matches!(
+                        resolved[file.group()].files[file.file()],
+                        ResolvedFile::Dynamic(_)
+                    ) || transitive
+                        .get_or_init(|| transitive_dependencies(&symbol_db.db.groups, resolved))
+                        .contains(&file)
+                    {
+                        bucket
+                            .shadowed_dynamic_definitions
+                            .insert((first, versioned));
+                        // A default version can also be the sole definition of foo@V,
+                        // in which case there is no separate list of versioned alternatives.
+                        if !versioned {
+                            bucket.shadowed_dynamic_definitions.insert((id, true));
+                        }
+                    }
                 }
                 // Like GNU ld and lld, a common symbol must satisfy the alignment of all its common
                 // declarations, which needn't be the largest one we selected.

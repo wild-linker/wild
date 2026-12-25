@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::file_kind::FileKind;
 use crate::input_data::InputBytes;
 use crate::layout;
+use crate::layout::FileLayoutState;
 use crate::layout::HandlerData as _;
 use crate::layout::Resolution;
 use crate::layout::SectionGcUnit;
@@ -39,12 +40,14 @@ use crate::platform::RelocationSequence as _;
 use crate::platform::SectionFlags as _;
 use crate::platform::SectionHeader as _;
 use crate::platform::Symbol as _;
+use crate::resolution::SectionSlot;
 use crate::symbol_db::SymbolDb;
 use crate::symbol_db::Visibility;
 use crate::value_flags::ValueFlags;
 use linker_utils::coff::RelocationKindInfo;
 use linker_utils::coff::secnames::BSS_SECTION_NAME;
 use linker_utils::coff::secnames::DATA_SECTION_NAME;
+use linker_utils::coff::secnames::IDATA_SECTION_NAME;
 use linker_utils::coff::secnames::RDATA_SECTION_NAME;
 use linker_utils::coff::secnames::TEXT_SECTION_NAME;
 use object::LittleEndian;
@@ -129,6 +132,7 @@ enum RegularSectionId {
     Rdata,
     Data,
     Bss,
+    Idata,
 
     // Must be last.
     Count,
@@ -166,6 +170,7 @@ pub(crate) mod output_section_id {
     pub(crate) const RDATA: OutputSectionId = RegularSectionId::Rdata.output_section_id();
     pub(crate) const DATA: OutputSectionId = RegularSectionId::Data.output_section_id();
     pub(crate) const BSS: OutputSectionId = RegularSectionId::Bss.output_section_id();
+    pub(crate) const IDATA: OutputSectionId = RegularSectionId::Idata.output_section_id();
 }
 
 #[derive(derive_more::Debug)]
@@ -209,7 +214,11 @@ impl Relocation for CoffRelocation {
         self.raw.virtual_address.get(LittleEndian).into()
     }
 
-    fn addend(&self) -> i64 {
+    fn addend_at_offset<A: crate::platform::Arch<Platform = Self::Platform>>(
+        &self,
+        _section_bytes: &[u8],
+        _offset: u64,
+    ) -> Result<i64> {
         unreachable!("COFF only uses implicit addends")
     }
 }
@@ -296,14 +305,14 @@ impl Platform for Coff {
     type Args = CoffArgs;
     type ResolutionExt = ();
     type SymtabShndxEntry = ();
-    type ResolvedObjectExt<'data> = ();
-    type FinaliseSizesExt<'data> = ();
+    type ResolvedObjectExt<'data> = ResolvedObjectExt;
+    type FinaliseSizesExt<'data> = FinaliseSizesExt;
     type LayoutMetadata = ();
     type AddressLayoutExt = ();
     type GcUnit = SectionGcUnit;
     type SectionIdentityExt = ();
     type SymbolVersionIndex = ();
-    type LayoutExt<'data> = ();
+    type LayoutExt<'data> = LayoutExt;
     type SectionIterator<'a> = core::slice::Iter<'a, SectionHeader>;
     type DynamicTagValues<'data> = ();
     type RelocationList<'data> = RelocationList<'data>;
@@ -361,7 +370,7 @@ impl Platform for Coff {
         todo!()
     }
 
-    fn pre_finalise_sizes_prelude<'scope, 'data>(
+    fn pre_finalise_sizes_prelude<'scope, 'data, A: crate::platform::Arch<Platform = Self>>(
         _prelude: &mut layout::PreludeLayoutState<'data, Self>,
         common: &mut layout::CommonGroupState<'data, Self>,
         resources: &layout::GraphResources<'data, 'scope, Self>,
@@ -525,20 +534,63 @@ impl Platform for Coff {
 
     fn create_finalise_sizes_ext<'data, 'states, 'files, A: Arch<Platform = Self>>(
         _args: &Self::Args,
-        _groups: &'files mut [layout::GroupState<'data, Self>],
-        _symbol_db: &SymbolDb<'data, Self>,
+        groups: &'files mut [layout::GroupState<'data, Self>],
+        symbol_db: &SymbolDb<'data, Self>,
+        output_sections: &OutputSections<'data, Self>,
     ) -> Result<Self::FinaliseSizesExt<'data>>
     where
         'data: 'files,
         'data: 'states,
     {
-        Ok(())
+        let section_part_ids = &symbol_db.section_part_ids;
+        let mut finalise_sizes_ext = FinaliseSizesExt::default();
+        let mut sections_out = Vec::new();
+        for group in groups.iter_mut() {
+            for file in &mut group.files {
+                if let FileLayoutState::Object(obj) = file {
+                    for &section_index in &obj.format_specific.idata_sections {
+                        if let SectionSlot::Sorted(sec) = &obj.sections[section_index.as_usize()] {
+                            let part_id =
+                                obj.section_part_id(section_index.into(), section_part_ids);
+                            let capacity = sec.section.capacity(part_id, output_sections);
+                            let section_name = obj
+                                .object
+                                .section_name(section_index.into())
+                                .unwrap_or_default();
+                            let sort_priority = IdataSubsection::from_section_name(section_name)
+                                .map_or_default(|s| s.subsection_index());
+                            let file_name = obj.input.file.filename.file_name();
+                            let archive_member_name = obj
+                                .input
+                                .entry
+                                .map_or(&[][..], |entry| entry.identifier.as_slice());
+                            sections_out.push((
+                                (sort_priority, file_name, archive_member_name),
+                                InputIdataSection {
+                                    file_id: obj.file_id,
+                                    section_index,
+                                    part_id,
+                                    size: capacity,
+                                    alignment: part_id.alignment(output_sections),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        sections_out.sort_by_key(|a| a.0);
+        finalise_sizes_ext.idata_sections = sections_out.into_iter().map(|(_, s)| s).collect();
+        Ok(finalise_sizes_ext)
     }
 
     fn create_layout_ext<'data>(
-        _finalise_sizes_ext: Self::FinaliseSizesExt<'data>,
+        finalise_sizes_ext: Self::FinaliseSizesExt<'data>,
         _address_layout_ext: Self::AddressLayoutExt,
     ) -> Self::LayoutExt<'data> {
+        LayoutExt {
+            idata_sections: finalise_sizes_ext.idata_sections,
+        }
     }
 
     fn load_exception_frame_data<'data, 'scope, A: Arch<Platform = Self>>(
@@ -564,7 +616,7 @@ impl Platform for Coff {
         _state: &mut Self::EpilogueLayoutExt,
         _mem_sizes: &mut OutputSectionPartMap<u64>,
         _dynamic_symbol_definitions: &[layout::DynamicSymbolDefinition<'data, Self>],
-        _properties: &Self::LayoutExt<'data>,
+        _properties: &Self::FinaliseSizesExt<'data>,
         _symbol_db: &SymbolDb<'data, Self>,
     ) -> Result<()> {
         Ok(())
@@ -572,12 +624,17 @@ impl Platform for Coff {
 
     fn finalise_layout_epilogue<'data>(
         _epilogue_state: &mut Self::EpilogueLayoutExt,
-        _memory_offsets: &mut OutputSectionPartMap<u64>,
+        memory_offsets: &mut OutputSectionPartMap<u64>,
         _symbol_db: &SymbolDb<'data, Self>,
-        _common_state: &Self::LayoutExt<'data>,
+        common_state: &Self::FinaliseSizesExt<'data>,
         _dynsym_start_index: u32,
         _dynamic_symbol_defs: &[layout::DynamicSymbolDefinition<Self>],
     ) -> Result {
+        for sec in &common_state.idata_sections {
+            let offset = memory_offsets.get_mut(sec.part_id);
+            *offset = sec.alignment.align_up(*offset);
+            *offset += sec.size;
+        }
         Ok(())
     }
 
@@ -742,6 +799,7 @@ impl Platform for Coff {
         builder.add_sections(&custom.data);
         builder.add_section(output_section_id::BSS);
         builder.add_sections(&custom.bss);
+        builder.add_section(output_section_id::IDATA);
         builder.add_sections(&custom.nonalloc);
         builder.add_sections(&custom.tbss);
         builder.add_sections(&custom.tdata);
@@ -775,12 +833,105 @@ impl Platform for Coff {
         _symbol_id_range: crate::symbol_db::SymbolIdRange,
         _file_id: crate::input_data::FileId,
     ) -> Self::ResolvedObjectExt<'data> {
+        ResolvedObjectExt::default()
     }
 
     fn new_object_layout_state_ext<'data>(
         _input: Self::ResolvedObjectExt<'data>,
     ) -> Self::ObjectLayoutStateExt<'data> {
         Self::ObjectLayoutStateExt::default()
+    }
+
+    fn is_special_section(name: &[u8]) -> bool {
+        IdataSubsection::from_section_name(name).is_some()
+    }
+
+    fn record_special_section(
+        ext: &mut Self::ResolvedObjectExt<'_>,
+        index: crate::input_section_id::InputSectionIndex,
+        name: &[u8],
+        primary: OutputSectionId,
+        alignment: Alignment,
+    ) {
+        if let Some(subsection) = IdataSubsection::from_section_name(name) {
+            ext.idata_sections.push(IdataSectionDetail {
+                index,
+                primary,
+                subsection,
+                alignment,
+            });
+        }
+    }
+
+    fn apply_special_section_secondaries(
+        ext: &Self::ResolvedObjectExt<'_>,
+        sections: &[crate::resolution::SectionSlot],
+        section_part_ids: &mut [crate::part_id::PartId],
+        output_sections: &mut OutputSections<Self>,
+    ) {
+        for d in &ext.idata_sections {
+            let Some(slot) = sections.get(d.index.as_usize()) else {
+                continue;
+            };
+            match slot {
+                crate::resolution::SectionSlot::Unloaded(_)
+                | crate::resolution::SectionSlot::MustLoad(_) => {}
+                _ => continue,
+            }
+            let sid = find_or_create_special_secondary(
+                output_sections,
+                d.primary,
+                d.subsection.subsection_index(),
+                d.alignment,
+            );
+            section_part_ids[d.index.as_usize()] = sid.regular_part_id::<Self>(d.alignment);
+        }
+    }
+
+    fn record_loaded_special_section(
+        ext: &mut Self::ObjectLayoutStateExt<'_>,
+        index: crate::input_section_id::InputSectionIndex,
+    ) {
+        ext.idata_sections.push(index);
+    }
+
+    fn assign_special_section_addresses<'data>(
+        group_states: &mut [crate::layout::GroupState<'data, Self>],
+        epilogue_offsets: &mut OutputSectionPartMap<u64>,
+        finalise_sizes_ext: &Self::FinaliseSizesExt<'data>,
+    ) {
+        for sec in &finalise_sizes_ext.idata_sections {
+            let offset = epilogue_offsets.get_mut(sec.part_id);
+            *offset = sec.alignment.align_up(*offset);
+
+            let FileLayoutState::Object(obj) =
+                &mut group_states[sec.file_id.group()].files[sec.file_id.file()]
+            else {
+                unreachable!();
+            };
+
+            let SectionSlot::Sorted(slot) = &mut obj.sections[sec.section_index.as_usize()] else {
+                unreachable!();
+            };
+
+            slot.address = *offset;
+            *offset += sec.size;
+        }
+    }
+
+    fn apply_late_size_adjustments_epilogue(
+        _state: &mut Self::EpilogueLayoutExt,
+        _current_sizes: &OutputSectionPartMap<u64>,
+        extra_sizes: &mut OutputSectionPartMap<u64>,
+        _output_sections: &OutputSections<Self>,
+        _dynamic_symbol_defs: &[crate::layout::DynamicSymbolDefinition<Self>],
+        format_specific: &Self::FinaliseSizesExt<'_>,
+        _args: &Self::Args,
+    ) -> Result {
+        for sec in &format_specific.idata_sections {
+            extra_sizes.increment(sec.part_id, sec.size);
+        }
+        Ok(())
     }
 
     fn is_allowed_in_archive(kind: crate::file_kind::FileKind) -> bool {
@@ -1218,7 +1369,33 @@ impl std::fmt::Display for SymDebug<'_> {
 }
 
 #[derive(Default)]
-pub(crate) struct ObjectLayoutStateExt {}
+pub(crate) struct ObjectLayoutStateExt {
+    idata_sections: Vec<crate::input_section_id::InputSectionIndex>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedObjectExt {
+    idata_sections: Vec<IdataSectionDetail>,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct InputIdataSection {
+    pub(crate) file_id: crate::input_data::FileId,
+    pub(crate) section_index: crate::input_section_id::InputSectionIndex,
+    pub(crate) part_id: PartId,
+    pub(crate) size: u64,
+    pub(crate) alignment: Alignment,
+}
+
+#[derive(Default)]
+pub(crate) struct FinaliseSizesExt {
+    idata_sections: Vec<InputIdataSection>,
+}
+
+#[derive(Default)]
+pub(crate) struct LayoutExt {
+    pub(crate) idata_sections: Vec<InputIdataSection>,
+}
 
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct SectionAttributes {
@@ -1386,6 +1563,12 @@ impl Coff {
                 .with(object::pe::IMAGE_SCN_MEM_WRITE),
             ..Self::DEFAULT_DEFS
         };
+        defs[output_section_id::IDATA.as_usize()] = BuiltInSectionDetails {
+            kind: Self::primary_section(IDATA_SECTION_NAME),
+            section_flags: object::pe::IMAGE_SCN_MEM_READ
+                .with(object::pe::IMAGE_SCN_CNT_INITIALIZED_DATA),
+            ..Self::DEFAULT_DEFS
+        };
 
         defs
     };
@@ -1401,6 +1584,74 @@ impl Resolution<Coff> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum IdataSubsection {
+    ImportDirectoryTable = 2,
+    ImportLookupTable = 4,
+    ImportAddressTable = 5,
+    HintNameTable = 6,
+    DllName = 7,
+}
+
+impl IdataSubsection {
+    pub(crate) fn from_section_name(name: &[u8]) -> Option<Self> {
+        let suffix = name.strip_prefix(b".idata$")?;
+        match suffix {
+            b"2" => Some(Self::ImportDirectoryTable),
+            b"4" => Some(Self::ImportLookupTable),
+            b"5" => Some(Self::ImportAddressTable),
+            b"6" => Some(Self::HintNameTable),
+            b"7" => Some(Self::DllName),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn subsection_index(self) -> u32 {
+        self as u32
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IdataSectionDetail {
+    pub(crate) index: crate::input_section_id::InputSectionIndex,
+    pub(crate) primary: OutputSectionId,
+    pub(crate) subsection: IdataSubsection,
+    pub(crate) alignment: Alignment,
+}
+
+pub(crate) fn find_special_secondary(
+    output_sections: &OutputSections<Coff>,
+    primary: OutputSectionId,
+    priority: u32,
+) -> Option<OutputSectionId> {
+    output_sections
+        .special_by_priority
+        .get(&(primary, priority))
+        .copied()
+}
+
+fn find_or_create_special_secondary(
+    output_sections: &mut OutputSections<Coff>,
+    primary: OutputSectionId,
+    priority: u32,
+    min_alignment: Alignment,
+) -> OutputSectionId {
+    if let Some(id) = find_special_secondary(output_sections, primary, priority) {
+        output_sections.bump_min_alignment(id, min_alignment);
+        return id;
+    }
+    let id = output_sections.add_secondary_section(
+        primary,
+        min_alignment,
+        Some(crate::output_section_id::SecondaryOrder::Special { priority }),
+        None,
+    );
+    output_sections
+        .special_by_priority
+        .insert((primary, priority), id);
+    id
+}
+
 // TODO: Most of them could use exact match, but that needs to be verified.
 const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
     SectionRule::prefix_section(".text".as_bytes(), output_section_id::TEXT),
@@ -1411,6 +1662,15 @@ const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
     // Unlike BFD, LLD merges them into RDATA for tighter packing (by avoiding .CRT section), we
     // follow that.
     SectionRule::prefix_section_sort(".CRT$".as_bytes(), output_section_id::RDATA),
+    // TODO: Merge with rdata like LLD does
+    SectionRule::prefix(
+        b".idata$",
+        SectionRuleOutcome::Section(crate::layout_rules::SectionOutputInfo {
+            section_id: output_section_id::IDATA,
+            must_keep: true,
+            sorted: true,
+        }),
+    ),
 ];
 
 const LINKER_MANAGED_SECTION_RULES: &[SectionRule<'static>] =

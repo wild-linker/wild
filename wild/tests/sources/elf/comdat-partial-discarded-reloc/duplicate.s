@@ -5,7 +5,7 @@
 .type second,@function
 second:
   .cfi_startproc
-  lea comdat_fn(%rip), %rax
+  call comdat_fn
   ret
   .cfi_endproc
 
