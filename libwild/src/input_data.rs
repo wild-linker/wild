@@ -134,6 +134,7 @@ pub(crate) struct InputFile<D: InputFileData> {
 enum InputStorage<D: InputFileData> {
     Empty,
     File(D),
+    Memory(Arc<[u8]>),
     #[cfg(feature = "llvm-lto")]
     Llvm(crate::llvm_lto::Output),
 }
@@ -183,6 +184,7 @@ impl<I: InputFileData> InputFile<I> {
     fn data(&self) -> &[u8] {
         match &self.data {
             InputStorage::Empty => &[],
+            InputStorage::Memory(bytes) => bytes,
             InputStorage::File(data) => data.bytes(),
             #[cfg(feature = "llvm-lto")]
             InputStorage::Llvm(output) => output.bytes(),
@@ -191,7 +193,7 @@ impl<I: InputFileData> InputFile<I> {
 
     pub(crate) fn storage(&self) -> Option<&I> {
         match &self.data {
-            InputStorage::Empty => None,
+            InputStorage::Empty | InputStorage::Memory(_) => None,
             InputStorage::File(data) => Some(data),
             #[cfg(feature = "llvm-lto")]
             InputStorage::Llvm(_) => None,
@@ -332,6 +334,7 @@ struct FileLoadIndex(usize);
 /// A request for a worker to open the specified input, mmap its contents and identify what type of
 /// file it is. If it turns out to be a thin archive, then the referenced files are also loaded.
 struct OpenFileRequest {
+    memory: Option<Arc<[u8]>>,
     file_index: FileLoadIndex,
     paths: InputPath,
     modifiers: Modifiers,
@@ -503,6 +506,21 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
 
         let mut initial_work = Vec::with_capacity(inputs.len());
         for input in inputs {
+            // Object names are labels, not paths. Never deduplicate them against disk inputs.
+            if let InputSpec::Memory { name, bytes } = &input.spec {
+                initial_work.push(OpenFileRequest {
+                    file_index: FileLoadIndex(initial_work.len()),
+                    paths: InputPath {
+                        absolute: name.clone(),
+                        original: name.clone(),
+                        searched: None,
+                    },
+                    modifiers: input.modifiers,
+                    memory: Some(Arc::clone(bytes)),
+                    referenced_by: None,
+                });
+                continue;
+            }
             let resolved_input = match &input.spec {
                 InputSpec::File(path) => args
                     .resolve_sysroot_path(path, self.logical_sysroot.as_deref())
@@ -527,6 +545,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                     let file_index = FileLoadIndex(initial_work.len());
 
                     initial_work.push(OpenFileRequest {
+                        memory: None,
                         file_index,
                         paths: path,
                         modifiers: input.modifiers,
@@ -1031,22 +1050,26 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
         let input_path = &request.paths.absolute;
         verbose_timing_phase!("Open file", path = input_path.to_string_lossy().to_string());
 
-        let result = self
-            .file_system
-            .open_input(input_path.as_path(), self.args.common().prepopulate_maps);
-        let (data, file) = match request.referenced_by.as_ref() {
-            Some(referenced_by) => {
-                result.with_context(|| format!("Failed to process `{}`", referenced_by.display()))
-            }
-            None => result,
-        }?;
+        let (data, file) = if let Some(bytes) = request.memory {
+            (InputStorage::Memory(bytes), None)
+        } else {
+            let result = self
+                .file_system
+                .open_input(input_path.as_path(), self.args.common().prepopulate_maps);
+            let (data, file) = match request.referenced_by.as_ref() {
+                Some(referenced_by) => result
+                    .with_context(|| format!("Failed to process `{}`", referenced_by.display())),
+                None => result,
+            }?;
 
+            (InputStorage::File(data), file)
+        };
         let input_file = self.inputs_arena.alloc(InputFile {
             filename: input_path.to_owned(),
             original_filename: request.paths.original,
             searched_filename: request.paths.searched,
             modifiers: request.modifiers,
-            data: InputStorage::File(data),
+            data,
         });
 
         let input_ref = InputRef {
@@ -1057,6 +1080,19 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
 
         let kind = FileKind::identify_bytes(input_ref.data(), self.has_plugin)
             .with_context(|| format!("Failed to identify {input_ref}"))?;
+
+        if matches!(input_file.data, InputStorage::Memory(_)) {
+            ensure!(
+                matches!(
+                    kind,
+                    FileKind::ElfObject
+                        | FileKind::MachOObject
+                        | FileKind::CoffObject
+                        | FileKind::WasmObject
+                ),
+                "Expected a relocatable object for {input_ref}"
+            );
+        }
 
         match kind {
             FileKind::Archive => process_archive(input_file, &input_ref, file.as_ref(), self),
@@ -1148,6 +1184,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                 drop(inputs_by_path);
 
                 let request = OpenFileRequest {
+                    memory: None,
                     file_index: new_index,
                     paths,
                     modifiers: input.modifiers,
@@ -1282,6 +1319,7 @@ impl Input {
         file_system: &impl FileSystem,
     ) -> Result<InputPath> {
         match &self.spec {
+            InputSpec::Memory { .. } => unreachable!("memory inputs bypass path resolution"),
             InputSpec::File(p) => {
                 if let Some(dir) = script_dir {
                     let physical = args.resolve_input_from_physical_dir(p, dir);
@@ -1562,6 +1600,69 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn mixed_object_inputs() -> Result {
+        use object::Object as _;
+        use object::ObjectSymbol as _;
+
+        fn object_bytes(name: &[u8]) -> Result<Vec<u8>> {
+            let mut obj = object::write::Object::new(
+                object::BinaryFormat::Elf,
+                object::Architecture::X86_64,
+                object::Endianness::Little,
+            );
+            let section = obj.section_id(object::write::StandardSection::Data);
+            let symbol = obj.add_symbol(object::write::Symbol {
+                name: name.to_vec(),
+                value: 0,
+                size: 0,
+                kind: object::SymbolKind::Data,
+                scope: object::SymbolScope::Dynamic,
+                weak: false,
+                section: object::write::SymbolSection::Undefined,
+                flags: object::SymbolFlags::None,
+            });
+            obj.add_symbol_data(symbol, section, &[42], 1);
+            Ok(obj.write()?)
+        }
+
+        let dir = tempfile::tempdir()?;
+        let disk = dir.path().join("disk.o");
+        let output = dir.path().join("libmixed.so");
+        std::fs::write(&disk, object_bytes(b"from_disk")?)?;
+        let argv = || {
+            [
+                "wild",
+                "-flavor",
+                "gnu",
+                "-m",
+                "elf_x86_64",
+                "-shared",
+                "-o",
+                output.to_str().unwrap(),
+                disk.to_str().unwrap(),
+            ]
+            .into_iter()
+        };
+        let linker = crate::Linker::new();
+        let mut args = crate::Args::new(argv)?;
+        args.parse(argv, linker.file_system())?;
+        // A diagnostic label can coincide with a real path without replacing its contents.
+        args.add_obj(&disk, object_bytes(b"from_memory")?);
+        args.add_obj("generated.o", object_bytes(b"generated")?);
+        linker.run(&args)?;
+
+        let bytes = std::fs::read(output)?;
+        let elf = object::File::parse(bytes.as_slice())?;
+        for name in ["from_disk", "from_memory", "generated"] {
+            assert!(
+                elf.dynamic_symbols().any(|s| s.name() == Ok(name)),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
 
     struct MemoryFileSystem {
         entries: HashMap<PathBuf, FileType>,

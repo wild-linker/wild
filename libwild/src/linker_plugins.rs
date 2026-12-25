@@ -1238,6 +1238,9 @@ impl PluginOutputs {
 
         for input in &self.generated_inputs {
             match &input.spec {
+                crate::args::InputSpec::Memory { .. } => {
+                    unreachable!("plugins generate file inputs")
+                }
                 crate::args::InputSpec::File(path) => {
                     let dest = dir_path.join(path.file_name().context("Missing filename")?);
 
