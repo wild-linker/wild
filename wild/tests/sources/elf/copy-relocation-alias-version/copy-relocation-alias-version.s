@@ -9,9 +9,11 @@
 //#DiffIgnore:version.values
 //#DiffIgnore:dynsym.values.section
 
-// Only the shorter compatibility version is referenced. If the COPY relocation uses the
-// larger alias, it must preserve that alias's version so the loader can find it.
-.symver values_v2, values@V2
+// A program using only the shorter compatibility version must still run with an older
+// library that doesn't provide the larger alias.
+//#Contains:VALUES_2
+//#DoesNotContain:VALUES_3
+.symver values_v2, values@VALUES_2
 
 .text
 .globl _start

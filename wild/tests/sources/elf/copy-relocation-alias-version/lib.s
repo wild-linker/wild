@@ -9,7 +9,7 @@ values_v2:
 values_v3:
   .quad 42, 2
 
-.symver values_v2, values@V2, remove
-.symver values_v3, values@V3, remove
+.symver values_v2, values@VALUES_2, remove
+.symver values_v3, values@VALUES_3, remove
 
 .section .note.GNU-stack,"",@progbits

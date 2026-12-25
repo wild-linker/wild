@@ -6884,7 +6884,7 @@ struct CopyRelocationInfo {
     is_weak: bool,
 
     /// The size of `symbol_id`, which is the largest of the symbols at this address that we've
-    /// seen so far.
+    /// considered so far.
     size: u64,
 
     /// The first non-weak symbol at this address that we were asked to copy-relocate, if any. We
@@ -8971,9 +8971,9 @@ fn finalise_copy_relocations<'data, C: ElfClass>(
     })
 }
 
-/// Looks at all symbols at the same addresses as any of our copy relocations, so that each copy
-/// relocation is for the largest symbol at its address. Each of those symbols gets a dynamic
-/// symbol, so we also keep their versions.
+/// Looks at the other symbols at the same addresses as any of our copy relocations. If only weak
+/// symbols were requested at an address, then we'll generate the copy relocation for a non-weak
+/// symbol at that address instead, provided it isn't smaller.
 fn select_copy_relocation_alternatives<'data, C: ElfClass>(
     state: &mut layout::DynamicLayoutState<'data, Elf<C>>,
     per_symbol_flags: &AtomicPerSymbolFlags,
@@ -8988,7 +8988,7 @@ fn select_copy_relocation_alternatives<'data, C: ElfClass>(
 
         let symbol_id = state.symbol_id_range.input_to_id(i);
 
-        if !symbol_db.is_canonical(symbol_id) {
+        if !symbol_db.is_canonical(symbol_id) || !can_alias_copy_relocation::<C>(symbol) {
             continue;
         }
 
@@ -8998,9 +8998,25 @@ fn select_copy_relocation_alternatives<'data, C: ElfClass>(
             .get_atomic(symbol_id)
             .fetch_or(ValueFlags::COPY_RELOCATION);
 
-        info.consider_symbol(symbol_id, symbol.is_weak(), symbol.size());
+        // Naming a symbol in a copy relocation makes the program fail to start if the library
+        // doesn't have that symbol, so we only name a symbol that nothing referenced when it's the
+        // non-weak counterpart of a weak symbol.
+        if !symbol.is_weak() && info.non_weak_request.is_none() {
+            info.consider_symbol(symbol_id, false, symbol.size());
+        }
+    }
 
-        state.object.dynamic_symbol_used(i, state)?;
+    // We may have selected symbols that nothing referenced, so make sure we keep their versions.
+    let selected = state
+        .format_specific
+        .copy_relocations
+        .values()
+        .map(|info| info.symbol_id)
+        .collect_vec();
+
+    for symbol_id in selected {
+        let symbol_index = state.symbol_id_range.id_to_input(symbol_id);
+        state.object.dynamic_symbol_used(symbol_index, state)?;
     }
 
     Ok(())
@@ -9064,6 +9080,16 @@ fn copy_relocation_storage<C: ElfClass>(
         part_id: output_section_id::BSS.regular_part_id::<Elf<C>>(alignment),
         allocation_size: alignment.align_up(symbol.size()),
     })
+}
+
+/// Returns whether a symbol with the same value as a copy-relocated symbol refers to the same data
+/// and can be moved along with it. The values of TLS and absolute symbols aren't addresses in the
+/// shared object and the shared object always uses its own definition of a protected symbol.
+fn can_alias_copy_relocation<C: ElfClass>(symbol: &SymtabEntry<C>) -> bool {
+    !platform::Symbol::is_undefined(symbol)
+        && !platform::Symbol::is_absolute(symbol)
+        && !symbol.is_tls()
+        && symbol.visibility() != Visibility::Protected
 }
 
 impl CopyRelocationInfo {
