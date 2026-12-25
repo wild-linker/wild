@@ -1627,7 +1627,8 @@ mod tests {
             Ok(obj.write()?)
         }
 
-        let dir = tempfile::tempdir()?;
+        // WASI preopens the working directory but has no system temporary directory.
+        let dir = tempfile::tempdir_in(".")?;
         let disk = dir.path().join("disk.o");
         let output = dir.path().join("libmixed.so");
         std::fs::write(&disk, object_bytes(b"from_disk")?)?;
