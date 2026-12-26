@@ -5222,25 +5222,14 @@ fn apply_relocation<
                 )?
             };
 
-            // Our PLT stubs find the JMP_SLOT relative to r2, which a caller that doesn't maintain
-            // the TOC pointer hasn't set up. GNU ld uses a PC-relative stub for these calls.
             let is_notoc_call = A::is_notoc_call(r_type);
-            if is_notoc_call
-                && flags.needs_plt()
-                && (flags.is_interposable() || !flags.has_link_time_address())
-            {
-                bail!(
-                    "call to `{}` through the PLT from code that doesn't maintain the TOC \
-                     pointer is not supported",
-                    layout.symbol_db.symbol_name_for_display(local_symbol_id)
-                );
-            }
 
             // A function defined in this object resolves to its global entry point. An
             // interposable branch lands on the PLT stub instead, so the stub can load the
             // JMP_SLOT into r12. A hidden reference stays on the local entry point. GCC omits
             // the nop after `bl` when the call is expected to stay in this module. Those sites
-            // keep the local entry. A tail `b` does not return, so it can still use the stub.
+            // keep the local entry. A tail `b` does not return, so it can still use the stub. Nor
+            // does a caller that doesn't maintain the TOC pointer have anything to restore.
             if rel_info.size.is_ppc64_branch()
                 && flags.needs_plt()
                 && flags.is_interposable()
@@ -5248,8 +5237,9 @@ fn apply_relocation<
                 && let Some(plt) = resolution.format_specific.plt_address
             {
                 let branch_offset = offset_in_section as usize;
-                let call_can_use_plt_stub =
-                    out.get(branch_offset..branch_offset + 4)
+                let call_can_use_plt_stub = is_notoc_call
+                    || out
+                        .get(branch_offset..branch_offset + 4)
                         .is_some_and(|branch| {
                             let insn = u32::from_le_bytes(branch.try_into().unwrap());
                             // LK is the low bit. A tail branch has no TOC-restore slot.
@@ -5298,10 +5288,25 @@ fn apply_relocation<
             } else {
                 0
             };
-            restore_caller_toc = targets_plt_stub && rel_info.size.is_ppc64_branch();
+            let plt_entry_point = if targets_plt_stub && rel_info.size.is_ppc64_branch() {
+                // GNU ld gives a caller that may run on a CPU without prefixed instructions a
+                // longer stub that computes its own address. We don't have that one.
+                A::plt_entry_point_for_call(r_type).with_context(|| {
+                    format!(
+                        "call to `{}` through the PLT from code that doesn't maintain the TOC \
+                         pointer and can't use prefixed instructions is not supported",
+                        layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                    )
+                })?
+            } else {
+                0
+            };
+            restore_caller_toc =
+                targets_plt_stub && rel_info.size.is_ppc64_branch() && !is_notoc_call;
 
             symbol_plus_addend
                 .wrapping_add(local_entry)
+                .wrapping_add(plt_entry_point)
                 .wrapping_add(bias)
                 .bitand(mask.symbol_plus_addend)
                 .wrapping_sub(place.bitand(mask.place))

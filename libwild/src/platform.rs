@@ -331,6 +331,15 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns the offset within a PLT entry that a call with the supplied relocation should branch
+    /// to, or `None` if our PLT entries can't serve that call. Only ppc64 has more than one entry
+    /// point.
+    fn plt_entry_point_for_call(
+        _r_type: <Self::Platform as Platform>::RelocationInfo,
+    ) -> Option<u64> {
+        Some(0)
+    }
+
     /// Returns whether a function with the supplied `st_other` may change the TOC pointer without
     /// restoring it. A caller that relies on the TOC pointer can't branch directly to such a
     /// function. Only meaningful on ppc64.

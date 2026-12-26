@@ -5817,7 +5817,7 @@ pub(crate) const PLT_ENTRY_SIZE: u64 = 0x10;
 
 pub(crate) fn plt_entry_size(arch: Architecture) -> u64 {
     match arch {
-        Architecture::Ppc64 => 0x20,
+        Architecture::Ppc64 => 0x30,
         _ => PLT_ENTRY_SIZE,
     }
 }
@@ -8976,8 +8976,8 @@ pub(crate) fn relocation_requirements<
             require(RelocationRequirement::DynamicRelocation)?;
         } else if needs_plt_for_call {
             flags_to_add.remove(ValueFlags::DIRECT);
-            // Omit CANONICAL_PLT. Its non-zero st_value would be a definition to glibc, so ld.so
-            // would call the ppc64 stub with its own r2.
+            // Omit CANONICAL_PLT. Its non-zero st_value would be a definition to glibc, so every
+            // other module's references to the function would go through our stub for no reason.
             *flags_to_add |= ValueFlags::PLT | ValueFlags::GOT;
         } else if flags.is_function() {
             flags_to_add.remove(ValueFlags::DIRECT);
