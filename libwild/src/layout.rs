@@ -5441,7 +5441,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         tracing::debug!(loaded_section = %self.object.section_display_name(section_index), file = %self.input);
 
-        self.sections[section_index.0] = if unloaded.needs_sorting
+        self.sections[section_index.0] = if unloaded.sort_kind.is_sorted()
             && P::is_special_section(self.object.section_name(section_index).unwrap_or_default())
         {
             P::record_loaded_special_section(&mut self.format_specific, section_index.into());
@@ -5451,9 +5451,10 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 section,
                 is_debug_info: false,
             })
-        } else if unloaded.needs_sorting {
+        } else if unloaded.sort_kind.is_sorted() {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
+                sort_kind: unloaded.sort_kind,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -5546,6 +5547,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
         self.sections[section_index.0] = if needs_sorting {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
+                sort_kind: crate::layout_rules::SortKind::None,
             });
             SectionSlot::Sorted(SortedSection {
                 // Filled in later.
@@ -8212,10 +8214,20 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
                         let part_id =
                             obj.section_part_id(sorted_section.index.into(), section_part_ids);
                         let capacity = sec.section.capacity(part_id, output_sections);
+                        let name = obj
+                            .object
+                            .section_name(sorted_section.index.into())
+                            .unwrap_or_default();
+                        let init_priority = if sorted_section.sort_kind
+                            == crate::layout_rules::SortKind::InitPriority
+                        {
+                            P::init_section_priority(name).unwrap_or(u32::MAX)
+                        } else {
+                            0
+                        };
                         sections_out.push((
-                            obj.object
-                                .section_name(sorted_section.index.into())
-                                .unwrap_or_default(),
+                            init_priority,
+                            name,
                             InputSortedSection {
                                 file_id: obj.file_id,
                                 section_index: sorted_section.index,
@@ -8230,10 +8242,10 @@ fn harvest_and_sort_script_sections<'data, P: Platform>(
         }
     }
 
-    sections_out.sort_by_key(|a| a.0);
+    sections_out.sort_by_key(|a| (a.0, a.1));
     sections_out
         .into_iter()
-        .map(|(_, harvested)| harvested)
+        .map(|(_, _, harvested)| harvested)
         .collect()
 }
 

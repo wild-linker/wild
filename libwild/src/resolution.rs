@@ -832,7 +832,7 @@ pub(crate) struct UnloadedSection {
     /// symbols. In particular, the name of the section doesn't start with a ".".
     pub(crate) start_stop_eligible: bool,
 
-    pub(crate) needs_sorting: bool,
+    pub(crate) sort_kind: crate::layout_rules::SortKind,
 }
 
 impl UnloadedSection {
@@ -840,7 +840,7 @@ impl UnloadedSection {
         Self {
             last_frame_index: None,
             start_stop_eligible: false,
-            needs_sorting: false,
+            sort_kind: crate::layout_rules::SortKind::None,
         }
     }
 }
@@ -861,6 +861,7 @@ pub(crate) struct ResolvedCommon<'data, P: Platform> {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptSortedSectionDetail {
     pub(crate) index: InputSectionIndex,
+    pub(crate) sort_kind: crate::layout_rules::SortKind,
 }
 
 #[derive(Debug)]
@@ -1847,9 +1848,16 @@ fn resolve_section<'data, P: Platform>(
             };
 
             unloaded_section = UnloadedSection::new();
-            unloaded_section.needs_sorting = Some(output_info.section_id)
-                != P::PARTIAL_SINGLETONS_ID
-                && (output_info.sorted || args.sort_sections_by_name());
+            unloaded_section.sort_kind = if Some(output_info.section_id) == P::PARTIAL_SINGLETONS_ID
+            {
+                crate::layout_rules::SortKind::None
+            } else if output_info.sort_kind.is_sorted() {
+                output_info.sort_kind
+            } else if args.sort_sections_by_name() {
+                crate::layout_rules::SortKind::Name
+            } else {
+                crate::layout_rules::SortKind::None
+            };
 
             if P::is_special_section(section_name) {
                 P::record_special_section(
@@ -1999,7 +2007,7 @@ fn resolve_section<'data, P: Platform>(
             });
         SectionSlot::UnloadedDebugInfo {
             must_load,
-            needs_sorting: unloaded_section.needs_sorting,
+            needs_sorting: unloaded_section.sort_kind.is_sorted(),
         }
     } else if must_load {
         SectionSlot::MustLoad(unloaded_section)
