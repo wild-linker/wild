@@ -646,15 +646,24 @@ mod tests {
         assert_eq!(args.sysroot, Some(Box::from(Path::new("/foo/bar"))));
         assert!(args.common.inputs.iter().any(|i| match &i.spec {
             InputSpec::File(f) => f.as_ref() == Path::new("main.o"),
-            InputSpec::Lib(_) | InputSpec::Search(_) | InputSpec::Framework(_) => false,
+            InputSpec::Memory { .. }
+            | InputSpec::Lib(_)
+            | InputSpec::Search(_)
+            | InputSpec::Framework(_) => false,
         }));
         assert!(args.common.inputs.iter().any(|i| match &i.spec {
             InputSpec::Lib(f) => f.as_ref() == "c++",
-            InputSpec::File(_) | InputSpec::Search(_) | InputSpec::Framework(_) => false,
+            InputSpec::Memory { .. }
+            | InputSpec::File(_)
+            | InputSpec::Search(_)
+            | InputSpec::Framework(_) => false,
         }));
         assert!(args.common.inputs.iter().any(|i| match &i.spec {
             InputSpec::Framework(f) => f.as_ref() == "CoreFoundation",
-            InputSpec::File(_) | InputSpec::Lib(_) | InputSpec::Search(_) => false,
+            InputSpec::Memory { .. }
+            | InputSpec::File(_)
+            | InputSpec::Lib(_)
+            | InputSpec::Search(_) => false,
         }));
         assert!(
             args.lib_search_path

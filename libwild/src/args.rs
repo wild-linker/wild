@@ -211,6 +211,21 @@ impl Args {
         }
     }
 
+    /// Append an in-memory relocatable object with default input modifiers.
+    /// The name identifies the object in diagnostics and is never opened as a path.
+    pub fn add_obj(&mut self, name: impl Into<PathBuf>, bytes: impl Into<Arc<[u8]>>) {
+        self.common_mut().inputs.push(Input {
+            spec: InputSpec::Memory {
+                name: name.into(),
+                bytes: bytes.into(),
+            },
+            modifiers: Modifiers {
+                temporary: true,
+                ..Modifiers::default()
+            },
+        });
+    }
+
     /// Set the version identifier of the linker.
     pub fn set_version(&mut self, version: &str) {
         self.common_mut().version = std::borrow::Cow::Owned(version.to_owned());
@@ -758,6 +773,10 @@ pub(crate) struct Input {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum InputSpec {
+    Memory {
+        name: PathBuf,
+        bytes: Arc<[u8]>,
+    },
     /// Path (possibly just a filename) to the file.
     File(Box<Path>),
     /// Name of the library, without prefix and suffix.

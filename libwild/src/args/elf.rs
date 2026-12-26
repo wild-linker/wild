@@ -2872,7 +2872,10 @@ mod tests {
                 .inputs
                 .iter()
                 .filter_map(|i| match &i.spec {
-                    InputSpec::File(_) | InputSpec::Search(_) | InputSpec::Framework(_) => None,
+                    InputSpec::Memory { .. }
+                    | InputSpec::File(_)
+                    | InputSpec::Search(_)
+                    | InputSpec::Framework(_) => None,
                     InputSpec::Lib(lib_name) => Some(lib_name.as_ref()),
                 })
                 .collect_vec(),
@@ -2882,7 +2885,10 @@ mod tests {
         assert_contains(&args.lib_search_path, "/usr/lib");
         assert!(!args.common.inputs.iter().any(|i| match &i.spec {
             InputSpec::File(f) => f.as_ref() == Path::new("/usr/bin/ld"),
-            InputSpec::Lib(_) | InputSpec::Search(_) | InputSpec::Framework(_) => false,
+            InputSpec::Memory { .. }
+            | InputSpec::Lib(_)
+            | InputSpec::Search(_)
+            | InputSpec::Framework(_) => false,
         }));
         assert_eq!(
             args.version_script_path,
@@ -2896,7 +2902,10 @@ mod tests {
             Some(Box::from(Path::new("/usr/aarch64-linux-gnu")))
         );
         assert!(args.common.inputs.iter().any(|i| match &i.spec {
-            InputSpec::File(_) | InputSpec::Lib(_) | InputSpec::Framework(_) => false,
+            InputSpec::Memory { .. }
+            | InputSpec::File(_)
+            | InputSpec::Lib(_)
+            | InputSpec::Framework(_) => false,
             InputSpec::Search(lib) => lib.as_ref() == "lib85caec4suo0pxg06jm2ma7b0o.so",
         }));
         assert_eq!(args.rpath.as_deref(), Some("foo/:bar/:baz:somewhere"));
