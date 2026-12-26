@@ -31,6 +31,7 @@ pub struct MachOArgs {
     pub(crate) plugin_path: Option<String>,
     pub(crate) dead_strip_dylibs: bool,
     pub(crate) function_starts: bool,
+    pub(crate) data_in_code_info: bool,
     pub(crate) headerpad_max_install_names: bool,
     pub(crate) entry: String,
     pub(crate) dylib: bool,
@@ -124,6 +125,7 @@ impl Default for MachOArgs {
             plugin_path: None,
             dead_strip_dylibs: false,
             function_starts: true,
+            data_in_code_info: true,
             headerpad_max_install_names: false,
             entry: "_main".to_owned(),
             dylib: false,
@@ -548,6 +550,24 @@ fn setup_argument_parser() -> ArgumentParser<MachOArgs> {
         .help("Do not emit a table of function start addresses")
         .execute(|args, _modifier_stack| {
             args.function_starts = false;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("data_in_code_info")
+        .help("Emit a table of data regions in code, such as jump tables (default)")
+        .execute(|args, _modifier_stack| {
+            args.data_in_code_info = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no_data_in_code_info")
+        .help("Do not emit a table of data regions in code")
+        .execute(|args, _modifier_stack| {
+            args.data_in_code_info = false;
             Ok(())
         });
 
