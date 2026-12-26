@@ -163,6 +163,11 @@
 //! ExpectDataSegmentName:{index}={name} (Wasm) Asserts the `name` section's data segment name at
 //! {index} is {name}. May be repeated.
 //!
+//! ExpectWasmReloc:{section} {type} [{symbol}[+{addend}]] (Wasm) Asserts that the output's
+//! relocations for {section} (`CODE`, `DATA` or the name of a custom section) include one with this
+//! type, symbol and addend. Also checks that the bytes at the place of each relocation in the
+//! output are what its symbol says. May be repeated.
+//!
 //! ExpectDwarf:{name} [properties] (ELF, Wasm) Asserts a value in the output's DWARF debug info for
 //! the DIE named {name}. Also traverses all compilation units, line programs, address tables,
 //! debug frame records, and referenced range/location lists. Optional properties, at least one
@@ -1436,6 +1441,297 @@ impl WasmModuleInfo {
                     self.path.display()
                 ),
             }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedWasmReloc {
+    section: String,
+    ty: String,
+    symbol: Option<String>,
+    addend: i64,
+}
+
+impl ExpectedWasmReloc {
+    fn parse(arg: &str) -> Result<Self> {
+        let mut parts = arg.split_whitespace();
+        let (Some(section), Some(ty), target, None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            bail!("ExpectWasmReloc requires `section type [symbol[+addend]]`, got `{arg}`");
+        };
+        let (symbol, addend) = match target.and_then(|target| target.split_once('+')) {
+            Some((symbol, addend)) => (Some(symbol), addend.parse()?),
+            None => (target, 0),
+        };
+        Ok(Self {
+            section: section.to_owned(),
+            ty: ty.to_owned(),
+            symbol: symbol.map(str::to_owned),
+            addend,
+        })
+    }
+}
+
+/// The parts of a module that its `linking` and `reloc.*` sections refer to.
+#[derive(Default)]
+struct WasmRelocInfo<'data> {
+    /// Name of each section and the file offset that its relocations are relative to.
+    sections: Vec<(String, usize)>,
+    symbols: Vec<wasmparser::SymbolInfo<'data>>,
+    relocs: Vec<(u32, wasmparser::RelocationEntry)>,
+    function_import_count: u32,
+    function_ranges: Vec<Range<u32>>,
+    /// Address and size of each data segment.
+    segments: Vec<(u32, usize)>,
+    segment_info_count: usize,
+    table_slots: HashMap<u32, u32>,
+}
+
+impl<'data> WasmRelocInfo<'data> {
+    fn parse(bytes: &'data [u8]) -> Result<Self> {
+        use wasmparser::KnownCustom;
+        use wasmparser::Linking;
+        use wasmparser::Payload;
+
+        let mut info = Self::default();
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            let payload = payload?;
+            if let Some((_, range)) = payload.as_section() {
+                let (name, start) = match &payload {
+                    Payload::CodeSectionStart { .. } => ("CODE", range.start),
+                    Payload::DataSection(_) => ("DATA", range.start),
+                    Payload::CustomSection(custom) => (custom.name(), custom.data_offset()),
+                    _ => ("", range.start),
+                };
+                info.sections.push((name.to_owned(), start as usize));
+            }
+            match payload {
+                Payload::ImportSection(section) => {
+                    for import in section.into_imports() {
+                        if matches!(import?.ty, wasmparser::TypeRef::Func(_)) {
+                            info.function_import_count += 1;
+                        }
+                    }
+                }
+                Payload::ElementSection(section) => {
+                    for element in section {
+                        let element = element?;
+                        let wasmparser::ElementKind::Active { offset_expr, .. } = element.kind
+                        else {
+                            continue;
+                        };
+                        let wasmparser::ElementItems::Functions(functions) = element.items else {
+                            continue;
+                        };
+                        let first = i32_const_from_expr(&offset_expr)
+                            .context("Element segment without a constant offset")?;
+                        for (slot, function) in (first as u32..).zip(functions) {
+                            info.table_slots.insert(function?, slot);
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let range = body.range();
+                    info.function_ranges
+                        .push(range.start as u32..range.end as u32);
+                }
+                Payload::DataSection(section) => {
+                    for segment in section {
+                        let segment = segment?;
+                        let address = match &segment.kind {
+                            wasmparser::DataKind::Active { offset_expr, .. } => {
+                                i32_const_from_expr(offset_expr)
+                                    .context("Data segment without a constant offset")?
+                            }
+                            wasmparser::DataKind::Passive => 0,
+                        };
+                        info.segments.push((address as u32, segment.data.len()));
+                    }
+                }
+                Payload::CustomSection(custom) => match custom.as_known() {
+                    KnownCustom::Linking(linking) => {
+                        for subsection in linking.subsections() {
+                            match subsection? {
+                                Linking::SymbolTable(symbols) => {
+                                    info.symbols = symbols.into_iter().collect::<Result<_, _>>()?;
+                                }
+                                Linking::SegmentInfo(segments) => {
+                                    info.segment_info_count = segments.count() as usize;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    KnownCustom::Reloc(relocs) => {
+                        for reloc in relocs.entries() {
+                            info.relocs.push((relocs.section_index(), reloc?));
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        ensure!(
+            info.segment_info_count == info.segments.len(),
+            "{} data segments, but info for {}",
+            info.segments.len(),
+            info.segment_info_count
+        );
+        Ok(info)
+    }
+
+    fn reloc_section(&self, section_index: u32) -> Result<&(String, usize)> {
+        self.sections
+            .get(section_index as usize)
+            .with_context(|| format!("Relocations for missing section {section_index}"))
+    }
+
+    /// The name of the relocation's symbol, or `None` for the types that don't have one.
+    fn target_name(&self, reloc: &wasmparser::RelocationEntry) -> Result<Option<&str>> {
+        use wasmparser::SymbolInfo;
+
+        if reloc.ty == wasmparser::RelocationType::TypeIndexLeb {
+            return Ok(None);
+        }
+        Ok(match self.symbol(reloc)? {
+            SymbolInfo::Data { name, .. } => Some(name),
+            SymbolInfo::Func { name, .. }
+            | SymbolInfo::Global { name, .. }
+            | SymbolInfo::Event { name, .. }
+            | SymbolInfo::Table { name, .. } => *name,
+            SymbolInfo::Section { section, .. } => Some(&self.reloc_section(*section)?.0),
+        })
+    }
+
+    fn symbol(&self, reloc: &wasmparser::RelocationEntry) -> Result<&wasmparser::SymbolInfo<'_>> {
+        self.symbols
+            .get(reloc.index as usize)
+            .with_context(|| format!("{reloc:?} refers to a missing symbol"))
+    }
+
+    /// Checks that the relocated place has the value that the relocation says.
+    fn verify(
+        &self,
+        bytes: &[u8],
+        section_index: u32,
+        reloc: &wasmparser::RelocationEntry,
+    ) -> Result {
+        use wasmparser::RelocationType;
+        use wasmparser::SymbolFlags;
+        use wasmparser::SymbolInfo;
+
+        let place = &bytes[self.reloc_section(section_index)?.1 + reloc.offset as usize..];
+        let is_i32 = matches!(
+            reloc.ty,
+            RelocationType::TableIndexI32
+                | RelocationType::MemoryAddrI32
+                | RelocationType::FunctionOffsetI32
+                | RelocationType::GlobalIndexI32
+                | RelocationType::SectionOffsetI32
+        );
+        let actual = if is_i32 {
+            u32::from_le_bytes(place[..4].try_into()?)
+        } else {
+            ensure!(
+                place[..4].iter().all(|byte| byte & 0x80 != 0) && place[4] & 0x80 == 0,
+                "{reloc:?} isn't at a padded LEB128"
+            );
+            place[..5]
+                .iter()
+                .rev()
+                .fold(0, |value, byte| (value << 7) | u32::from(byte & 0x7f))
+        };
+
+        let base = if reloc.ty == RelocationType::TypeIndexLeb {
+            reloc.index
+        } else {
+            match (reloc.ty, self.symbol(reloc)?) {
+                (
+                    RelocationType::TableIndexSleb | RelocationType::TableIndexI32,
+                    SymbolInfo::Func { index, .. },
+                ) => *self
+                    .table_slots
+                    .get(index)
+                    .with_context(|| format!("Function {index} isn't in the table"))?,
+                (RelocationType::FunctionOffsetI32, SymbolInfo::Func { index, .. }) => {
+                    let function = &self.function_ranges
+                        [index.checked_sub(self.function_import_count).unwrap() as usize];
+                    let (_, code_start) = self
+                        .sections
+                        .iter()
+                        .find(|(name, _)| name == "CODE")
+                        .context("Missing code section")?;
+                    function.start - *code_start as u32
+                }
+                (RelocationType::FunctionIndexLeb, SymbolInfo::Func { index, .. })
+                | (
+                    RelocationType::GlobalIndexLeb | RelocationType::GlobalIndexI32,
+                    SymbolInfo::Global { index, .. },
+                )
+                | (RelocationType::TableNumberLeb, SymbolInfo::Table { index, .. })
+                | (RelocationType::EventIndexLeb, SymbolInfo::Event { index, .. }) => *index,
+                (RelocationType::SectionOffsetI32, SymbolInfo::Section { .. }) => 0,
+                (
+                    RelocationType::MemoryAddrLeb
+                    | RelocationType::MemoryAddrSleb
+                    | RelocationType::MemoryAddrI32,
+                    SymbolInfo::Data { flags, symbol, .. },
+                ) => match symbol {
+                    Some(symbol) if flags.contains(SymbolFlags::ABSOLUTE) => symbol.offset,
+                    Some(symbol) => {
+                        let (address, size) = *self
+                            .segments
+                            .get(symbol.index as usize)
+                            .context("Data symbol in a missing segment")?;
+                        ensure!(
+                            (symbol.offset + symbol.size) as usize <= size,
+                            "Data symbol extends past the end of its segment"
+                        );
+                        address + symbol.offset
+                    }
+                    None => 0,
+                },
+                (_, symbol) => bail!("Unexpected symbol {symbol:?}"),
+            }
+        };
+        let expected = base.wrapping_add_signed(reloc.addend as i32);
+        ensure!(
+            actual == expected,
+            "The relocated value is {actual}, but should be {expected}"
+        );
+        Ok(())
+    }
+}
+
+impl WasmModuleInfo {
+    fn ensure_relocs(&self, expected: &[ExpectedWasmReloc], linker_name: &str) -> Result {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let context = || format!("In {linker_name} output ({})", self.path.display());
+        let info = WasmRelocInfo::parse(&self.bytes).with_context(context)?;
+        let mut actual = Vec::with_capacity(info.relocs.len());
+        for (section_index, reloc) in &info.relocs {
+            info.verify(&self.bytes, *section_index, reloc)
+                .with_context(|| format!("Wrong relocation {reloc:?}"))
+                .with_context(context)?;
+            actual.push(ExpectedWasmReloc {
+                section: info.reloc_section(*section_index)?.0.clone(),
+                ty: format!("{:?}", reloc.ty),
+                symbol: info.target_name(reloc)?.map(str::to_owned),
+                addend: reloc.addend,
+            });
+        }
+        for expected in expected {
+            ensure!(
+                actual.contains(expected),
+                "Expected {expected:?} in {linker_name} output ({}), found: {actual:#?}",
+                self.path.display()
+            );
         }
         Ok(())
     }
@@ -2821,6 +3117,7 @@ struct Assertions {
     expected_tag_count: Option<usize>,
     /// Wasm: `(index, name)` pairs expected in the `name` section's DataSegmentNames subsection.
     expected_data_segment_names: Vec<(u32, String)>,
+    expected_wasm_relocs: Vec<ExpectedWasmReloc>,
     /// Wasm: DWARF values expected for named DIEs.
     expected_dwarf_values: Vec<ExpectedDwarfValue>,
 
@@ -3801,6 +4098,12 @@ fn process_directive(
                 .assertions
                 .expected_data_segment_names
                 .push((index, name.trim().to_owned()));
+        }
+        "ExpectWasmReloc" => {
+            config
+                .assertions
+                .expected_wasm_relocs
+                .push(ExpectedWasmReloc::parse(arg)?);
         }
         "ExpectTableImport" => {
             // module/name [initial=<n>,max=<n>|none]
@@ -7303,6 +7606,7 @@ impl Assertions {
             expected_data_segment_count: self.expected_data_segment_count,
             expected_tag_count: self.expected_tag_count,
             expected_data_segment_names: self.expected_data_segment_names.clone(),
+            expected_wasm_relocs: self.expected_wasm_relocs.clone(),
             expected_section_bytes: self.expected_section_bytes.clone(),
             expected_dwarf_values: self.expected_dwarf_values.clone(),
             ..Default::default()
@@ -7345,6 +7649,7 @@ impl Assertions {
         info.ensure_data_segment_count(self.expected_data_segment_count, linker_name)?;
         info.ensure_tag_count(self.expected_tag_count, linker_name)?;
         info.ensure_data_segment_names(&self.expected_data_segment_names, linker_name)?;
+        info.ensure_relocs(&self.expected_wasm_relocs, linker_name)?;
         let obj = object::File::parse(info.bytes.as_slice()).context("Failed to parse Wasm")?;
         self.verify_dwarf_values(&obj, path, linker_name)?;
         self.verify_section_bytes(&obj)?;
