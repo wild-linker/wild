@@ -15,6 +15,9 @@ pub const JAL_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 20)..=((1i64 << 2
 /// C.JAL instruction range: signed 12-bit immediate, 2-byte aligned.
 pub const CJAL_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 11)..=((1i64 << 11) - 1);
 
+/// Global pointer range: signed 12-bit immediate.
+pub const GP_RANGE: std::ops::RangeInclusive<i64> = -(1i64 << 11)..=((1i64 << 11) - 1);
+
 #[inline]
 #[must_use]
 pub fn distance_fits_jal(distance: i64) -> bool {
@@ -25,6 +28,12 @@ pub fn distance_fits_jal(distance: i64) -> bool {
 #[must_use]
 pub fn distance_fits_cjal(distance: i64) -> bool {
     (distance % 2 == 0) && CJAL_RANGE.contains(&distance)
+}
+
+#[inline]
+#[must_use]
+pub fn distance_fits_gp(distance: i64) -> bool {
+    GP_RANGE.contains(&distance)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +59,10 @@ pub enum RelaxationKind {
     /// Rewrite the `rs1` field of an I-type or S-type instruction from the deleted `lui`'s `rd` to
     /// `x0`.
     Lo12Rs1ToZero,
+
+    /// Rewrite the `rs1` field of an I-type or S-type instruction from the deleted `lui`'s `rd` to
+    /// the global pointer `gp`/`x3` register.
+    Lo12Rs1ToGp,
 }
 
 impl RelaxationKind {
@@ -82,6 +95,11 @@ impl RelaxationKind {
             RelaxationKind::Lo12Rs1ToZero => {
                 let word = u32_from_slice(&section_bytes[offset..]);
                 let word = word & !RS1_MASK;
+                section_bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            RelaxationKind::Lo12Rs1ToGp => {
+                let word = u32_from_slice(&section_bytes[offset..]);
+                let word = (word & !RS1_MASK) | (3 << 15);
                 section_bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
@@ -136,6 +154,22 @@ impl RelaxationKind {
             size: RelocationSize::bit_mask_riscv(0, 32, RiscVInstruction::CluiType),
             mask: None,
             range: AllowedRange::new(-(2i64.pow(31)), 2i64.pow(32)),
+            alignment: 1,
+            bias: None,
+            thunkable: false,
+            implicit_addend: false,
+        }
+    }
+
+    /// Returns the `RelocationKindInfo` to use when a LO12 relocation has been relaxed to use the
+    /// global pointer register (x3).
+    #[must_use]
+    pub fn gp_rel_info(instruction: RiscVInstruction) -> RelocationKindInfo {
+        RelocationKindInfo {
+            kind: RelocationKind::GpRelative,
+            size: RelocationSize::bit_mask_riscv(0, 32, instruction),
+            mask: None,
+            range: AllowedRange::new(*GP_RANGE.start(), *GP_RANGE.end() + 1),
             alignment: 1,
             bias: None,
             thunkable: false,
@@ -708,4 +742,15 @@ fn test_riscv_insn_rvcimmediate_mask() {
         insn.write_to_value(u64::from(u16::MAX), false, &mut dest);
         assert_eq!(!mask, u16::from_le_bytes(dest));
     }
+}
+
+#[test]
+fn test_gp_scan_and_write_ranges_agree() {
+    // The scan decides with distance_fits_gp; the writer enforces gp_rel_info's range. If they
+    // disagree at an edge, a relaxation could fail to link (or be missed).
+    let range = RelaxationKind::gp_rel_info(RiscVInstruction::IType).range;
+    for d in [-2049, -2048, 2047, 2048] {
+        assert_eq!(distance_fits_gp(d), range.contains(d), "distance {d}");
+    }
+    assert!(distance_fits_gp(-2048) && !distance_fits_gp(2048));
 }

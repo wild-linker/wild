@@ -236,6 +236,11 @@ pub(crate) trait Arch: Send + Sync + 'static {
         false
     }
 
+    /// Returns the name of the global pointer symbol, if any, for this architecture.
+    fn global_pointer_symbol_name() -> Option<&'static str> {
+        None
+    }
+
     /// Returns true if the given relocation type cannot be used against interposable symbols.
     /// This includes preemptible symbols in shared objects and DSO-provided symbols in
     /// executables. On 64-bit architectures, sub-pointer-size absolute and PC-relative
@@ -297,6 +302,7 @@ pub(crate) trait Arch: Send + Sync + 'static {
         _existing_deltas: Option<&SectionRelaxDeltas>,
         _resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
         _emit_relocs: bool,
+        _gp_address: Option<u64>,
     ) -> (Vec<(u64, u32)>, Option<u64>) {
         // This function should not be called unless `supports_size_reduction_relaxations` returns
         // true in which case this function should be implemented.
@@ -1090,8 +1096,9 @@ pub(crate) trait Platform:
         Ok(())
     }
 
-    /// An opportunity to adjust sizes once symbol resolutions are known. Sections that are adjusted
-    /// must be late in the file since they must not affect any symbol addresses.
+    /// An opportunity to adjust sizes once symbol resolutions are known, or to record values that
+    /// depend on final symbol resolutions. Sections that are adjusted must be late in the file
+    /// since they must not affect any symbol addresses.
     ///
     /// If implementations change section sizes, then they should call
     /// `Layout::refresh_file_layouts`.
@@ -2182,6 +2189,10 @@ pub(crate) trait Args: std::fmt::Debug + Send + Sync + 'static {
     }
 
     fn should_relax(&self) -> bool {
+        false
+    }
+
+    fn should_relax_gp(&self) -> bool {
         false
     }
 

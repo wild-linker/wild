@@ -3991,6 +3991,7 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::SymRelGotBase
         | RelocationKind::PairSubtractionULEB128RiscV
         | RelocationKind::PairSubtractionULEB128LoongArch
+        | RelocationKind::GpRelative
         | RelocationKind::MachoSubtraction => ValueFlags::DIRECT,
         RelocationKind::SymbolSize => ValueFlags::SYMBOL_SIZE,
         RelocationKind::None
@@ -6721,6 +6722,16 @@ fn relaxation_scan_pass<'data, A: Arch>(
         )
     };
 
+    let gp_enabled = symbol_db.args.should_relax()
+        && symbol_db.args.should_relax_gp()
+        && !symbol_db.output_kind.is_shared_object();
+
+    let gp_address = if gp_enabled {
+        find_global_pointer_address::<A>(symbol_db, group_states, section_part_layouts)
+    } else {
+        None
+    };
+
     // Scan each group.
     #[expect(clippy::type_complexity)]
     let group_results: Vec<(OutputSectionPartMap<u64>, Vec<SmallVec<[(usize, u64); 16]>>)> =
@@ -6805,6 +6816,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
                             existing_deltas,
                             &mut resolve_symbol,
                             symbol_db.args.emit_relocs(),
+                            gp_address,
                         );
 
                         if let Some(margin) = min_margin {
@@ -6883,6 +6895,51 @@ fn relaxation_scan_pass<'data, A: Arch>(
     *address_buf = symbol_infos.addresses;
 
     Ok((total_deleted, next_rescan_candidates))
+}
+
+/// Find the output address of the gp symbol. We can't look up this symbol directly at this stage
+/// of the linking process; however we can find its definition in the prelude, which gives an
+/// output section and an offset, and add that offset to where the section currently starts. If
+/// the architecture has no gp symbol, or it isn't defined in the prelude, we return None.
+fn find_global_pointer_address<A: Arch>(
+    symbol_db: &SymbolDb<A::Platform>,
+    group_states: &[GroupState<A::Platform>],
+    section_part_layouts: &OutputSectionPartMap<OutputRecordLayout>,
+) -> Option<u64> {
+    let gp_name = A::global_pointer_symbol_name()?;
+    let gp_id = symbol_db.get_unversioned(&UnversionedSymbolName::prehashed(gp_name.as_bytes()))?;
+    let gp_def_id = symbol_db.definition(gp_id);
+
+    let prelude = group_states
+        .iter()
+        .flat_map(|group| group.files.iter())
+        .find_map(|file| match file {
+            FileLayoutState::Prelude(prelude) => Some(prelude),
+            _ => None,
+        })?;
+    if !prelude.symbol_id_range.contains(gp_def_id) {
+        return None;
+    }
+    let gp_def = prelude
+        .internal_symbols
+        .symbol_definitions
+        .get(prelude.symbol_id_range.id_to_offset(gp_def_id))?;
+    let SymbolPlacement::SectionStartOffset(section_id, offset) = gp_def.placement else {
+        return None;
+    };
+
+    // `gp` falls back to file header like lld, but wild can't recheck passes so if `gp` is at the
+    // file header don't relax.
+    if section_id == output_section_id::FILE_HEADER {
+        return None;
+    }
+
+    let start = section_id
+        .parts::<A::Platform>()
+        .map(|part| section_part_layouts.get(part).mem_offset)
+        .min()?;
+
+    Some(start + offset)
 }
 
 fn perform_iterative_relaxation<'data, A: Arch>(

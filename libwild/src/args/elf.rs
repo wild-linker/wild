@@ -132,6 +132,7 @@ pub struct ElfArgs {
     got_plt_syms: bool,
     pub(crate) b_symbolic: BSymbolicKind,
     pub(crate) relax: bool,
+    pub(crate) relax_gp: bool,
     pub(crate) fix_cortex_a53_843419: bool,
     pub(crate) should_write_linker_identity: bool,
     pub(crate) hash_style: HashStyle,
@@ -466,6 +467,7 @@ impl Default for ElfArgs {
             tbss: None,
             got_plt_syms: false,
             relax: true,
+            relax_gp: false,
             fix_cortex_a53_843419: false,
             hash_style: HashStyle::Both,
             trace: false,
@@ -1569,6 +1571,15 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
 
     parser
         .declare()
+        .long("relax-gp")
+        .help("Enable RISC-V global pointer relative relaxation (instruction relaxation)")
+        .execute(|args, _modifier_stack| {
+            args.relax_gp = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
         .long("fix-cortex-a53-843419")
         .help("Workaround Cortex-A53 erratum 843419")
         .execute(|args, _modifier_stack| {
@@ -1582,6 +1593,15 @@ fn setup_argument_parser() -> ArgumentParser<ElfArgs> {
         .help("Disable relaxation")
         .execute(|args, _modifier_stack| {
             args.relax = false;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("no-relax-gp")
+        .help("Disable RISC-V global pointer relative relaxation")
+        .execute(|args, _modifier_stack| {
+            args.relax_gp = false;
             Ok(())
         });
 
@@ -2589,6 +2609,10 @@ impl platform::Args for ElfArgs {
 
     fn should_relax(&self) -> bool {
         self.relax
+    }
+
+    fn should_relax_gp(&self) -> bool {
+        self.relax_gp
     }
 
     fn sort_sections_by_name(&self) -> bool {

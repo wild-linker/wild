@@ -1163,6 +1163,26 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         }
     }
 
+    fn apply_post_resolution_adjustments(
+        layout: &mut layout::Layout<'_, Self>,
+        _layout_metadata: Self::LayoutMetadata,
+    ) -> Result {
+        if matches!(
+            layout.symbol_db.args.architecture(),
+            Architecture::RiscV32 | Architecture::RiscV64
+        ) {
+            let name =
+                UnversionedSymbolName::prehashed(RISCV_GLOBAL_POINTER_SYMBOL_NAME.as_bytes());
+            layout.format_specific.global_pointer_address = layout
+                .symbol_db
+                .get_unversioned(&name)
+                .and_then(|id| layout.merged_symbol_resolution(id))
+                .map(|res| res.value());
+        }
+
+        Ok(())
+    }
+
     fn is_zero_sized_section_content(section_id: OutputSectionId) -> bool {
         // We always consider empty sections as content except for sframe sections.
         section_id != output_section_id::SFRAME
@@ -6135,6 +6155,9 @@ pub(crate) struct LayoutExt {
     pub(crate) incremental_symbols: Option<crate::incremental_elf::InitialSymbolTable>,
     pub(crate) gnu_property_notes: Vec<GnuProperty>,
     pub(crate) riscv_attributes: RiscVAttributes,
+    /// Final location of __global_pointer$, resolved once so gp-relative relocations don't each
+    /// do a symbol lookup for it.
+    pub(crate) global_pointer_address: Option<u64>,
     pub(crate) eflags: object::elf::FileFlags,
     has_eh_frame_input: bool,
     num_got_plt_header_entries: u64,
@@ -6204,6 +6227,7 @@ impl LayoutExt {
         Ok(Self {
             gnu_property_notes,
             riscv_attributes,
+            global_pointer_address: None,
             eflags,
             has_eh_frame_input,
             num_got_plt_header_entries: A::NUM_GOT_PLT_HEADER_ENTRIES,

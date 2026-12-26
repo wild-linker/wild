@@ -5,6 +5,7 @@ use crate::elf::ElfClass;
 use crate::elf::ElfCrel;
 use crate::elf::ElfRela;
 use crate::elf::PLT_ENTRY_SIZE;
+use crate::elf::RISCV_GLOBAL_POINTER_SYMBOL_NAME;
 use crate::elf::RelocationList;
 use crate::elf::ordered_relocations;
 use crate::ensure;
@@ -29,6 +30,7 @@ use linker_utils::relaxation::SectionRelaxDeltas;
 use linker_utils::riscv::JAL_RANGE;
 use linker_utils::riscv::RelaxationKind;
 use linker_utils::riscv::distance_fits_cjal;
+use linker_utils::riscv::distance_fits_gp;
 use linker_utils::riscv::distance_fits_jal;
 use linker_utils::riscv::relocation_type_from_raw;
 use object::elf::EF_RISCV_RV64ILP32;
@@ -252,7 +254,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         relax_deltas: Option<&SectionRelaxDeltas>,
         sym_addr: u64,
         _section_address: u64,
-        _rel_addend: i64,
+        rel_addend: i64,
         _previous_relocation: Option<PreviousRelocationInfo<object::elf::RelocationType>>,
     ) -> Option<Self::Relaxation>
     where
@@ -324,9 +326,25 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 if let Some(deltas) = relax_deltas {
                     let input_offset = deltas.output_to_input_offset(offset_in_section);
                     if deltas.has_delta_at(input_offset) {
+                        let value = sym_addr.wrapping_add(rel_addend as u64);
+
+                        if RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
+                            return Some(Relaxation {
+                                kind: RelaxationKind::Lo12Rs1ToZero,
+                                rel_info: relocation,
+                                mandatory: false,
+                            });
+                        }
+
+                        let instruction = if relocation_kind == object::elf::R_RISCV_LO12_I {
+                            RiscVInstruction::IType
+                        } else {
+                            RiscVInstruction::SType
+                        };
+
                         return Some(Relaxation {
-                            kind: RelaxationKind::Lo12Rs1ToZero,
-                            rel_info: relocation,
+                            kind: RelaxationKind::Lo12Rs1ToGp,
+                            rel_info: RelaxationKind::gp_rel_info(instruction),
                             mandatory: false,
                         });
                     }
@@ -343,6 +361,10 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         true
     }
 
+    fn global_pointer_symbol_name() -> Option<&'static str> {
+        Some(RISCV_GLOBAL_POINTER_SYMBOL_NAME)
+    }
+
     fn collect_relaxation_deltas(
         object: &<Self::Platform as Platform>::File<'_>,
         section_output_address: u64,
@@ -351,6 +373,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
         existing_deltas: Option<&SectionRelaxDeltas>,
         mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
         emit_relocs: bool,
+        gp_address: Option<u64>,
     ) -> (Vec<(u64, u32)>, Option<u64>) {
         let rvc = object.eflags.contains(EF_RISCV_RVC);
         match relocations {
@@ -362,6 +385,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 &mut resolve_symbol,
                 emit_relocs,
                 rvc,
+                gp_address,
             ),
             RelocationList::Crel(crel_iter) => collect_relaxation_deltas::<C, Self, _>(
                 section_output_address,
@@ -371,6 +395,7 @@ impl<C: ElfClass> crate::platform::Arch for ElfRiscV<C> {
                 &mut resolve_symbol,
                 emit_relocs,
                 rvc,
+                gp_address,
             ),
             RelocationList::Rel(_) => unreachable!(),
         }
@@ -468,6 +493,7 @@ fn collect_relaxation_deltas<
     mut resolve_symbol: impl FnMut(object::SymbolIndex) -> Option<RelaxSymbolInfo>,
     emit_relocs: bool,
     rvc: bool,
+    gp_address: Option<u64>,
 ) -> (Vec<(u64, u32)>, Option<u64>) {
     let mut raw_deltas = Vec::new();
     let mut min_unrelaxed_margin: Option<u64> = None;
@@ -620,7 +646,15 @@ fn collect_relaxation_deltas<
                             u32::from_le_bytes(section_bytes[off..off + 4].try_into().unwrap());
                         let rd = (lui_word >> 7) & 0x1f;
                         let value = (output_address as i64 + addend) as u64;
-                        if !emit_relocs && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE) {
+                        if !emit_relocs
+                            && let Some(gp) = gp_address
+                            && distance_fits_gp(value as i64 - gp as i64)
+                        {
+                            raw_deltas.push((hi20_offset, 4));
+                            new_cumulative_delta += 4;
+                        } else if !emit_relocs
+                            && RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE)
+                        {
                             raw_deltas.push((hi20_offset, 4));
                             new_cumulative_delta += 4;
                         } else if rvc && !emit_relocs && RelaxationKind::rd_valid_for_clui(rd) {
@@ -653,11 +687,15 @@ fn collect_relaxation_deltas<
                     && let Some(info) = resolve_symbol(sym_idx)
                     && !info.is_interposable
                     && !info.is_ifunc
-                    && RelaxationKind::hi20_is_zero(
-                        (info.output_address as i64 + addend) as u64,
-                        C::ADDRESS_SIZE,
-                    )
+                    && {
+                        let value = (info.output_address as i64 + addend) as u64;
+                        RelaxationKind::hi20_is_zero(value, C::ADDRESS_SIZE)
+                            || gp_address
+                                .is_some_and(|gp| distance_fits_gp(value as i64 - gp as i64))
+                    }
                 {
+                    // Mark the LO12 instruction for rewriting. Its lui was deleted, either because
+                    // %hi is zero or because the value is reachable from gp.
                     raw_deltas.push((lo12_offset, 0));
                 }
                 prev_call = None;
