@@ -103,6 +103,7 @@ use object::macho::DYLD_CHAINED_PTR_64_OFFSET;
 use object::macho::DYLD_CHAINED_PTR_START_NONE;
 use object::macho::LC_BUILD_VERSION;
 use object::macho::LC_CODE_SIGNATURE;
+use object::macho::LC_DATA_IN_CODE;
 use object::macho::LC_DYLD_CHAINED_FIXUPS;
 use object::macho::LC_DYLD_EXPORTS_TRIE;
 use object::macho::LC_FUNCTION_STARTS;
@@ -144,7 +145,7 @@ const LE: Endianness = Endianness::Little;
 type MachOLayout<'data> = Layout<'data, MachO>;
 type SymtabEntry = object::macho::Nlist64<Endianness>;
 type ExportsTrieCommand = object::macho::LinkeditDataCommand<Endianness>;
-type FunctionStartsCommand = object::macho::LinkeditDataCommand<Endianness>;
+type LinkeditDataCommand = object::macho::LinkeditDataCommand<Endianness>;
 
 pub(crate) fn write<'data, A: Arch<Platform = MachO>>(
     sized_output: &mut SizedOutput<impl OutputFileData>,
@@ -262,6 +263,11 @@ fn write_prelude<'data>(
     buffers
         .get_mut(part_id::FUNCTION_STARTS)
         .copy_from_slice(&layout.format_specific.function_starts);
+    buffers
+        .get_mut(part_id::DATA_IN_CODE)
+        .copy_from_slice(object::pod::bytes_of_slice(
+            &layout.format_specific.data_in_code,
+        ));
 
     debug_assert_eq!(
         prelude.format_specific.imported_library_file_ids.len(),
@@ -350,7 +356,21 @@ fn write_prelude<'data>(
     write_symtab_command(layout, take_mut(&mut load_command_buffer)?);
 
     if layout.args().function_starts {
-        write_function_starts_command(layout, take_mut(&mut load_command_buffer)?)?;
+        write_linkedit_data_command(
+            layout,
+            take_mut(&mut load_command_buffer)?,
+            LC_FUNCTION_STARTS,
+            output_section_id::FUNCTION_STARTS,
+        )?;
+    }
+
+    if layout.args().data_in_code_info {
+        write_linkedit_data_command(
+            layout,
+            take_mut(&mut load_command_buffer)?,
+            LC_DATA_IN_CODE,
+            output_section_id::DATA_IN_CODE,
+        )?;
     }
 
     write_code_signature_command(layout, take_mut(&mut load_command_buffer)?);
@@ -1244,30 +1264,31 @@ fn write_exports_trie_command(layout: &MachOLayout, command: &mut ExportsTrieCom
     Ok(())
 }
 
-fn write_function_starts_command(
+/// Writes a load command that points at the contents of `section_id` in __LINKEDIT.
+fn write_linkedit_data_command(
     layout: &MachOLayout,
-    command: &mut FunctionStartsCommand,
+    command: &mut LinkeditDataCommand,
+    cmd: object::macho::LoadCommandType,
+    section_id: OutputSectionId,
 ) -> Result {
-    let functions = layout
-        .section_layouts
-        .get(output_section_id::FUNCTION_STARTS);
-    command.cmd.set(LE, LC_FUNCTION_STARTS);
+    let section = layout.section_layouts.get(section_id);
+    command.cmd.set(LE, cmd);
     command
         .cmdsize
-        .set(LE, size_of::<FunctionStartsCommand>() as u32);
+        .set(LE, size_of::<LinkeditDataCommand>() as u32);
     command.dataoff.set(
         LE,
-        functions
+        section
             .file_offset
             .try_into()
-            .context("Mach-O function starts offset exceeds 32 bits")?,
+            .context("Mach-O __LINKEDIT data offset exceeds 32 bits")?,
     );
     command.datasize.set(
         LE,
-        functions
+        section
             .file_size
             .try_into()
-            .context("Mach-O function starts size exceeds 32 bits")?,
+            .context("Mach-O __LINKEDIT data size exceeds 32 bits")?,
     );
     Ok(())
 }

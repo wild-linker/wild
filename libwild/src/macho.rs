@@ -27,6 +27,7 @@ use crate::layout_rules::SectionRule;
 use crate::layout_rules::SectionRuleOutcome;
 use crate::macho::output_section_id::CHAINED_FIXUP_TABLE;
 use crate::macho::output_section_id::CODE_SIGNATURE;
+use crate::macho::output_section_id::DATA_IN_CODE;
 use crate::macho::output_section_id::EXPORTS_TRIE;
 use crate::macho::output_section_id::FUNCTION_STARTS;
 use crate::macho::output_section_id::LOAD_COMMANDS;
@@ -139,6 +140,7 @@ enum SinglePartSectionId {
     ChainedFixupTable,
     ExportsTrie,
     FunctionStarts,
+    DataInCode,
     InitOffsets,
     UnwindInfo,
 
@@ -161,6 +163,7 @@ pub(crate) mod part_id {
     pub(crate) const CHAINED_FIXUP_TABLE: PartId = SinglePartSectionId::ChainedFixupTable.part_id();
     pub(crate) const EXPORTS_TRIE: PartId = SinglePartSectionId::ExportsTrie.part_id();
     pub(crate) const FUNCTION_STARTS: PartId = SinglePartSectionId::FunctionStarts.part_id();
+    pub(crate) const DATA_IN_CODE: PartId = SinglePartSectionId::DataInCode.part_id();
     pub(crate) const INIT_OFFSETS: PartId = SinglePartSectionId::InitOffsets.part_id();
     pub(crate) const COMPACT_UNWIND: PartId = SinglePartSectionId::UnwindInfo.part_id();
 }
@@ -190,6 +193,8 @@ pub(crate) mod output_section_id {
         SinglePartSectionId::ExportsTrie.output_section_id();
     pub(crate) const FUNCTION_STARTS: OutputSectionId =
         SinglePartSectionId::FunctionStarts.output_section_id();
+    pub(crate) const DATA_IN_CODE: OutputSectionId =
+        SinglePartSectionId::DataInCode.output_section_id();
     pub(crate) const INIT_OFFSETS: OutputSectionId =
         SinglePartSectionId::InitOffsets.output_section_id();
     pub(crate) const UNWIND_INFO: OutputSectionId =
@@ -249,6 +254,7 @@ pub(crate) type SymtabCommand = object::macho::SymtabCommand<Endianness>;
 pub(crate) type BuildVersionCommand = object::macho::BuildVersionCommand<Endianness>;
 pub(crate) type BuildToolVersion = object::macho::BuildToolVersion<Endianness>;
 pub(crate) type UuidCommand = object::macho::UuidCommand<Endianness>;
+pub(crate) type DataInCodeEntry = object::macho::DataInCodeEntry<Endianness>;
 
 pub(crate) const CS_SECTION_ALIGNMENT_EXP: u8 = 4;
 pub(crate) const CS_SECTION_ALIGNMENT: u64 = 2u64.pow(CS_SECTION_ALIGNMENT_EXP as u32);
@@ -367,6 +373,8 @@ pub(crate) struct LayoutExt {
     pub(crate) reexports: Vec<Reexport>,
     pub(crate) exports_trie: crate::trie::PreparedTrie,
     pub(crate) function_starts: Vec<u8>,
+    /// Output LC_DATA_IN_CODE entries, sorted by offset.
+    pub(crate) data_in_code: Vec<DataInCodeEntry>,
     /// Imported STUB library symbols, sorted by GOT.
     pub(crate) imported_symbols: Vec<ImportedSymbolWithResolution>,
     /// Additional entries of the chained fixups import table, placed after `imported_symbols`.
@@ -517,6 +525,8 @@ pub(crate) struct Dylib<'data> {
 struct RegularObject<'data> {
     #[debug(skip)]
     pub(crate) sections: SectionTable<'data>,
+    #[debug(skip)]
+    data_in_code: &'data [DataInCodeEntry],
 }
 
 impl<'data> platform::ObjectFile<'data> for File<'data> {
@@ -529,6 +539,7 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         let mut symbols = None;
         let mut sections = None;
         let mut dylib = None;
+        let mut data_in_code = None;
 
         while let Some(command) = commands.next()? {
             if let Some(symtab_command) = command.symtab()? {
@@ -551,6 +562,19 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
                 ensure!(sections.is_none(), "At most one segment command expected");
                 let section_list = segment_command.sections(LE, segment_data)?;
                 sections = Some(section_list);
+            } else if !is_dynamic && command.cmd() == macho::LC_DATA_IN_CODE {
+                ensure!(data_in_code.is_none(), "Duplicate LC_DATA_IN_CODE command");
+                let table = command.data::<macho::LinkeditDataCommand<Endianness>>()?;
+                let size = table.datasize.get(LE) as usize;
+                data_in_code = Some(
+                    object::ReadRef::read_slice_at(
+                        input,
+                        table.dataoff.get(LE).into(),
+                        size / size_of::<DataInCodeEntry>(),
+                    )
+                    .ok()
+                    .context("LC_DATA_IN_CODE table is out of bounds")?,
+                );
             }
         }
 
@@ -559,6 +583,7 @@ impl<'data> platform::ObjectFile<'data> for File<'data> {
         } else {
             ObjectKind::Regular(RegularObject {
                 sections: sections.ok_or("Missing segment command")?,
+                data_in_code: data_in_code.unwrap_or_default(),
             })
         };
 
@@ -1289,6 +1314,7 @@ impl platform::Platform for MachO {
         output_section_id::CHAINED_FIXUP_TABLE,
         output_section_id::EXPORTS_TRIE,
         output_section_id::FUNCTION_STARTS,
+        output_section_id::DATA_IN_CODE,
         output_section_id::CODE_SIGNATURE,
         output_section_id::UNWIND_INFO,
     ];
@@ -1395,6 +1421,7 @@ impl platform::Platform for MachO {
         );
         let exports_trie = exports_trie?;
         let function_starts = function_starts?;
+        let data_in_code = prepare_data_in_code(layout)?;
 
         let signature_header_size =
             (CS_HEADERS_SIZE + code_signature_padded_identifier_size(layout.args())) as usize;
@@ -1403,6 +1430,7 @@ impl platform::Platform for MachO {
             &mut layout.section_part_layouts,
             exports_trie.encoded_size(),
             function_starts.len(),
+            size_of_val(data_in_code.as_slice()),
             signature_header_size,
         );
 
@@ -1411,6 +1439,7 @@ impl platform::Platform for MachO {
         for part_id in [
             part_id::EXPORTS_TRIE,
             part_id::FUNCTION_STARTS,
+            part_id::DATA_IN_CODE,
             part_id::CODE_SIGNATURE,
         ] {
             let part = layout.section_part_layouts.get(part_id);
@@ -1420,6 +1449,7 @@ impl platform::Platform for MachO {
 
         layout.format_specific.exports_trie = exports_trie;
         layout.format_specific.function_starts = function_starts;
+        layout.format_specific.data_in_code = data_in_code;
         layout.refresh_file_layouts(layout::SegmentFileLayout::FromSections)
     }
 
@@ -1656,7 +1686,7 @@ impl platform::Platform for MachO {
             }
             (
                 STRTAB | CHAINED_FIXUP_TABLE | SYMTAB_GLOBAL | EXPORTS_TRIE | FUNCTION_STARTS
-                | CODE_SIGNATURE,
+                | DATA_IN_CODE | CODE_SIGNATURE,
                 _,
             ) => segment_def.name == SegmentName::LINKEDIT,
             (_, SectionKind::Primary(identity)) => {
@@ -1848,6 +1878,7 @@ impl platform::Platform for MachO {
             reexports: finalise_sizes_ext.reexports,
             exports_trie: Default::default(),
             function_starts: Default::default(),
+            data_in_code: Default::default(),
             imported_symbols: address_layout_ext.imported_symbols,
             imports_with_addend: finalise_sizes_ext.imports_with_addend,
             init_function_addresses: address_layout_ext.init_function_addresses,
@@ -2262,6 +2293,10 @@ impl platform::Platform for MachO {
         }
         allocate_load_cmd(size_of::<SymtabCommand>());
         if args.function_starts {
+            allocate_load_cmd(size_of::<object::macho::LinkeditDataCommand<Endianness>>());
+        }
+        // Like ld64 and LLD, emit LC_DATA_IN_CODE even when the table is empty.
+        if args.data_in_code_info {
             allocate_load_cmd(size_of::<object::macho::LinkeditDataCommand<Endianness>>());
         }
         allocate_load_cmd(size_of::<CodeSignatureCommand>());
@@ -2727,6 +2762,11 @@ const SECTION_DEFINITIONS: [BuiltInSectionDetails; NUM_BUILT_IN_SECTIONS] = {
         min_alignment: alignment::USIZE,
         ..DEFAULT_DEFS
     };
+    defs[output_section_id::DATA_IN_CODE.as_usize()] = BuiltInSectionDetails {
+        kind: SectionKind::Primary(SectionIdentity::new(SectionName(b"DATA_IN_CODE"), None)),
+        min_alignment: alignment::USIZE,
+        ..DEFAULT_DEFS
+    };
     defs[output_section_id::CODE_SIGNATURE.as_usize()] = BuiltInSectionDetails {
         kind: SectionKind::Primary(SectionIdentity::new(SectionName(b"CODE_SIGNATURE"), None)),
         min_alignment: Alignment {
@@ -3138,6 +3178,14 @@ impl<'data> File<'data> {
     fn sections(&self) -> &'data [SectionHeader] {
         self.kind.sections()
     }
+
+    /// Entries of the input's LC_DATA_IN_CODE table. Their offsets are section addresses.
+    fn data_in_code(&self) -> &'data [DataInCodeEntry] {
+        match &self.kind {
+            ObjectKind::Regular(regular_object) => regular_object.data_in_code,
+            ObjectKind::Dylib(_) => &[],
+        }
+    }
 }
 
 impl<'data> ObjectKind<'data> {
@@ -3446,6 +3494,7 @@ impl Reexport {
 const LINKEDIT_TAIL: &[OutputSectionId] = &[
     EXPORTS_TRIE,
     FUNCTION_STARTS,
+    DATA_IN_CODE,
     SYMTAB_GLOBAL,
     STRTAB,
     CODE_SIGNATURE,
@@ -3459,6 +3508,7 @@ fn layout_linkedit_tail(
     parts: &mut OutputSectionPartMap<OutputRecordLayout>,
     exports_size: usize,
     function_starts_size: usize,
+    data_in_code_size: usize,
     signature_header_size: usize,
 ) {
     let start = *sections.get(LINKEDIT_TAIL[0]);
@@ -3474,6 +3524,7 @@ fn layout_linkedit_tail(
         let file_size = match section_id {
             EXPORTS_TRIE => exports_size,
             FUNCTION_STARTS => function_starts_size,
+            DATA_IN_CODE => data_in_code_size,
             CODE_SIGNATURE => {
                 signature_header_size + file_offset.div_ceil(CS_BLOCK_SIZE) * CS_HASH_SIZE as usize
             }
@@ -3599,6 +3650,74 @@ fn encode_function_starts(mut addresses: Vec<u64>, image_base: u64) -> Result<Ve
     bytes.push(0);
     bytes.resize(alignment::USIZE.align_up_usize(bytes.len()), 0);
     Ok(bytes)
+}
+
+/// Copies the LC_DATA_IN_CODE entries of the input objects to the output. Input offsets are
+/// section addresses; output offsets are relative to the start of __TEXT. Like LLD and ld64, only
+/// entries in code sections that are part of the output are kept.
+fn prepare_data_in_code(layout: &Layout<'_, MachO>) -> Result<Vec<DataInCodeEntry>> {
+    if !layout.args().data_in_code_info {
+        return Ok(Vec::new());
+    }
+
+    verbose_timing_phase!("Prepare data in code");
+
+    let text_address = text_segment_address(layout)?;
+    let mut entries = layout
+        .group_layouts
+        .par_iter()
+        .try_fold(Vec::new, |mut entries, group| -> Result<Vec<_>> {
+            for file in &group.files {
+                let layout::FileLayout::Object(object) = file else {
+                    continue;
+                };
+
+                for entry in object.object.data_in_code() {
+                    let input_address = u64::from(entry.offset.get(LE));
+                    let Some((section_index, section)) = object
+                        .object
+                        .sections()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, section)| {
+                            let start = section.addr.get(LE);
+                            (start..start + section.size.get(LE)).contains(&input_address)
+                        })
+                        .filter(|(_, section)| section.is_executable())
+                    else {
+                        continue;
+                    };
+
+                    let Some(section_address) = object.section_resolutions[section_index].address()
+                    else {
+                        continue;
+                    };
+
+                    let output_offset = opt_input_to_output(
+                        object.section_relax_deltas.get(section_index),
+                        input_address - section.addr.get(LE),
+                    );
+                    let offset = (section_address + output_offset)
+                        .checked_sub(text_address)
+                        .and_then(|offset| u32::try_from(offset).ok())
+                        .context("Mach-O data in code offset does not fit in 32 bits")?;
+
+                    entries.push(DataInCodeEntry {
+                        offset: object::U32::new(LE, offset),
+                        ..*entry
+                    });
+                }
+            }
+
+            Ok(entries)
+        })
+        .try_reduce(Vec::new, |mut left, mut right| {
+            left.append(&mut right);
+            Ok(left)
+        })?;
+
+    entries.sort_unstable_by_key(|entry| entry.offset.get(LE));
+    Ok(entries)
 }
 
 fn prepare_exports_trie(
@@ -3736,18 +3855,28 @@ mod tests {
     #[test]
     fn place_exports_across_signature_page_boundary() {
         let page = CS_BLOCK_SIZE;
-        for (exports_size, function_starts_size, symtab_offset, signature_offset, pages) in [
-            (0, 0, page, page + 0x30, 2),
-            (127, 0, page + 0x80, page + 0xb0, 2),
+        for (
+            exports_size,
+            function_starts_size,
+            data_in_code_size,
+            symtab_offset,
+            signature_offset,
+            pages,
+        ) in [
+            (0, 0, 0, page, page + 0x30, 2),
+            (127, 0, 0, page + 0x80, page + 0xb0, 2),
             // Closest 16-byte-aligned signature offsets below, at and above a page boundary.
-            (page - 0x40, 0, 2 * page - 0x40, 2 * page - 0x10, 2),
-            (page - 0x30, 0, 2 * page - 0x30, 2 * page, 2),
-            (page - 0x20, 0, 2 * page - 0x20, 2 * page + 0x10, 3),
-            (127, 8, page + 0x88, page + 0xb0, 2),
-            (page - 0x40, 8, 2 * page - 0x38, 2 * page - 0x10, 2),
-            (page - 0x30, 8, 2 * page - 0x28, 2 * page, 2),
-            (page - 0x20, 8, 2 * page - 0x18, 2 * page + 0x10, 3),
-            (0, page + 8, 2 * page + 8, 2 * page + 0x30, 3),
+            (page - 0x40, 0, 0, 2 * page - 0x40, 2 * page - 0x10, 2),
+            (page - 0x30, 0, 0, 2 * page - 0x30, 2 * page, 2),
+            (page - 0x20, 0, 0, 2 * page - 0x20, 2 * page + 0x10, 3),
+            (127, 8, 0, page + 0x88, page + 0xb0, 2),
+            (page - 0x40, 8, 0, 2 * page - 0x38, 2 * page - 0x10, 2),
+            (page - 0x30, 8, 0, 2 * page - 0x28, 2 * page, 2),
+            (page - 0x20, 8, 0, 2 * page - 0x18, 2 * page + 0x10, 3),
+            (0, page + 8, 0, 2 * page + 8, 2 * page + 0x30, 3),
+            (127, 8, 16, page + 0x98, page + 0xc0, 2),
+            (page - 0x30, 0, 8, 2 * page - 0x28, 2 * page, 2),
+            (page - 0x20, 0, 16, 2 * page - 0x10, 2 * page + 0x20, 3),
         ] {
             let mut sections = OutputSectionMap::with_size(SinglePartSectionId::Count as usize);
             let mut parts = OutputSectionPartMap::default();
@@ -3755,6 +3884,7 @@ mod tests {
             for (id, offset, size, alignment) in [
                 (EXPORTS_TRIE, page, 0, alignment::MIN),
                 (FUNCTION_STARTS, page, 0, alignment::USIZE),
+                (DATA_IN_CODE, page, 0, alignment::USIZE),
                 (SYMTAB_GLOBAL, page, 32, alignment::USIZE),
                 (STRTAB, page + 0x20, 7, alignment::MIN),
                 (
@@ -3783,6 +3913,7 @@ mod tests {
                 &mut parts,
                 exports_size,
                 function_starts_size,
+                data_in_code_size,
                 signature_header_size,
             );
 
@@ -3791,7 +3922,12 @@ mod tests {
                 sections.get(FUNCTION_STARTS).file_size,
                 function_starts_size
             );
-            assert_eq!(sections.get(FUNCTION_STARTS).file_end(), symtab_offset);
+            assert_eq!(
+                sections.get(FUNCTION_STARTS).file_end(),
+                sections.get(DATA_IN_CODE).file_offset
+            );
+            assert_eq!(sections.get(DATA_IN_CODE).file_size, data_in_code_size);
+            assert_eq!(sections.get(DATA_IN_CODE).file_end(), symtab_offset);
             assert_eq!(sections.get(SYMTAB_GLOBAL).file_offset, symtab_offset);
             assert_eq!(sections.get(STRTAB).file_offset, symtab_offset + 32);
             let signature = sections.get(CODE_SIGNATURE);
