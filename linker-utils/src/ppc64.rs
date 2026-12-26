@@ -583,7 +583,11 @@ pub const fn relocation_type_from_raw(
             1,
             0,
         ),
-        object::elf::R_PPC64_GOT_PCREL34 => (
+        // The `PLT` variants are what `-fno-plt` code loads the address of a function with. Since
+        // we don't bind lazily, the entry that they refer to is the same GOT entry.
+        object::elf::R_PPC64_GOT_PCREL34
+        | object::elf::R_PPC64_PLT_PCREL34
+        | object::elf::R_PPC64_PLT_PCREL34_NOTOC => (
             RelocationKind::GotRelative,
             RelocationSize::bit_mask_ppc64(0, 34, Ppc64Instruction::Prefixed34),
             AllowedRange::from_bit_size(34, Sign::Signed),
@@ -610,6 +614,8 @@ pub const fn relocation_type_from_raw(
         object::elf::R_PPC64_NONE
         | object::elf::R_PPC64_PLTSEQ
         | object::elf::R_PPC64_PLTCALL
+        | object::elf::R_PPC64_PLTSEQ_NOTOC
+        | object::elf::R_PPC64_PLTCALL_NOTOC
         | object::elf::R_PPC64_PCREL_OPT => (
             RelocationKind::None,
             RelocationSize::ByteSize(0),
