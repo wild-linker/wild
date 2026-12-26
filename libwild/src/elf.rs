@@ -2623,11 +2623,12 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     fn allocate_internal_symbol(
         symbol_id: SymbolId,
         def_info: &InternalSymDefInfo<Elf<C>>,
+        flags: ValueFlags,
         sizes: &mut OutputSectionPartMap<u64>,
         symbol_db: &SymbolDb<Self>,
     ) -> Result {
-        // PROVIDE_HIDDEN symbols are local, others are global
-        let symtab_part = if def_info.symbol.is_hidden() {
+        // Hidden or downgraded internal symbols are local, others are global.
+        let symtab_part = if def_info.symbol.is_hidden() || flags.is_downgraded_to_local() {
             part_id::SYMTAB_LOCAL
         } else {
             part_id::SYMTAB_GLOBAL

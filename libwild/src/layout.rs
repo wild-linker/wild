@@ -559,6 +559,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
 
     let mut symbol_resolutions = SymbolResolutions {
         resolutions: Vec::with_capacity(symbol_db.num_symbols()),
+        overridden_symbol_locations: HashMap::new(),
     };
 
     let mut res_writer = sharded_vec_writer::VecWriter::new(&mut symbol_resolutions.resolutions);
@@ -624,7 +625,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
     let assignment_sources = update_redirect_resolutions(
         symbol_db,
         &mut group_layouts,
-        &mut symbol_resolutions.resolutions,
+        &mut symbol_resolutions,
         &output_sections,
         &section_layouts,
         &merged_section_layouts,
@@ -779,7 +780,7 @@ pub(crate) fn section_after_folding<'a, 'data, P: Platform>(
 fn update_redirect_resolutions<'data, P: Platform>(
     symbol_db: &SymbolDb<'data, P>,
     group_layouts: &mut [GroupLayout<'data, P>],
-    resolutions: &mut [Option<Resolution<P>>],
+    resolutions: &mut SymbolResolutions<P>,
     output_sections: &OutputSections<'data, P>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
     merged_section_layouts: &OutputSectionMap<OutputRecordLayout>,
@@ -836,7 +837,7 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
     input_ref: Option<&InputRef<'data>>,
     internal_symbols: &mut InternalSymbols<'data, P>,
     symbol_db: &SymbolDb<'data, P>,
-    resolutions: &mut [Option<Resolution<P>>],
+    resolutions: &mut SymbolResolutions<P>,
     output_sections: &OutputSections<'data, P>,
     merged_section_layouts: &OutputSectionMap<OutputRecordLayout>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
@@ -866,7 +867,10 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
         if redirect.is_provide() {
             let canonical_symbol_id =
                 canonical_symbol_id.ok_or_else(|| redirect.missing_target(def_info.name))?;
-            if resolutions[canonical_symbol_id.as_usize()].is_none() {
+            // PROVIDE must not replace the value or section of an existing definition.
+            if canonical_symbol_id != range.offset_to_id(i)
+                || resolutions.get(canonical_symbol_id).is_none()
+            {
                 continue;
             }
         }
@@ -908,8 +912,8 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
 
             let canonical_target_id = symbol_db.definition(target_symbol_id);
 
-            let resolution = resolutions[canonical_target_id.as_usize()]
-                .as_ref()
+            let resolution = resolutions
+                .get(canonical_target_id)
                 .ok_or_else(|| redirect.missing_resolution(name))?;
 
             // The target may have been assigned from another symbol itself. Using what was
@@ -922,7 +926,12 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                     .unwrap_or(canonical_target_id),
             );
 
-            let section_id = if range.contains(canonical_target_id)
+            let section_id = if let Some(loc) = resolutions
+                .overridden_symbol_locations
+                .get(&canonical_target_id)
+            {
+                loc.section_id()
+            } else if range.contains(canonical_target_id)
                 && let SymbolPlacement::Redirect(r) = &internal_symbols.symbol_definitions
                     [range.id_to_offset(canonical_target_id)]
                 .placement
@@ -943,11 +952,18 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
         redirect.update_for_evaluated_value(&evaluated);
 
         if let Some(canonical_symbol_id) = canonical_symbol_id {
-            let resolution = resolutions[canonical_symbol_id.as_usize()]
+            let resolution = resolutions.resolutions[canonical_symbol_id.as_usize()]
                 .as_mut()
                 .ok_or_else(|| redirect.missing_resolution(def_info.name))?;
             resolution.raw_value = evaluated.value;
-            if evaluated.is_absolute() {
+            if !range.contains(canonical_symbol_id) {
+                resolutions
+                    .overridden_symbol_locations
+                    .insert(canonical_symbol_id, redirect.loc.clone());
+                resolution
+                    .flags
+                    .set(ValueFlags::ABSOLUTE, evaluated.is_absolute());
+            } else if evaluated.is_absolute() {
                 resolution.flags |= ValueFlags::ABSOLUTE;
             }
             match source {
@@ -1358,6 +1374,10 @@ pub(crate) struct SegmentLayout {
 #[derive(Debug)]
 pub(crate) struct SymbolResolutions<P: Platform> {
     resolutions: Vec<Option<Resolution<P>>>,
+
+    /// A script assignment can replace a definition from another input without
+    /// changing its canonical symbol ID. Keep its new location alongside its value.
+    pub(crate) overridden_symbol_locations: HashMap<SymbolId, SymbolLoc>,
 }
 
 impl<P: Platform> SymbolResolutions<P> {
@@ -1864,7 +1884,7 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for LinkerScriptLayoutSt
         let offset = self.symbol_id_range.id_to_offset(symbol_id);
         let def_info = &self.internal_symbols.symbol_definitions[offset];
         InternalSymbols::activate_symbol_def::<A>(
-            common, symbol_id, def_info, resources, queue, scope,
+            common, symbol_id, def_info, true, resources, queue, scope,
         )
     }
 }
@@ -4229,14 +4249,14 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             symbol_db,
             |symbol_id, def_info| {
                 if def_info.name.is_empty() {
-                    return false;
+                    return None;
                 }
 
                 let flags = per_symbol_flags.flags_for_symbol(symbol_id);
 
                 // If the symbol is referenced, then we keep it.
                 if flags.has_resolution() {
-                    return true;
+                    return Some(flags);
                 }
 
                 // We don't emit unreferenced symbols that are outside their own section.
@@ -4245,7 +4265,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                     SymbolPlacement::LoadBaseAddress
                         | SymbolPlacement::SectionStart(output_section_id::FILE_HEADER)
                 ) {
-                    return false;
+                    return None;
                 }
 
                 // We always emit symbols that the user requested be undefined.
@@ -4268,9 +4288,10 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                     // Mark the symbol as referenced so that we later generate a resolution for
                     // it and subsequently write it to the symbol table.
                     per_symbol_flags.set_flag(symbol_id, ValueFlags::DIRECT);
+                    Some(per_symbol_flags.flags_for_symbol(symbol_id))
+                } else {
+                    None
                 }
-
-                should_emit
             },
         )
     }
@@ -4615,11 +4636,18 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
             }
 
             let symbol_id = self.start_symbol_id.add_usize(offset);
-            if !resources.symbol_db.is_canonical(symbol_id) {
-                continue;
-            }
+            let canonical_id = resources.symbol_db.definition(symbol_id);
+            let should_export = self.symbol_id_range().contains(canonical_id);
 
-            Self::activate_symbol_def::<A>(common, symbol_id, def_info, resources, queue, scope)?;
+            Self::activate_symbol_def::<A>(
+                common,
+                canonical_id,
+                def_info,
+                should_export,
+                resources,
+                queue,
+                scope,
+            )?;
         }
 
         Ok(())
@@ -4629,6 +4657,7 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
         common: &mut CommonGroupState<'data, P>,
         symbol_id: SymbolId,
         def_info: &InternalSymDefInfo<'data, P>,
+        should_export: bool,
         resources: &'scope GraphResources<'data, 'scope, P>,
         queue: &mut LocalWorkQueue<P>,
         scope: &Scope<'scope>,
@@ -4658,7 +4687,13 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
             load_expression_referenced_symbols::<A>(resources, queue, scope, &redirect.expression);
         }
 
-        if def_info.symbol.is_hidden() || def_info.name.is_empty() {
+        let flags = resources.per_symbol_flags.flags_for_symbol(symbol_id);
+        if !should_export
+            || def_info.symbol.is_hidden()
+            || def_info.name.is_empty()
+            || flags.is_downgraded_to_local()
+            || flags.contains(ValueFlags::HIDDEN)
+        {
             return Ok(());
         }
 
@@ -4678,7 +4713,7 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
         &self,
         sizes: &mut OutputSectionPartMap<u64>,
         symbol_db: &SymbolDb<'data, P>,
-        mut should_keep_symbol: impl FnMut(SymbolId, &InternalSymDefInfo<P>) -> bool,
+        mut kept_symbol_flags: impl FnMut(SymbolId, &InternalSymDefInfo<P>) -> Option<ValueFlags>,
     ) -> Result {
         // Allocate space in the symbol table for the symbols that we define.
         for (index, def_info) in self.symbol_definitions.iter().enumerate() {
@@ -4690,11 +4725,11 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
                 continue;
             }
 
-            if !should_keep_symbol(symbol_id, def_info) {
+            let Some(flags) = kept_symbol_flags(symbol_id, def_info) else {
                 continue;
-            }
+            };
 
-            P::allocate_internal_symbol(symbol_id, def_info, sizes, symbol_db)?;
+            P::allocate_internal_symbol(symbol_id, def_info, flags, sizes, symbol_db)?;
         }
         Ok(())
     }
@@ -4924,9 +4959,8 @@ impl<'data, P: Platform> SyntheticSymbolsLayoutState<'data, P> {
                 symbol_db,
                 |symbol_id, _| {
                     // For user-defined start/stop symbols, we only emit them if they're referenced.
-                    per_symbol_flags
-                        .flags_for_symbol(symbol_id)
-                        .has_resolution()
+                    let flags = per_symbol_flags.flags_for_symbol(symbol_id);
+                    flags.has_resolution().then_some(flags)
                 },
             )?;
         }
@@ -7888,9 +7922,8 @@ impl<'data, P: Platform> LinkerScriptLayoutState<'data, P> {
             &mut common.mem_sizes,
             resources.symbol_db,
             |symbol_id, _info| {
-                per_symbol_flags
-                    .flags_for_symbol(symbol_id)
-                    .has_resolution()
+                let flags = per_symbol_flags.flags_for_symbol(symbol_id);
+                flags.has_resolution().then_some(flags)
             },
         )?;
 

@@ -3170,6 +3170,22 @@ fn symbol_versions_by_name<'data>(
             let Ok(name) = sym.name_bytes() else { continue };
 
             if let hashbrown::hash_map::Entry::Occupied(mut entry) = by_name.entry(name) {
+                // Only the first binary has a layout. A script may have made the symbol
+                // absolute or moved it to a different output section, so it can no longer
+                // be used to infer the start of its original input section.
+                if object_index == 0
+                    && match sym.section() {
+                        object::SymbolSection::Absolute => true,
+                        object::SymbolSection::Section(index) => layout
+                            .get_section_info(entry.get().original.section_id)
+                            .zip(obj.file.section_by_index(index).ok())
+                            .is_some_and(|(input, output)| !input.is_in_output_section(&output)),
+                        _ => false,
+                    }
+                {
+                    entry.remove_entry();
+                    continue;
+                }
                 if entry.get().addresses_by_binary.len() == object_index {
                     entry.get_mut().addresses_by_binary.push(sym.address());
                 } else {

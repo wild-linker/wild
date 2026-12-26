@@ -21,6 +21,7 @@ end lists the features required to link the Linux kernel.
 | `VERSION { ... }` | ✅ | |
 | `PROVIDE(sym = expr)` | ✅ | |
 | `PROVIDE_HIDDEN(sym = expr)` | ✅ | |
+| `HIDDEN(sym = expr)` | ✅ | |
 | `ASSERT(expr, "msg")` | ✅ | |
 | `MEMORY { ... }` | 🧪 | Region parsing supported; attribute flags and `>region` placement not yet implemented |
 | `REGION_ALIAS(alias, region)` | ❌ | |
@@ -43,6 +44,7 @@ end lists the features required to link the Linux kernel.
 | `KEEP(...)` to prevent garbage collection | ✅ | |
 | `PROVIDE(sym = expr)` inside sections | ✅ | |
 | `PROVIDE_HIDDEN(sym = expr)` inside sections | ✅ | |
+| `HIDDEN(sym = expr)` inside sections | ✅ | |
 | Symbol assignment inside sections (`sym = .`) | ✅ | |
 | Location counter assignment (`. = expr`) | 🧪 | constant expressions (e.g. `. = 0x1000 * 2`) are supported |
 | `ALIGN(n)` on the location counter (`. = ALIGN(n)`) | ✅ | |
