@@ -5383,7 +5383,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
 
         tracing::debug!(loaded_section = %self.object.section_display_name(section_index), file = %self.input);
 
-        self.sections[section_index.0] = if unloaded.needs_sorting
+        self.sections[section_index.0] = if unloaded.sort_kind.is_sorted()
             && P::is_special_section(self.object.section_name(section_index).unwrap_or_default())
         {
             P::record_loaded_special_section(&mut self.format_specific, section_index.into());
@@ -5393,7 +5393,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
                 section,
                 is_debug_info: false,
             })
-        } else if unloaded.needs_sorting {
+        } else if unloaded.sort_kind.is_sorted() {
             self.script_sorted_sections.push(ScriptSortedSectionDetail {
                 index: section_index.into(),
                 sort_kind: unloaded.sort_kind,

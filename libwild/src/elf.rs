@@ -1590,7 +1590,7 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         let needs_sorting = matches!(
             &state.sections[section_index.0],
             SectionSlot::Unloaded(section) | SectionSlot::MustLoad(section)
-                if section.needs_sorting
+                if section.sort_kind.is_sorted()
         );
         let relocations_before = DynamicRelocationSizes::allocated::<C, A>(common);
 

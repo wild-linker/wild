@@ -1493,11 +1493,7 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
         .parse_next(input)?
         .unwrap_or_default();
     let sort_kw = opt(parse_sort).parse_next(input)?;
-    let sort_kind = match sort_kw {
-        Some(SortKind::Name) => SortKind::Name,
-        Some(SortKind::InitPriority) => SortKind::InitPriority,
-        Some(SortKind::Alignment | SortKind::None) | None => SortKind::None,
-    };
+    let sort_kind = sort_kw.unwrap_or_default();
 
     if sort_kw.is_some() {
         skip_comments_and_whitespace(input)?;
