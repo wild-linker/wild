@@ -1931,7 +1931,7 @@ enum Architecture {
     Ppc64,
     #[strum(serialize = "riscv32")]
     RiscV32,
-    #[strum(serialize = "i386")]
+    #[strum(serialize = "i686", serialize = "i386")]
     I386,
     #[strum(serialize = "wasm32")]
     Wasm32,
@@ -2156,6 +2156,10 @@ fn get_host_architecture() -> Architecture {
     #[cfg(target_arch = "riscv32")]
     {
         Architecture::RiscV32
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Architecture::I386
     }
 }
 

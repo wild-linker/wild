@@ -110,6 +110,10 @@ tests = [
   "arch-loongarch64-emit-relocs-tlsdesc-relax.sh",
 ]
 
+[skipped_groups.arch_i386]
+reason = "I386 specific tests"
+tests = ["arch-i686-emit-relocs-relax.sh"]
+
 [skipped_groups.tls]
 reason = "Related to TLS"
 tests = ["tls-common.sh", "tls-le-error.sh"]

@@ -123,6 +123,7 @@ fn addend_applies_to_symbol(kind: RelocationKind) -> bool {
             | RelocationKind::SymRelGotBase
             | RelocationKind::DtpOff
             | RelocationKind::TpOff
+            | RelocationKind::TpOffNeg
     )
 }
 

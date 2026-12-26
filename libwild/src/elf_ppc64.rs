@@ -96,24 +96,25 @@ impl crate::platform::Arch for ElfPpc64 {
         bail!("ppc64 PLT stubs address the GOT from the TOC. The TOC base is required");
     }
 
-    fn write_plt_entry_with_toc(
+    fn write_plt_entry_with_got_base(
         plt_entry: &mut [u8],
         got_address: u64,
         _plt_address: u64,
-        toc_base: u64,
+        got_base: u64,
+        _is_pic: bool,
     ) -> crate::error::Result {
-        let offset = (got_address as i64).wrapping_sub(toc_base as i64);
+        let offset = (got_address as i64).wrapping_sub(got_base as i64);
         let Some(ha) = offset
             .checked_add(0x8000)
             .and_then(|adjusted| i16::try_from(adjusted >> 16).ok())
         else {
             bail!(
-                "ppc64 PLT stub GOT displacement {offset:#x} from TOC {toc_base:#x} does not fit in a signed 32-bit TOC-relative immediate"
+                "ppc64 PLT stub GOT displacement {offset:#x} from TOC {got_base:#x} does not fit in a signed 32-bit TOC-relative immediate"
             );
         };
         ensure!(
             (offset & 3) == 0,
-            "ppc64 PLT stub GOT displacement {offset:#x} from TOC {toc_base:#x} is not 4-byte aligned"
+            "ppc64 PLT stub GOT displacement {offset:#x} from TOC {got_base:#x} is not 4-byte aligned"
         );
         let ha = u32::from(ha as u16);
         let lo = (offset as u32) & 0xfffc;

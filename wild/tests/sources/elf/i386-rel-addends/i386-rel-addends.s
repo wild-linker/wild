@@ -33,6 +33,21 @@
 //#DiffIgnore:.dynamic.DT_RELCOUNT
 //#DiffIgnore:dynsym.marker.section
 
+//#AbstractConfig:shared:default
+//#Mode:dynamic
+//#LinkArgs:-shared
+//#ExpectSection:.rel.dyn size=8
+//#ExpectSectionBytes:.data=0x04000000
+
+//#Config:dynamic32:shared
+//#Object:dynamic32.s
+
+//#Config:size32:shared
+// LLVM's assembler and LLD don't support R_386_SIZE32.
+//#CompArgs:-fno-integrated-as
+//#ReferenceLinkers:bfd
+//#Object:size32.s
+
 .text
 .globl _start
 _start:

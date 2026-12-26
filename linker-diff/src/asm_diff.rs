@@ -2065,6 +2065,8 @@ pub(crate) enum BasicValueKind {
 
     TlsOffset,
 
+    TlsOffsetNeg,
+
     Aarch64TlsOffset,
 
     TlsGd,
@@ -2645,6 +2647,18 @@ impl<'data> RelaxationTester<'data> {
                                 OutputKind::SharedObject => elf_symbol.address(),
                             }
                         }
+                        ValueKind::Unwrapped(BasicValueKind::TlsOffsetNeg) => {
+                            match self.bin.address_index.bin_attributes.output_kind {
+                                OutputKind::Executable => {
+                                    *merged_value = i64::from(*merged_value as i32) as u64;
+                                    self.bin
+                                        .address_index
+                                        .tls_tp_offset
+                                        .wrapping_sub(elf_symbol.address())
+                                }
+                                OutputKind::SharedObject => elf_symbol.address().wrapping_neg(),
+                            }
+                        }
                         ValueKind::Unwrapped(BasicValueKind::Aarch64TlsOffset) => {
                             elf_symbol.address() + self.bin.address_index.aarch64_tls_offset_bias
                         }
@@ -2820,8 +2834,25 @@ impl<'data> RelaxationTester<'data> {
             | RelocationKind::GotTpOffLoongArch64
             | RelocationKind::GotRelative
             | RelocationKind::GotRelativeLoongArch64 => self.section_address + offset,
+            RelocationKind::GotRelGotBase => {
+                // On i386, R_386_GOT32 encodes both absolute GOT access and GOT-base-relative
+                // access. ModRM byte to distinguish the two.
+                let is_i386_abs_got = self.bin.file.architecture() == object::Architecture::I386
+                    && offset > 0
+                    && self
+                        .section_bytes
+                        .and_then(|bytes| bytes.get(offset as usize - 1))
+                        .is_some_and(|b| (b & 0xc7) == 0x5);
+                if is_i386_abs_got {
+                    0
+                } else {
+                    self.bin
+                        .address_index
+                        .got_base_address
+                        .context("Missing GOT base address")?
+                }
+            }
             RelocationKind::SymRelGotBase
-            | RelocationKind::GotRelGotBase
             | RelocationKind::TlsGdGotBase
             | RelocationKind::GotTpOffGotBase
             | RelocationKind::TlsLdGotBase
@@ -2847,6 +2878,7 @@ impl<'data> RelaxationTester<'data> {
             | RelocationKind::TlsLdGot
             | RelocationKind::DtpOff
             | RelocationKind::TpOff
+            | RelocationKind::TpOffNeg
             | RelocationKind::TlsDescCall
             | RelocationKind::TlsMarker
             | RelocationKind::PairSubtractionULEB128RiscV
@@ -3063,6 +3095,7 @@ fn value_kind_for_relocation<A: Arch>(
         | RelocationKind::GotRelativeLoongArch64 => ValueKind::Got(BasicValueKind::Pointer),
         RelocationKind::DtpOff => ValueKind::Unwrapped(BasicValueKind::TlsOffset),
         RelocationKind::TpOff => ValueKind::Unwrapped(A::get_basic_value_for_tp_offset()),
+        RelocationKind::TpOffNeg => ValueKind::Unwrapped(BasicValueKind::TlsOffsetNeg),
         RelocationKind::GotTpOff
         | RelocationKind::GotTpOffLoongArch64
         | RelocationKind::GotTpOffGot
@@ -4111,15 +4144,27 @@ impl<'data> GotIndex<'data> {
                 None
             };
 
+            let rel_addend = if rel.has_implicit_addend() {
+                read_bytes(bin.file, got_address, entry_size)
+                    .and_then(|bytes| match entry_size {
+                        4 => Some(i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))),
+                        8 => Some(i64::from_le_bytes(bytes.try_into().unwrap())),
+                        _ => unreachable!(),
+                    })
+                    .unwrap()
+            } else {
+                rel.addend()
+            };
+
             match dynamic_relocation_kind {
                 DynamicRelocationKind::Relative => {
                     Ok(Referent::UnmatchedAddress(UnmatchedAddress {
-                        address: rel.addend() as u64,
+                        address: rel_addend as u64,
                         ..Default::default()
                     }))
                 }
                 DynamicRelocationKind::Irelative => Ok(Referent::IFunc(determine_ifunc_name(
-                    rel.addend() as u64,
+                    rel_addend as u64,
                     bin,
                 ))),
                 DynamicRelocationKind::DtpMod => {
@@ -4252,6 +4297,7 @@ impl<'data> GotIndex<'data> {
                 | RelocationKind::TlsLdGotBase
                 | RelocationKind::DtpOff
                 | RelocationKind::TpOff
+                | RelocationKind::TpOffNeg
                 | RelocationKind::TlsDesc
                 | RelocationKind::TlsDescLoongArch64
                 | RelocationKind::TlsDescGot
@@ -4456,6 +4502,26 @@ fn read_value(info: RelocationKindInfo, value_bytes: &[u8]) -> Result<u64> {
             let value = u32_from_slice(value_bytes);
             if info.range == AllowedRange::from_byte_size(4, Sign::Signed) {
                 Ok(i64::from(value as i32) as u64)
+            } else {
+                Ok(u64::from(value))
+            }
+        }
+        RelocationSize::ByteSize(2) => {
+            let value = u16::from_le_bytes(
+                *value_bytes
+                    .first_chunk::<2>()
+                    .context("Invalid relocation offset")?,
+            );
+            if info.range == AllowedRange::from_byte_size(2, Sign::Signed) {
+                Ok(i64::from(value as i16) as u64)
+            } else {
+                Ok(u64::from(value))
+            }
+        }
+        RelocationSize::ByteSize(1) => {
+            let value = *value_bytes.first().context("Invalid relocation offset")?;
+            if info.range == AllowedRange::from_byte_size(1, Sign::Signed) {
+                Ok(i64::from(value as i8) as u64)
             } else {
                 Ok(u64::from(value))
             }
