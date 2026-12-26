@@ -2374,6 +2374,7 @@ impl platform::Platform for MachO {
     fn allocate_internal_symbol(
         _symbol_id: crate::symbol_db::SymbolId,
         _def_info: &crate::parsing::InternalSymDefInfo<Self>,
+        _flags: crate::value_flags::ValueFlags,
         _sizes: &mut crate::output_section_part_map::OutputSectionPartMap<u64>,
         _symbol_db: &crate::symbol_db::SymbolDb<Self>,
     ) -> Result {

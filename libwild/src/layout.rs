@@ -1864,7 +1864,7 @@ impl<'data, P: Platform> SymbolRequestHandler<'data, P> for LinkerScriptLayoutSt
         let offset = self.symbol_id_range.id_to_offset(symbol_id);
         let def_info = &self.internal_symbols.symbol_definitions[offset];
         InternalSymbols::activate_symbol_def::<A>(
-            common, symbol_id, def_info, resources, queue, scope,
+            common, symbol_id, def_info, true, resources, queue, scope,
         )
     }
 }
@@ -4229,14 +4229,14 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
             symbol_db,
             |symbol_id, def_info| {
                 if def_info.name.is_empty() {
-                    return false;
+                    return None;
                 }
 
                 let flags = per_symbol_flags.flags_for_symbol(symbol_id);
 
                 // If the symbol is referenced, then we keep it.
                 if flags.has_resolution() {
-                    return true;
+                    return Some(flags);
                 }
 
                 // We don't emit unreferenced symbols that are outside their own section.
@@ -4245,7 +4245,7 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                     SymbolPlacement::LoadBaseAddress
                         | SymbolPlacement::SectionStart(output_section_id::FILE_HEADER)
                 ) {
-                    return false;
+                    return None;
                 }
 
                 // We always emit symbols that the user requested be undefined.
@@ -4268,9 +4268,10 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                     // Mark the symbol as referenced so that we later generate a resolution for
                     // it and subsequently write it to the symbol table.
                     per_symbol_flags.set_flag(symbol_id, ValueFlags::DIRECT);
+                    Some(per_symbol_flags.flags_for_symbol(symbol_id))
+                } else {
+                    None
                 }
-
-                should_emit
             },
         )
     }
@@ -4615,11 +4616,18 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
             }
 
             let symbol_id = self.start_symbol_id.add_usize(offset);
-            if !resources.symbol_db.is_canonical(symbol_id) {
-                continue;
-            }
+            let canonical_id = resources.symbol_db.definition(symbol_id);
+            let should_export = self.symbol_id_range().contains(canonical_id);
 
-            Self::activate_symbol_def::<A>(common, symbol_id, def_info, resources, queue, scope)?;
+            Self::activate_symbol_def::<A>(
+                common,
+                canonical_id,
+                def_info,
+                should_export,
+                resources,
+                queue,
+                scope,
+            )?;
         }
 
         Ok(())
@@ -4629,6 +4637,7 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
         common: &mut CommonGroupState<'data, P>,
         symbol_id: SymbolId,
         def_info: &InternalSymDefInfo<'data, P>,
+        should_export: bool,
         resources: &'scope GraphResources<'data, 'scope, P>,
         queue: &mut LocalWorkQueue<P>,
         scope: &Scope<'scope>,
@@ -4658,7 +4667,13 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
             load_expression_referenced_symbols::<A>(resources, queue, scope, &redirect.expression);
         }
 
-        if def_info.symbol.is_hidden() || def_info.name.is_empty() {
+        let flags = resources.per_symbol_flags.flags_for_symbol(symbol_id);
+        if !should_export
+            || def_info.symbol.is_hidden()
+            || def_info.name.is_empty()
+            || flags.is_downgraded_to_local()
+            || flags.contains(ValueFlags::HIDDEN)
+        {
             return Ok(());
         }
 
@@ -4678,7 +4693,7 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
         &self,
         sizes: &mut OutputSectionPartMap<u64>,
         symbol_db: &SymbolDb<'data, P>,
-        mut should_keep_symbol: impl FnMut(SymbolId, &InternalSymDefInfo<P>) -> bool,
+        mut kept_symbol_flags: impl FnMut(SymbolId, &InternalSymDefInfo<P>) -> Option<ValueFlags>,
     ) -> Result {
         // Allocate space in the symbol table for the symbols that we define.
         for (index, def_info) in self.symbol_definitions.iter().enumerate() {
@@ -4690,11 +4705,11 @@ impl<'data, P: Platform> InternalSymbols<'data, P> {
                 continue;
             }
 
-            if !should_keep_symbol(symbol_id, def_info) {
+            let Some(flags) = kept_symbol_flags(symbol_id, def_info) else {
                 continue;
-            }
+            };
 
-            P::allocate_internal_symbol(symbol_id, def_info, sizes, symbol_db)?;
+            P::allocate_internal_symbol(symbol_id, def_info, flags, sizes, symbol_db)?;
         }
         Ok(())
     }
@@ -4924,9 +4939,8 @@ impl<'data, P: Platform> SyntheticSymbolsLayoutState<'data, P> {
                 symbol_db,
                 |symbol_id, _| {
                     // For user-defined start/stop symbols, we only emit them if they're referenced.
-                    per_symbol_flags
-                        .flags_for_symbol(symbol_id)
-                        .has_resolution()
+                    let flags = per_symbol_flags.flags_for_symbol(symbol_id);
+                    flags.has_resolution().then_some(flags)
                 },
             )?;
         }
@@ -7888,9 +7902,8 @@ impl<'data, P: Platform> LinkerScriptLayoutState<'data, P> {
             &mut common.mem_sizes,
             resources.symbol_db,
             |symbol_id, _info| {
-                per_symbol_flags
-                    .flags_for_symbol(symbol_id)
-                    .has_resolution()
+                let flags = per_symbol_flags.flags_for_symbol(symbol_id);
+                flags.has_resolution().then_some(flags)
             },
         )?;
 

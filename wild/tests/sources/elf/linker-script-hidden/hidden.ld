@@ -1,4 +1,10 @@
 HIDDEN(top_hidden = 0x42);
+from_script = 1;
+HIDDEN(from_script = 0x43);
+HIDDEN(from_script_rev = 0x45);
+from_script_rev = 0x46;
+HIDDEN(from_object = 0x44);
+HIDDEN(from_weak_object = 0x47);
 PROVIDE_HIDDEN(unused_provide = 0x42);
 SECTIONS {
   .data : {

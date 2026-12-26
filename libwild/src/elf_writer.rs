@@ -2653,7 +2653,8 @@ fn active_internal_symbols<'a, C: ElfClass>(
                 return None;
             }
             let resolution = *layout.local_symbol_resolution(symbol_id)?;
-            let is_local = platform::Symbol::is_hidden(&def_info.symbol);
+            let is_local = platform::Symbol::is_hidden(&def_info.symbol)
+                || resolution.flags.is_downgraded_to_local();
             Some((symbol_id, def_info, resolution, is_local))
         })
 }
@@ -7490,7 +7491,7 @@ fn write_internal_symbols<C: ElfClass>(
             .with_context(|| format!("Failed to write {}", layout.symbol_debug(symbol_id)))?;
 
         entry.set_binding_and_type(st_bind, st_type);
-        if is_local {
+        if is_local || resolution.flags.contains(ValueFlags::HIDDEN) {
             entry.set_other(object::elf::STV_HIDDEN.into());
         }
     }

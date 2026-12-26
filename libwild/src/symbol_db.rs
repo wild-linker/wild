@@ -720,7 +720,27 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
                 obj_symbol.visibility()
             }
             Group::StubLibraries(_) => Visibility::Default,
-            Group::LinkerScripts(_) => Visibility::Default,
+            Group::LinkerScripts(scripts) => {
+                let script = &scripts[file_id.file()];
+                let local_index = symbol_id.to_input(script.symbol_id_range);
+                if script
+                    .parsed
+                    .symbol_defs
+                    .get(local_index.0)
+                    .is_some_and(|def| {
+                        def.symbol.is_hidden()
+                            && !matches!(
+                                &def.placement,
+                                crate::parsing::SymbolPlacement::Redirect(redirect)
+                                    if redirect.is_provide()
+                            )
+                    })
+                {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Default
+                }
+            }
             Group::SyntheticSymbols(_) => Visibility::Default,
             Group::LtoInputs(lto_objects) => {
                 lto_objects[file_id.file()].symbol_visibility(symbol_id)

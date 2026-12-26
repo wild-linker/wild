@@ -1247,6 +1247,7 @@ pub(crate) trait Platform:
     fn allocate_internal_symbol(
         _symbol_id: SymbolId,
         _def_info: &InternalSymDefInfo<Self>,
+        _flags: ValueFlags,
         _sizes: &mut OutputSectionPartMap<u64>,
         _symbol_db: &SymbolDb<Self>,
     ) -> Result {
