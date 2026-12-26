@@ -5,8 +5,12 @@
 //#ExpectSym:top_hidden is_abs=true,address=0x42,binding=local
 //#ExpectSym:from_script is_abs=true,address=0x43,binding=local
 //#ExpectSym:from_script_rev is_abs=true,address=0x46,binding=local
-//#ExpectSym:from_object address=0x44,binding=local
-//#ExpectSym:from_weak_object address=0x47,binding=local
+//#ExpectSym:from_object is_abs=true,address=0x44,binding=local
+//#ExpectSym:from_weak_object is_abs=true,address=0x47,binding=local
+//#ExpectSym:plain_object is_abs=true,address=0x48
+//#ExpectDynSym:plain_object is_abs=true,address=0x48
+//#ExpectSym:section_object section=".other",binding=local
+//#NoDynSym:section_object
 //#ExpectSym:data_start section=".data",binding=local
 //#ExpectSym:data_end section=".data",binding=local
 //#ExpectSym:inner_abs is_abs=true,address=0x30,binding=local
@@ -19,8 +23,12 @@
 //#NoDynSym:data_end
 //#NoDynSym:inner_abs
 //#NoSym:unused_provide
-//#ExpectDynSym:public_data
+//#ExpectSym:public_data section=".data"
+//#ExpectDynSym:public_data section=".data"
 
 int public_data = 42;
 int from_object = 1;
 __attribute__((weak)) int from_weak_object = 2;
+int plain_object = 3;
+int section_object = 4;
+__attribute__((section(".other"))) int other_data = 5;

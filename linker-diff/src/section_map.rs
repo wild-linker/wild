@@ -411,6 +411,11 @@ pub(crate) struct InputSectionId {
 }
 
 impl<'data> SectionInfo<'data> {
+    pub(crate) fn is_in_output_section(&self, section: &object::Section) -> bool {
+        (section.address()..section.address().saturating_add(section.size()))
+            .contains(&self.addresses.start)
+    }
+
     pub(crate) fn index(&self) -> object::SectionIndex {
         self.section_id.section_index
     }

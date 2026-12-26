@@ -1891,7 +1891,14 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
     ) -> Result {
         let e = LittleEndian;
 
-        let entry = if let Some(section_index) = object.object.symbol_section(sym, sym_index)? {
+        let entry = if let Some(loc) = layout
+            .symbol_resolutions
+            .overridden_symbol_locations
+            .get(&symbol_id)
+        {
+            let section = redirect_symbol_section(layout, loc);
+            Some(self.copy_symbol_to_section(sym, name, section, value, flags)?)
+        } else if let Some(section_index) = object.object.symbol_section(sym, sym_index)? {
             self.copy_symbol_with_section(
                 sym,
                 symbol_id,
@@ -7084,6 +7091,14 @@ fn get_symbol_attributes<C: ElfClass>(
             FileLayout::Object(obj) => {
                 let local_index = symbol_id.to_input(obj.symbol_id_range);
                 let sym = obj.object.symbol(local_index)?;
+
+                if let Some(loc) = layout
+                    .symbol_resolutions
+                    .overridden_symbol_locations
+                    .get(&symbol_id)
+                {
+                    break (redirect_symbol_section(layout, loc), sym.st_type());
+                }
 
                 let shndx = obj
                     .object

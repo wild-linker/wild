@@ -559,6 +559,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
 
     let mut symbol_resolutions = SymbolResolutions {
         resolutions: Vec::with_capacity(symbol_db.num_symbols()),
+        overridden_symbol_locations: HashMap::new(),
     };
 
     let mut res_writer = sharded_vec_writer::VecWriter::new(&mut symbol_resolutions.resolutions);
@@ -624,7 +625,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
     let assignment_sources = update_redirect_resolutions(
         symbol_db,
         &mut group_layouts,
-        &mut symbol_resolutions.resolutions,
+        &mut symbol_resolutions,
         &output_sections,
         &section_layouts,
         &merged_section_layouts,
@@ -779,7 +780,7 @@ pub(crate) fn section_after_folding<'a, 'data, P: Platform>(
 fn update_redirect_resolutions<'data, P: Platform>(
     symbol_db: &SymbolDb<'data, P>,
     group_layouts: &mut [GroupLayout<'data, P>],
-    resolutions: &mut [Option<Resolution<P>>],
+    resolutions: &mut SymbolResolutions<P>,
     output_sections: &OutputSections<'data, P>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
     merged_section_layouts: &OutputSectionMap<OutputRecordLayout>,
@@ -836,7 +837,7 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
     input_ref: Option<&InputRef<'data>>,
     internal_symbols: &mut InternalSymbols<'data, P>,
     symbol_db: &SymbolDb<'data, P>,
-    resolutions: &mut [Option<Resolution<P>>],
+    resolutions: &mut SymbolResolutions<P>,
     output_sections: &OutputSections<'data, P>,
     merged_section_layouts: &OutputSectionMap<OutputRecordLayout>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
@@ -866,7 +867,10 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
         if redirect.is_provide() {
             let canonical_symbol_id =
                 canonical_symbol_id.ok_or_else(|| redirect.missing_target(def_info.name))?;
-            if resolutions[canonical_symbol_id.as_usize()].is_none() {
+            // PROVIDE must not replace the value or section of an existing definition.
+            if canonical_symbol_id != range.offset_to_id(i)
+                || resolutions.get(canonical_symbol_id).is_none()
+            {
                 continue;
             }
         }
@@ -908,8 +912,8 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
 
             let canonical_target_id = symbol_db.definition(target_symbol_id);
 
-            let resolution = resolutions[canonical_target_id.as_usize()]
-                .as_ref()
+            let resolution = resolutions
+                .get(canonical_target_id)
                 .ok_or_else(|| redirect.missing_resolution(name))?;
 
             // The target may have been assigned from another symbol itself. Using what was
@@ -922,7 +926,12 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                     .unwrap_or(canonical_target_id),
             );
 
-            let section_id = if range.contains(canonical_target_id)
+            let section_id = if let Some(loc) = resolutions
+                .overridden_symbol_locations
+                .get(&canonical_target_id)
+            {
+                loc.section_id()
+            } else if range.contains(canonical_target_id)
                 && let SymbolPlacement::Redirect(r) = &internal_symbols.symbol_definitions
                     [range.id_to_offset(canonical_target_id)]
                 .placement
@@ -943,11 +952,18 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
         redirect.update_for_evaluated_value(&evaluated);
 
         if let Some(canonical_symbol_id) = canonical_symbol_id {
-            let resolution = resolutions[canonical_symbol_id.as_usize()]
+            let resolution = resolutions.resolutions[canonical_symbol_id.as_usize()]
                 .as_mut()
                 .ok_or_else(|| redirect.missing_resolution(def_info.name))?;
             resolution.raw_value = evaluated.value;
-            if evaluated.is_absolute() {
+            if !range.contains(canonical_symbol_id) {
+                resolutions
+                    .overridden_symbol_locations
+                    .insert(canonical_symbol_id, redirect.loc.clone());
+                resolution
+                    .flags
+                    .set(ValueFlags::ABSOLUTE, evaluated.is_absolute());
+            } else if evaluated.is_absolute() {
                 resolution.flags |= ValueFlags::ABSOLUTE;
             }
             match source {
@@ -1358,6 +1374,10 @@ pub(crate) struct SegmentLayout {
 #[derive(Debug)]
 pub(crate) struct SymbolResolutions<P: Platform> {
     resolutions: Vec<Option<Resolution<P>>>,
+
+    /// A script assignment can replace a definition from another input without
+    /// changing its canonical symbol ID. Keep its new location alongside its value.
+    pub(crate) overridden_symbol_locations: HashMap<SymbolId, SymbolLoc>,
 }
 
 impl<P: Platform> SymbolResolutions<P> {
