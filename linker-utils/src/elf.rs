@@ -975,7 +975,9 @@ impl RelocationInstruction {
         match self {
             Self::AArch64(..) => 4,
             Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
-            Self::RiscV(..) | Self::LoongArch64(..) | Self::Ppc64(..) => 0,
+            Self::LoongArch64(LoongArch64Instruction::Call30 | LoongArch64Instruction::Call36) => 8,
+            Self::LoongArch64(..) => 4,
+            Self::RiscV(..) | Self::Ppc64(..) => 0,
         }
     }
 
