@@ -967,27 +967,36 @@ impl RelocationInstruction {
         }
     }
 
-    /// The minimum number of bytes that must be available in the output at the relocation's offset
-    /// for `write_to_value` to succeed. Architectures whose instructions vary in length, e.g.
-    /// RISC-V with its compressed instructions, return 0, meaning that we don't check.
-    #[must_use]
-    pub fn min_write_len(self) -> usize {
-        match self {
-            Self::AArch64(..) => 4,
-            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
-            Self::RiscV(..) | Self::LoongArch64(..) | Self::Ppc64(..) => 0,
-        }
-    }
-
     /// The number of bytes the relocation actually can modify in the output data.
     #[must_use]
-    pub fn write_windows_size(self) -> usize {
+    pub const fn write_windows_size(self) -> usize {
         match self {
             Self::AArch64(..) => 4,
-            Self::RiscV(..) => 4,
-            Self::LoongArch64(..) => 4,
+            Self::RiscV(RiscVInstruction::UiType) => 8,
+            Self::RiscV(
+                RiscVInstruction::CbType | RiscVInstruction::CjType | RiscVInstruction::CluiType,
+            ) => 2,
+            Self::RiscV(
+                RiscVInstruction::UType
+                | RiscVInstruction::IType
+                | RiscVInstruction::SType
+                | RiscVInstruction::BType
+                | RiscVInstruction::JType,
+            ) => 4,
+            Self::LoongArch64(LoongArch64Instruction::Call30 | LoongArch64Instruction::Call36) => 8,
+            Self::LoongArch64(
+                LoongArch64Instruction::Shift5
+                | LoongArch64Instruction::Shift10
+                | LoongArch64Instruction::Branch21
+                | LoongArch64Instruction::Branch26,
+            ) => 4,
             Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
-            Self::Ppc64(..) => 4,
+            Self::Ppc64(
+                Ppc64Instruction::D
+                | Ppc64Instruction::Ds
+                | Ppc64Instruction::Branch14
+                | Ppc64Instruction::Branch24,
+            ) => 4,
         }
     }
 }
@@ -1282,15 +1291,15 @@ impl RelocationKindInfo {
                     range,
                     instruction: insn,
                 }) => {
+                    let write_len = insn.write_windows_size();
                     anyhow::ensure!(
-                        insn.min_write_len() <= output.len(),
+                        write_len <= output.len(),
                         "Relocation outside of bounds of section"
                     );
                     let extracted_value =
                         value.extract_bit_range(u32::from(range.start)..u32::from(range.end));
                     let negative = (value as i64).is_negative();
-                    let output_len = output.len();
-                    insn.write_to_value(extracted_value, negative, &mut output[..output_len]);
+                    insn.write_to_value(extracted_value, negative, &mut output[..write_len]);
                 }
             }
         }
@@ -1439,5 +1448,143 @@ mod tests {
         assert!(r_riscv_rvc_branch_range.contains(-256));
         assert!(r_riscv_rvc_branch_range.contains(254));
         assert!(!r_riscv_rvc_branch_range.contains(255));
+    }
+
+    #[test]
+    fn test_bitmask_relocation_short_window_returns_error() {
+        let cases = [
+            (
+                "aarch64-4",
+                crate::aarch64::relocation_type_from_raw(R_AARCH64_ADR_PREL_PG_HI21).unwrap(),
+                4usize,
+            ),
+            (
+                "riscv-cb-2",
+                crate::riscv::relocation_type_from_raw(R_RISCV_RVC_BRANCH).unwrap(),
+                2usize,
+            ),
+            (
+                "riscv-cj-2",
+                crate::riscv::relocation_type_from_raw(R_RISCV_RVC_JUMP).unwrap(),
+                2usize,
+            ),
+            (
+                "riscv-clui-2",
+                crate::riscv::RelaxationKind::clui_rel_info(),
+                2usize,
+            ),
+            (
+                "riscv-4",
+                crate::riscv::relocation_type_from_raw(R_RISCV_JAL).unwrap(),
+                4usize,
+            ),
+            (
+                "riscv-ui-8",
+                crate::riscv::relocation_type_from_raw(R_RISCV_CALL_PLT).unwrap(),
+                8usize,
+            ),
+            (
+                "loongarch64-4",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_B26).unwrap(),
+                4usize,
+            ),
+            (
+                "loongarch64-call30-8",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_CALL30).unwrap(),
+                8usize,
+            ),
+            (
+                "loongarch64-call36-8",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_CALL36).unwrap(),
+                8usize,
+            ),
+            (
+                "ppc64-4",
+                crate::ppc64::relocation_type_from_raw(R_PPC64_REL24).unwrap(),
+                4usize,
+            ),
+            (
+                "ppc64-prefixed-8",
+                crate::ppc64::relocation_type_from_raw(R_PPC64_GOT_PCREL34).unwrap(),
+                8usize,
+            ),
+        ];
+
+        for (label, info, expected_len) in cases {
+            let RelocationSize::BitMasking(bit_mask) = info.size else {
+                panic!("expected bit-masking relocation for {label}");
+            };
+            assert_eq!(
+                bit_mask.instruction.write_windows_size(),
+                expected_len,
+                "unexpected write_windows_size for {label}"
+            );
+
+            for len in 0..expected_len {
+                let mut buf = vec![0u8; len];
+                let err = info.write_to_buffer(0, &mut buf).expect_err(&format!(
+                    "{label}: expected bounds error for {len}-byte buffer"
+                ));
+                assert!(
+                    err.to_string()
+                        .contains("Relocation outside of bounds of section"),
+                    "{label}: unexpected error for {len}-byte buffer: {err}"
+                );
+            }
+
+            let mut buf = vec![0u8; expected_len];
+            info.write_to_buffer(0, &mut buf)
+                .unwrap_or_else(|e| panic!("{label}: {expected_len}-byte buffer failed: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_bit_mask_window_sizes() {
+        let cases = [
+            (
+                RelocationInstruction::AArch64(AArch64Instruction::Adr),
+                BitRange { start: 0, end: 21 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::RiscV(RiscVInstruction::CbType),
+                BitRange { start: 0, end: 16 },
+                2usize,
+            ),
+            (
+                RelocationInstruction::RiscV(RiscVInstruction::JType),
+                BitRange { start: 0, end: 32 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Branch26),
+                BitRange { start: 2, end: 28 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Call30),
+                BitRange { start: 2, end: 19 },
+                8usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Call36),
+                BitRange { start: 2, end: 38 },
+                8usize,
+            ),
+            (
+                RelocationInstruction::Ppc64(Ppc64Instruction::Branch24),
+                BitRange { start: 0, end: 26 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::Ppc64(Ppc64Instruction::Prefixed34),
+                BitRange { start: 0, end: 34 },
+                8usize,
+            ),
+        ];
+
+        for (insn, range, expected_len) in cases {
+            assert_eq!(insn.bit_mask(range).len(), expected_len);
+        }
     }
 }
