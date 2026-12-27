@@ -763,6 +763,66 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
     }
 }
 
+/// Classify a script assignment before allocating GOT entries and dynamic
+/// relocations. Follow the same distinction as ExpressionContext::evaluate:
+/// a number is absolute outside an output section and an offset inside it.
+/// Leave expressions that depend on layout on the deferred script path.
+pub(crate) fn known_absolute<P: Platform>(
+    expr: &Expression,
+    loc: &SymbolLoc,
+    symbol_db: &SymbolDb<P>,
+    prior_absolute: &hashbrown::HashSet<&[u8]>,
+) -> Option<bool> {
+    use Expression as Expr;
+
+    let in_section = loc.relative_section_id().is_some();
+    let classify = |expr| known_absolute(expr, loc, symbol_db, prior_absolute);
+    match expr {
+        Expr::Absolute(_) | Expr::Loadaddr(_) => Some(true),
+        Expr::Addr(_) | Expr::SegmentStart(..) | Expr::Origin(_) => Some(false),
+        Expr::LocationCounter | Expr::Align(_, None) => Some(loc.section_id().is_none()),
+        Expr::Align(_, Some(value)) if in_section => classify(value),
+        Expr::Align(_, Some(_)) => Some(true),
+        Expr::Number(_)
+        | Expr::Sizeof(_)
+        | Expr::Alignof(_)
+        | Expr::Length(_)
+        | Expr::SizeofHeaders
+        | Expr::Defined(_)
+        | Expr::Compare(..) => Some(!in_section),
+        Expr::Symbol(name) => prior_absolute.contains(name).then_some(!in_section),
+        Expr::Arithmetic(_, left, right) => match (&**left, &**right) {
+            // A literal offset preserves the other operand's kind.
+            (Expr::Number(_), other) | (other, Expr::Number(_)) => classify(other),
+            // Outside a section, arithmetic on two symbol addresses or with
+            // an explicit absolute operand yields an absolute result.
+            (Expr::Symbol(_), Expr::Symbol(_))
+            | (Expr::Absolute(_), _)
+            | (_, Expr::Absolute(_))
+                if !in_section =>
+            {
+                Some(true)
+            }
+            _ => (!in_section && evaluate_const(expr).is_ok()).then_some(true),
+        },
+        Expr::Ternary(cond, yes, no) => match &**cond {
+            Expr::Number(n) => classify(if *n != 0 { yes } else { no }),
+            Expr::Defined(name) => {
+                let defined = symbol_db
+                    .get_unversioned(&UnversionedSymbolName::prehashed(name))
+                    .is_some();
+                classify(if defined { yes } else { no })
+            }
+            _ => {
+                let kind = classify(yes)?;
+                (classify(no)? == kind).then_some(kind)
+            }
+        },
+        _ if !in_section && evaluate_const(expr).is_ok() => Some(true),
+        _ => None,
+    }
+}
+
 pub(crate) fn evaluate_const<'data>(expr: &Expression<'data>) -> Result<u64> {
     match expr {
         Expression::Number(n) => Ok(*n),

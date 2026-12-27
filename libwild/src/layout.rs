@@ -40,6 +40,7 @@ use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
 use crate::parsing::InternalSymDefInfo;
 use crate::parsing::Redirect;
+use crate::parsing::RedirectKind;
 use crate::parsing::SymbolLoc;
 use crate::parsing::SymbolPlacement;
 use crate::part_id::PartId;
@@ -125,6 +126,8 @@ pub fn compute<'data, P: Platform, A: Arch<Platform = P>>(
     reserve_capacity: Option<&mut ReserveCapacity<P>>,
 ) -> Result<Layout<'data, A::Platform>> {
     timing_phase!("Layout");
+
+    symbol_db.apply_linker_script_overrides(&mut per_symbol_flags);
 
     let layout_resources_ext = <A::Platform as Platform>::layout_resources_ext(&symbol_db.groups);
 
@@ -381,15 +384,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         clear_singleton_attributes::<P>(&mut output_sections);
     }
 
-    let linker_scripts: Vec<&SequencedLinkerScript<P>> = symbol_db
-        .groups
-        .iter()
-        .filter_map(|group| match group {
-            Group::LinkerScripts(scripts) => Some(scripts),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    let linker_scripts: Vec<_> = symbol_db.linker_scripts().collect();
 
     P::adjust_empty_linker_script_section_flags(
         &linker_scripts,
@@ -926,6 +921,12 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                     .unwrap_or(canonical_target_id),
             );
 
+            // An earlier assignment can be absolute despite having been
+            // evaluated at the end of an output section.
+            if resolution.flags.is_linker_script_symbol() && resolution.is_absolute() {
+                return Ok(SymbolValue::Absolute(resolution.raw_value));
+            }
+
             let section_id = if let Some(loc) = resolutions
                 .overridden_symbol_locations
                 .get(&canonical_target_id)
@@ -956,10 +957,20 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                 .as_mut()
                 .ok_or_else(|| redirect.missing_resolution(def_info.name))?;
             resolution.raw_value = evaluated.value;
-            if !range.contains(canonical_symbol_id) {
+            // A later assignment can replace an earlier one in the same script.
+            let reassigned = redirect.kind == RedirectKind::Script
+                && canonical_symbol_id != range.offset_to_id(i);
+            if reassigned || !range.contains(canonical_symbol_id) {
+                // A script assignment between output sections has a location for
+                // evaluating '.', even when the result itself is absolute.
+                let loc = if evaluated.is_absolute() {
+                    SymbolLoc::None
+                } else {
+                    redirect.loc.clone()
+                };
                 resolutions
                     .overridden_symbol_locations
-                    .insert(canonical_symbol_id, redirect.loc.clone());
+                    .insert(canonical_symbol_id, loc);
                 resolution
                     .flags
                     .set(ValueFlags::ABSOLUTE, evaluated.is_absolute());
@@ -5927,7 +5938,7 @@ impl<'data, P: Platform> ObjectLayoutState<'data, P> {
             memory_offsets,
             resources.symbol_db.args,
             resources.symbol_db.output_kind,
-            false,
+            flags.is_linker_script_symbol(),
         )))
     }
 

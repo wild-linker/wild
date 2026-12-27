@@ -25,10 +25,15 @@
 //#NoSym:unused_provide
 //#ExpectSym:public_data section=".data"
 //#ExpectDynSym:public_data section=".data"
+//#ExpectDynSym:from_object_ptr
+//#ExpectDynSym:section_object_ptr
+//#ExpectReloc:.rela.dyn at=section_object_ptr,target=""
 
 int public_data = 42;
 int from_object = 1;
+int* from_object_ptr = &from_object;
 __attribute__((weak)) int from_weak_object = 2;
 int plain_object = 3;
 int section_object = 4;
+int* section_object_ptr = &section_object;
 __attribute__((section(".other"))) int other_data = 5;

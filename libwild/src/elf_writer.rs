@@ -2333,7 +2333,12 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         let _span = tracing::trace_span!("Symbol", %symbol_id).entered();
         if let Some(res) = resolution {
             table_writer
-                .process_resolution::<A>(layout, layout.args(), res, false)
+                .process_resolution::<A>(
+                    layout,
+                    layout.args(),
+                    res,
+                    res.flags.is_linker_script_symbol(),
+                )
                 .with_context(|| {
                     format!(
                         "Failed to process `{}` with resolution {res:?}",

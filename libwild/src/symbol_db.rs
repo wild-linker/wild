@@ -703,6 +703,72 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             .insert(name, symbol_id)
     }
 
+    pub(crate) fn linker_scripts(&self) -> impl Iterator<Item = &SequencedLinkerScript<'data, P>> {
+        self.groups
+            .iter()
+            .filter_map(|group| match group {
+                Group::LinkerScripts(scripts) => Some(scripts),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// A script assignment can replace an object's value without changing its
+    /// canonical symbol ID. Apply assignments in script order before scanning relocations.
+    pub(crate) fn apply_linker_script_overrides(&self, per_symbol_flags: &mut PerSymbolFlags) {
+        // Most scripts only introduce new symbols. Avoid building the alias
+        // set when every script definition is already canonical.
+        if self.linker_scripts().all(|script| {
+            script
+                .symbol_id_range
+                .into_iter()
+                .all(|id| self.is_canonical(id))
+        }) {
+            return;
+        }
+
+        let mut prior_absolute = HashSet::new();
+        for script in self.linker_scripts() {
+            for (def, id) in script.parsed.symbol_defs.iter().zip(script.symbol_id_range) {
+                let SymbolPlacement::Redirect(redirect) = &def.placement else {
+                    continue;
+                };
+                let canonical = self.definition(id);
+                if def.name.is_empty() || (redirect.is_provide() && canonical != id) {
+                    continue;
+                }
+
+                let absolute = crate::expression_eval::known_absolute(
+                    &redirect.expression,
+                    &redirect.loc,
+                    self,
+                    &prior_absolute,
+                );
+                if absolute == Some(true) {
+                    prior_absolute.insert(def.name);
+                } else {
+                    prior_absolute.remove(def.name);
+                }
+
+                if canonical == id {
+                    continue;
+                }
+                let file = self.file(self.file_id_for_symbol(canonical));
+                if !matches!(file, SequencedInput::Object(obj) if !obj.is_dynamic()) {
+                    continue;
+                }
+
+                // Both known kinds use the ordinary object relocation paths.
+                // Only an undecided assignment needs a deferred relocation.
+                let slot = &mut per_symbol_flags.flags_mut()[canonical.as_usize()];
+                let mut flags = slot.get();
+                flags.set(ValueFlags::ABSOLUTE, absolute == Some(true));
+                flags.set(ValueFlags::LINKER_SCRIPT, absolute.is_none());
+                *slot = flags.raw();
+            }
+        }
+    }
+
     /// Reads the symbol visibility from the original object.
     pub(crate) fn input_symbol_visibility(&self, symbol_id: SymbolId) -> Visibility {
         let file_id = self.file_id_for_symbol(symbol_id);
