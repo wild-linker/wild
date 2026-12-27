@@ -105,7 +105,7 @@ assign an output section to a named region (`>region`, `AT>region`) are not yet 
 | Region name | ✅ | |
 | `ORIGIN`/`org`/`o` attribute | ✅ | |
 | `LENGTH`/`len`/`l` attribute | ✅ | |
-| Attribute flags (`(rwx)`, `(rx)`, etc.) | 📅 | |
+| Attribute flags (`(rwx)`, `(rx)`, etc.) | 🧪 | Parsed; region placement not yet implemented |
 | `>region` output section placement | 📅 | |
 | `AT>region` load-region placement | 📅 | |
 

@@ -136,6 +136,7 @@ pub(crate) struct Section<'a> {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct MemoryRegion<'a> {
     pub(crate) name: &'a [u8],
+    pub(crate) attributes: Option<&'a [u8]>,
     pub(crate) origin: Expression<'a>,
     pub(crate) length: Expression<'a>,
 }
@@ -537,8 +538,26 @@ fn parse_assert<'input>(input: &mut &'input BStr) -> winnow::Result<AssertComman
     })
 }
 
+fn parse_memory_attributes<'input>(input: &mut &'input BStr) -> winnow::Result<&'input [u8]> {
+    '('.parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    let attrs = take_while(1.., |c: u8| {
+        matches!(
+            c.to_ascii_lowercase(),
+            b'r' | b'w' | b'x' | b'a' | b'i' | b'l' | b'!'
+        )
+    })
+    .parse_next(input)?;
+    skip_comments_and_whitespace(input)?;
+    ')'.parse_next(input)?;
+    Ok(attrs)
+}
+
 fn parse_memory_region<'input>(input: &mut &'input BStr) -> winnow::Result<MemoryRegion<'input>> {
     let name = parse_token(input)?;
+    skip_comments_and_whitespace(input)?;
+
+    let attributes = opt(parse_memory_attributes).parse_next(input)?;
     skip_comments_and_whitespace(input)?;
 
     // Parse the colon separator
@@ -566,6 +585,7 @@ fn parse_memory_region<'input>(input: &mut &'input BStr) -> winnow::Result<Memor
 
     Ok(MemoryRegion {
         name,
+        attributes,
         origin,
         length,
     })
@@ -2520,9 +2540,27 @@ mod tests {
         assert_eq!(regions[0].name, b"rom");
         assert_eq!(regions[0].origin, Expression::Number(262144));
         assert_eq!(regions[0].length, Expression::Number(1048576));
+        assert_eq!(regions[0].attributes, None);
         assert_eq!(regions[1].name, b"ram");
+        assert_eq!(regions[1].attributes, None);
         assert_eq!(regions[1].origin, Expression::Number(0x20000000));
         assert_eq!(regions[1].length, Expression::Number(32768));
+
+        let script_attrs = parse_script(
+            r"MEMORY {
+                rom (rx) : ORIGIN = 256K, LENGTH = 1M
+                ram (!rw) : org = 0x20000000, l = 32K
+            }",
+        )
+        .unwrap();
+        let Command::Memory(attr_regions) = &script_attrs.commands[0] else {
+            panic!("Expected Memory command")
+        };
+        assert_eq!(attr_regions.len(), 2);
+        assert_eq!(attr_regions[0].name, b"rom");
+        assert_eq!(attr_regions[0].attributes, Some(b"rx".as_slice()));
+        assert_eq!(attr_regions[1].name, b"ram");
+        assert_eq!(attr_regions[1].attributes, Some(b"!rw".as_slice()));
     }
 
     #[test]
