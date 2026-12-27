@@ -3,7 +3,8 @@
 //! This crate currently targets TBD format version 4 and extracts the
 //! library versions and linker-visible symbol definitions (and weak symbols). To keep parsing
 //! simple and efficient, the parser rejects escape sequences and returns
-//! `&'data str` slices directly from the input.
+//! `&'data str` slices directly from the input. Only the symbol names derived from Objective-C
+//! entries, which aren't in the input, are allocated.
 //!
 //! The parser accepts multi-document YAML TBD files. The first document is
 //! treated as the main library. Additional documents are treated as child
@@ -84,6 +85,25 @@ struct Exports<'a> {
     #[serde(default)]
     #[serde(borrow)]
     weak_symbols: Vec<&'a str>,
+    /// Objective-C classes, each defining a class and a metaclass symbol.
+    #[serde(default)]
+    #[serde(borrow)]
+    objc_classes: Vec<&'a str>,
+    /// Objective-C classes that define an exception type symbol.
+    #[serde(default)]
+    #[serde(borrow)]
+    objc_eh_types: Vec<&'a str>,
+    /// Objective-C instance variables, written as `Class.ivar`.
+    #[serde(default)]
+    #[serde(borrow)]
+    objc_ivars: Vec<&'a str>,
+}
+
+impl Exports<'_> {
+    /// The number of symbols that the Objective-C entries define.
+    fn num_objc_symbols(&self) -> usize {
+        2 * self.objc_classes.len() + self.objc_eh_types.len() + self.objc_ivars.len()
+    }
 }
 // TODO: remove
 #[allow(unused)]
@@ -107,7 +127,10 @@ impl DefinedStubLibrary<'_> {
     }
 }
 
-pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibrary<'data>> {
+pub fn parse_defined_library<'data>(
+    input: &'data str,
+    allocator: &bumpalo_herd::Member<'data>,
+) -> Result<DefinedStubLibrary<'data>> {
     // We can benefit from a parallel parsing of some of the commonly used libraries
     // (e.g. libSystem.B.tbd has 40 sub-libraries). On the other hand, a commonly used one
     // `libc++.1.tbd` contains just a single library.
@@ -141,7 +164,7 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
             library_definitions
                 .iter()
                 .flat_map(TextBasedDefinition::all_exports)
-                .map(|exp| exp.symbols.len())
+                .map(|exp| exp.symbols.len() + exp.num_objc_symbols())
                 .sum(),
         ),
         weak_symbols: Vec::with_capacity(
@@ -192,6 +215,23 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
                 defined_library
                     .weak_symbols
                     .extend(export.weak_symbols.iter());
+
+                // TBD files list Objective-C classes, exception types and instance variables by
+                // name. The symbols that object files refer to carry these prefixes.
+                let mut add_objc_symbol = |prefix: &str, name: &str| {
+                    let symbol: &'data str = allocator.alloc_str(&format!("{prefix}{name}"));
+                    defined_library.symbols.push(symbol);
+                };
+                for class in &export.objc_classes {
+                    add_objc_symbol("_OBJC_CLASS_$_", class);
+                    add_objc_symbol("_OBJC_METACLASS_$_", class);
+                }
+                for class in &export.objc_eh_types {
+                    add_objc_symbol("_OBJC_EHTYPE_$_", class);
+                }
+                for ivar in &export.objc_ivars {
+                    add_objc_symbol("_OBJC_IVAR_$_", ivar);
+                }
             }
         }
     }
@@ -202,6 +242,7 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bumpalo_herd::Herd;
 
     const VERSION_TEST_HEADER: &str = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: /usr/lib/libVersions.dylib\n";
 
@@ -236,7 +277,8 @@ mod tests {
             ),
         ] {
             let input = format!("{VERSION_TEST_HEADER}{fields}...\n");
-            let library = parse_defined_library(&input).unwrap();
+            let herd = Herd::new();
+            let library = parse_defined_library(&input, &herd.get()).unwrap();
             assert_eq!(library.current_version, current, "{fields}");
             assert_eq!(library.compatibility_version, compatibility, "{fields}");
         }
@@ -247,7 +289,10 @@ mod tests {
         for field in ["current-version", "compatibility-version"] {
             for value in ["", "abc", "-1", "1.2.3.4", "65536", "1.256", "1.2.256"] {
                 let input = format!("{VERSION_TEST_HEADER}{field}: '{value}'\n...\n");
-                let error = parse_defined_library(&input).unwrap_err().to_string();
+                let herd = Herd::new();
+                let error = parse_defined_library(&input, &herd.get())
+                    .unwrap_err()
+                    .to_string();
                 assert!(error.contains(&format!("Invalid TBD {field}")), "{error}");
             }
         }
@@ -255,6 +300,7 @@ mod tests {
 
     #[test]
     fn parse_library_with_reexports() {
+        let herd = Herd::new();
         let stub_library = parse_defined_library(
             r"--- !tapi-tbd
 tbd-version:     4
@@ -303,6 +349,7 @@ reexports:
     symbols:         [ _b_exported_arm64 ]
     weak-symbols:    [ _b_weak_exported_arm64 ]
 ",
+            &herd.get(),
         )
         .expect("definition should parse");
 
@@ -321,5 +368,46 @@ reexports:
                 "_b_weak_exported_arm64"
             ]
         );
+    }
+
+    #[test]
+    fn parse_library_with_objc_symbols() {
+        let herd = Herd::new();
+        let stub_library = parse_defined_library(
+            r"--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64e-macos ]
+install-name:    '/usr/lib/libobjc.A.dylib'
+exports:
+  - targets:         [ x86_64-macos, arm64e-macos ]
+    symbols:         [ _objc_msgSend ]
+    objc-classes:    [ NSObject, Protocol ]
+    objc-eh-types:   [ NSException ]
+    objc-ivars:      [ NSObject.isa ]
+  - targets:         [ x86_64-macos ]
+    objc-classes:    [ OnlyX86 ]
+reexports:
+  - targets:         [ arm64e-macos ]
+    objc-classes:    [ Reexported ]
+",
+            &herd.get(),
+        )
+        .expect("definition should parse");
+
+        assert_eq!(
+            stub_library.symbols,
+            [
+                "_objc_msgSend",
+                "_OBJC_CLASS_$_NSObject",
+                "_OBJC_METACLASS_$_NSObject",
+                "_OBJC_CLASS_$_Protocol",
+                "_OBJC_METACLASS_$_Protocol",
+                "_OBJC_EHTYPE_$_NSException",
+                "_OBJC_IVAR_$_NSObject.isa",
+                "_OBJC_CLASS_$_Reexported",
+                "_OBJC_METACLASS_$_Reexported",
+            ]
+        );
+        assert!(stub_library.weak_symbols.is_empty());
     }
 }
