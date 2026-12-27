@@ -78,10 +78,9 @@ impl SymbolValue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpressionValueKind {
     Number,
-    Address,
     Absolute,
     Relative(OutputSectionId),
-    Location(Option<OutputSectionId>),
+    FirstSection,
 }
 
 impl ExpressionValueKind {
@@ -94,13 +93,12 @@ impl ExpressionValueKind {
     }
 
     pub(crate) fn is_first_section(self) -> bool {
-        matches!(self, ExpressionValueKind::Location(None))
+        matches!(self, ExpressionValueKind::FirstSection)
     }
 
     pub(crate) fn section_id(self) -> Option<OutputSectionId> {
         match self {
             ExpressionValueKind::Relative(sec) => Some(sec),
-            ExpressionValueKind::Location(sec) => sec,
             _ => None,
         }
     }
@@ -118,6 +116,20 @@ impl EvaluatedValue {
             value,
             value_kind: ExpressionValueKind::Number,
         }
+    }
+
+    fn to_address(self, section_layouts: &OutputSectionMap<OutputRecordLayout>) -> u64 {
+        if let ExpressionValueKind::Relative(sec) = self.value_kind {
+            self.value.wrapping_add(section_layouts.get(sec).mem_offset)
+        } else {
+            self.value
+        }
+    }
+
+    fn make_abs(mut self, section_layouts: &OutputSectionMap<OutputRecordLayout>) -> Self {
+        self.value = self.to_address(section_layouts);
+        self.value_kind = ExpressionValueKind::Absolute;
+        self
     }
 
     pub(crate) fn is_absolute(&self) -> bool {
@@ -177,7 +189,7 @@ fn evaluate_symbol_value<P: Platform>(
             value_kind: if current_section.is_some() {
                 ExpressionValueKind::Number
             } else {
-                ExpressionValueKind::Address
+                ExpressionValueKind::FirstSection
             },
         }),
         SymbolValue::SectionRelative {
@@ -270,224 +282,91 @@ impl UnaryOp {
     }
 }
 
+fn fold_binary(
+    mut left: EvaluatedValue,
+    mut right: EvaluatedValue,
+    section_layouts: &OutputSectionMap<OutputRecordLayout>,
+) -> (EvaluatedValue, EvaluatedValue, ExpressionValueKind, bool) {
+    let same_kind = left.value_kind == right.value_kind;
+    let kind = if same_kind || right.value_kind.is_number() {
+        left.value_kind
+    } else if left.value_kind.is_number() {
+        right.value_kind
+    } else {
+        left = left.make_abs(section_layouts);
+        right = right.make_abs(section_layouts);
+        ExpressionValueKind::Absolute
+    };
+    (left, right, kind, same_kind)
+}
+
 fn arithmetic_binary_op(
-    mut val_l: u64,
-    mut kind_l: ExpressionValueKind,
-    mut val_r: u64,
-    mut kind_r: ExpressionValueKind,
+    left: EvaluatedValue,
+    right: EvaluatedValue,
     current_section: Option<OutputSectionId>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
     op: ArithmeticOp,
 ) -> Result<EvaluatedValue> {
     let is_in_section = current_section.is_some();
-    let normalize_rel = |val: &mut u64, kind: &mut ExpressionValueKind, sec: OutputSectionId| {
-        *val = val.wrapping_add(section_layouts.get(sec).mem_offset);
-        *kind = ExpressionValueKind::Address;
-    };
-
-    let mut has_rel_and_loc = false;
-
-    match (kind_l, kind_r) {
-        (ExpressionValueKind::Relative(sec_l), ExpressionValueKind::Relative(sec_r)) => {
-            if sec_l != sec_r || !is_in_section {
-                normalize_rel(&mut val_l, &mut kind_l, sec_l);
-                normalize_rel(&mut val_r, &mut kind_r, sec_r);
-            }
-        }
-        (
-            ExpressionValueKind::Relative(sec_l),
+    let had_number = left.value_kind.is_number() || right.value_kind.is_number();
+    let (left, right, kind, same_kind) = fold_binary(left, right, section_layouts);
+    let value_kind = if !kind.is_number() && (same_kind || (is_in_section && !had_number)) {
+        if is_in_section {
+            ExpressionValueKind::Number
+        } else {
             ExpressionValueKind::Absolute
-            | ExpressionValueKind::Address
-            | ExpressionValueKind::Location(..),
-        ) => {
-            if matches!(kind_r, ExpressionValueKind::Location(_)) {
-                has_rel_and_loc = true;
-            }
-            normalize_rel(&mut val_l, &mut kind_l, sec_l);
         }
-        (
-            ExpressionValueKind::Absolute
-            | ExpressionValueKind::Address
-            | ExpressionValueKind::Location(..),
-            ExpressionValueKind::Relative(sec_r),
-        ) => {
-            if matches!(kind_l, ExpressionValueKind::Location(_)) {
-                has_rel_and_loc = true;
-            }
-            normalize_rel(&mut val_r, &mut kind_r, sec_r);
-        }
-        (ExpressionValueKind::Relative(sec_l), ExpressionValueKind::Number) if !is_in_section => {
-            normalize_rel(&mut val_l, &mut kind_l, sec_l);
-        }
-        (ExpressionValueKind::Number, ExpressionValueKind::Relative(sec_r)) if !is_in_section => {
-            normalize_rel(&mut val_r, &mut kind_r, sec_r);
-        }
-        _ => {}
-    }
-
-    let value_kind = if is_in_section {
-        match (kind_l, kind_r) {
-            (ExpressionValueKind::Number, ExpressionValueKind::Number) => {
-                ExpressionValueKind::Number
-            }
-            (ExpressionValueKind::Relative(_), ExpressionValueKind::Relative(_)) => {
-                ExpressionValueKind::Number
-            }
-            (
-                ExpressionValueKind::Absolute | ExpressionValueKind::Address,
-                ExpressionValueKind::Absolute | ExpressionValueKind::Address,
-            ) => ExpressionValueKind::Number,
-            (ExpressionValueKind::Relative(sec), _) | (_, ExpressionValueKind::Relative(sec)) => {
-                ExpressionValueKind::Relative(sec)
-            }
-            (ExpressionValueKind::Absolute, _) | (_, ExpressionValueKind::Absolute) => {
-                ExpressionValueKind::Absolute
-            }
-            _ => ExpressionValueKind::Address,
-        }
-    } else if kind_l.is_number() && kind_r.is_number() {
-        ExpressionValueKind::Number
-    } else if !has_rel_and_loc
-        && let Some(loc_sec) = match (kind_l, kind_r) {
-            (
-                ExpressionValueKind::Location(sec),
-                ExpressionValueKind::Number
-                | ExpressionValueKind::Absolute
-                | ExpressionValueKind::Address,
-            )
-            | (
-                ExpressionValueKind::Number
-                | ExpressionValueKind::Absolute
-                | ExpressionValueKind::Address,
-                ExpressionValueKind::Location(sec),
-            ) => Some(sec),
-            (ExpressionValueKind::Location(s1), ExpressionValueKind::Location(s2)) if s1 == s2 => {
-                Some(s1)
-            }
-            _ => None,
-        }
-    {
-        ExpressionValueKind::Location(loc_sec)
     } else {
-        ExpressionValueKind::Absolute
+        kind
     };
 
     Ok(EvaluatedValue {
-        value: op.apply(val_l, val_r)?,
+        value: op.apply(left.value, right.value)?,
         value_kind,
     })
 }
 
 fn compare_binary_op(
-    mut val_l: u64,
-    kind_l: ExpressionValueKind,
-    mut val_r: u64,
-    kind_r: ExpressionValueKind,
+    mut left: EvaluatedValue,
+    mut right: EvaluatedValue,
     current_section: Option<OutputSectionId>,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
     op: CompareOp,
 ) -> EvaluatedValue {
-    let to_address = |val: &mut u64, kind: ExpressionValueKind| {
-        if let ExpressionValueKind::Relative(sec) = kind {
-            *val = val.wrapping_add(section_layouts.get(sec).mem_offset);
-        }
-    };
-
-    if current_section.is_some() {
-        match (kind_l, kind_r) {
-            (ExpressionValueKind::Relative(sec_l), ExpressionValueKind::Relative(sec_r)) => {
-                if sec_l != sec_r {
-                    to_address(&mut val_l, kind_l);
-                    to_address(&mut val_r, kind_r);
-                }
-            }
-            (
-                ExpressionValueKind::Relative(_),
-                ExpressionValueKind::Absolute | ExpressionValueKind::Address,
-            ) => {
-                to_address(&mut val_l, kind_l);
-            }
-            (
-                ExpressionValueKind::Absolute | ExpressionValueKind::Address,
-                ExpressionValueKind::Relative(_),
-            ) => {
-                to_address(&mut val_r, kind_r);
-            }
-            _ => {}
-        }
+    let is_in_section = current_section.is_some();
+    if is_in_section {
+        (left, right, _, _) = fold_binary(left, right, section_layouts);
     } else {
-        to_address(&mut val_l, kind_l);
-        to_address(&mut val_r, kind_r);
+        left.value = left.to_address(section_layouts);
+        right.value = right.to_address(section_layouts);
     }
-
-    let res = op.apply(val_l, val_r);
-
-    let value_kind = if current_section.is_some() {
-        ExpressionValueKind::Number
-    } else {
-        ExpressionValueKind::Absolute
-    };
-
     EvaluatedValue {
-        value: res,
-        value_kind,
+        value: op.apply(left.value, right.value),
+        value_kind: if is_in_section {
+            ExpressionValueKind::Number
+        } else {
+            ExpressionValueKind::Absolute
+        },
     }
 }
 
 fn min_max_binary_op(
-    mut val_l: u64,
-    l_kind: ExpressionValueKind,
-    mut val_r: u64,
-    r_kind: ExpressionValueKind,
-    current_section: Option<OutputSectionId>,
+    left: EvaluatedValue,
+    right: EvaluatedValue,
+    is_between_sections: bool,
     section_layouts: &OutputSectionMap<OutputRecordLayout>,
     op: MinMaxOp,
 ) -> EvaluatedValue {
-    if let Some(curr_sec) = current_section
-        && !l_kind.is_absolute()
-        && !r_kind.is_absolute()
-        && (matches!(l_kind, ExpressionValueKind::Address)
-            || matches!(r_kind, ExpressionValueKind::Address))
-    {
-        let curr_base = section_layouts.get(curr_sec).mem_offset;
-        let to_addr = |val: u64, kind: ExpressionValueKind| match kind {
-            ExpressionValueKind::Relative(sec) => {
-                section_layouts.get(sec).mem_offset.wrapping_add(val)
-            }
-            ExpressionValueKind::Number => curr_base.wrapping_add(val),
-            _ => val,
-        };
-        let addr_l = to_addr(val_l, l_kind);
-        let addr_r = to_addr(val_r, r_kind);
-        let res_addr = op.apply(addr_l, addr_r);
-        return EvaluatedValue {
-            value: res_addr.wrapping_sub(curr_base),
-            value_kind: ExpressionValueKind::Relative(curr_sec),
-        };
-    }
-
-    let is_in_section = current_section.is_some();
-    let value_kind = if l_kind.section_id().is_some() && l_kind == r_kind {
-        l_kind
-    } else if l_kind.is_number() && r_kind.is_number() {
-        ExpressionValueKind::Number
-    } else if is_in_section && l_kind.section_id().is_some() && r_kind.is_number() {
-        l_kind
-    } else if is_in_section && l_kind.is_number() && r_kind.section_id().is_some() {
-        r_kind
-    } else {
-        let to_address = |val: &mut u64, kind: ExpressionValueKind| {
-            if let ExpressionValueKind::Relative(sec) = kind {
-                *val = val.wrapping_add(section_layouts.get(sec).mem_offset);
-            }
-        };
-        to_address(&mut val_l, l_kind);
-        to_address(&mut val_r, r_kind);
+    let (mut left, mut right, kind, same_kind) = fold_binary(left, right, section_layouts);
+    let value_kind = if is_between_sections && same_kind && !kind.is_number() {
+        left = left.make_abs(section_layouts);
+        right = right.make_abs(section_layouts);
         ExpressionValueKind::Absolute
+    } else {
+        kind
     };
-
     EvaluatedValue {
-        value: op.apply(val_l, val_r),
+        value: op.apply(left.value, right.value),
         value_kind,
     }
 }
@@ -498,27 +377,23 @@ fn evaluate_location<'data, P: Platform>(
     output_sections: &OutputSections<'data, P>,
     resolved_location_counters: &[ResolvedLocationCounter],
 ) -> Result<EvaluatedValue> {
-    let value_kind = if let Some(id) = expr_loc.relative_section_id() {
-        ExpressionValueKind::Relative(output_sections.primary_output_section(id))
-    } else {
-        ExpressionValueKind::Location(
-            expr_loc
-                .section_id()
-                .map(|id| output_sections.primary_output_section(id)),
-        )
-    };
+    let value_kind = expr_loc
+        .section_id()
+        .map(|id| output_sections.primary_output_section(id))
+        .map_or(
+            ExpressionValueKind::FirstSection,
+            ExpressionValueKind::Relative,
+        );
     let value = match expr_loc {
         SymbolLoc::SectionStartRelative(_) => 0,
-        SymbolLoc::SectionEndRelative(id) => {
+        SymbolLoc::SectionEndRelative(id)
+        | SymbolLoc::SectionEnd(id)
+        | SymbolLoc::AfterSections(id) => {
             let primary_id = output_sections.primary_output_section(*id);
             let primary_start = section_layouts.get(primary_id).mem_offset;
             let id_layout = section_layouts.get(*id);
             let id_end = id_layout.mem_offset + id_layout.mem_size;
-            id_end - primary_start
-        }
-        SymbolLoc::SectionEnd(id) => {
-            let id_layout = section_layouts.get(*id);
-            id_layout.mem_offset + id_layout.mem_size
+            id_end.wrapping_sub(primary_start)
         }
         SymbolLoc::FirstSection | SymbolLoc::None => 0,
         SymbolLoc::LocationCounter(idx, section_id) => {
@@ -556,7 +431,9 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
         expr: &Expression<'data>,
         symbol_resolution_callback: &mut dyn FnMut(&[u8]) -> Result<SymbolValue>,
     ) -> Result<EvaluatedValue> {
-        let mut evaluated = self.evaluate_value(expr, symbol_resolution_callback)?;
+        let mut rel_from_abs = false;
+        let mut evaluated =
+            self.evaluate_value(expr, symbol_resolution_callback, &mut rel_from_abs)?;
         let offset = if let ExpressionValueKind::Relative(sec) = evaluated.value_kind {
             self.section_layouts.get(sec).mem_offset
         } else if let ExpressionValueKind::Number = evaluated.value_kind
@@ -573,6 +450,19 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 .map_or(ExpressionValueKind::Absolute, ExpressionValueKind::Relative);
         }
         evaluated.value = evaluated.value.wrapping_add(offset);
+        if rel_from_abs && evaluated.value_kind.is_absolute() {
+            match *self.expr_loc {
+                SymbolLoc::AfterSections(sec) => {
+                    evaluated.value_kind = ExpressionValueKind::Relative(
+                        self.output_sections.primary_output_section(sec),
+                    );
+                }
+                SymbolLoc::None => {
+                    evaluated.value_kind = ExpressionValueKind::FirstSection;
+                }
+                _ => {}
+            }
+        }
         Ok(evaluated)
     }
 
@@ -582,19 +472,36 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
             .map(|id| self.output_sections.primary_output_section(id))
     }
 
+    fn is_in_section_context(&self) -> bool {
+        self.current_section().is_some() || matches!(self.expr_loc, SymbolLoc::SectionEnd(_))
+    }
+
     fn evaluate_value(
         &self,
         expr: &Expression<'data>,
         symbol_resolution_callback: &mut dyn FnMut(&[u8]) -> Result<SymbolValue>,
+        rel_from_abs: &mut bool,
     ) -> Result<EvaluatedValue> {
         match expr {
-            Expression::Number(n) => Ok(EvaluatedValue::number(*n)),
-            Expression::LocationCounter => evaluate_location(
-                self.expr_loc,
-                self.section_layouts,
-                self.output_sections,
-                self.resolved_location_counters,
-            ),
+            Expression::Number(n) => {
+                if self.is_in_section_context() {
+                    Ok(EvaluatedValue::number(*n))
+                } else {
+                    Ok(EvaluatedValue {
+                        value: *n,
+                        value_kind: ExpressionValueKind::Absolute,
+                    })
+                }
+            }
+            Expression::LocationCounter => {
+                *rel_from_abs = true;
+                evaluate_location(
+                    self.expr_loc,
+                    self.section_layouts,
+                    self.output_sections,
+                    self.resolved_location_counters,
+                )
+            }
             Expression::Symbol(name) => {
                 let value = symbol_resolution_callback(name)?;
                 evaluate_symbol_value(
@@ -607,40 +514,34 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 )
             }
             Expression::Arithmetic(op, l, r) => {
-                let left = self.evaluate_value(l, symbol_resolution_callback)?;
-                let right = self.evaluate_value(r, symbol_resolution_callback)?;
+                let left = self.evaluate_value(l, symbol_resolution_callback, rel_from_abs)?;
+                let right = self.evaluate_value(r, symbol_resolution_callback, rel_from_abs)?;
                 arithmetic_binary_op(
-                    left.value,
-                    left.value_kind,
-                    right.value,
-                    right.value_kind,
+                    left,
+                    right,
                     self.current_section(),
                     self.section_layouts,
                     *op,
                 )
             }
             Expression::Compare(op, l, r) => {
-                let left = self.evaluate_value(l, symbol_resolution_callback)?;
-                let right = self.evaluate_value(r, symbol_resolution_callback)?;
+                let left = self.evaluate_value(l, symbol_resolution_callback, rel_from_abs)?;
+                let right = self.evaluate_value(r, symbol_resolution_callback, rel_from_abs)?;
                 Ok(compare_binary_op(
-                    left.value,
-                    left.value_kind,
-                    right.value,
-                    right.value_kind,
+                    left,
+                    right,
                     self.current_section(),
                     self.section_layouts,
                     *op,
                 ))
             }
             Expression::MinMax(op, l, r) => {
-                let left = self.evaluate_value(l, symbol_resolution_callback)?;
-                let right = self.evaluate_value(r, symbol_resolution_callback)?;
+                let left = self.evaluate_value(l, symbol_resolution_callback, rel_from_abs)?;
+                let right = self.evaluate_value(r, symbol_resolution_callback, rel_from_abs)?;
                 Ok(min_max_binary_op(
-                    left.value,
-                    left.value_kind,
-                    right.value,
-                    right.value_kind,
-                    self.current_section(),
+                    left,
+                    right,
+                    matches!(self.expr_loc, SymbolLoc::SectionEnd(_)),
                     self.section_layouts,
                     *op,
                 ))
@@ -664,33 +565,29 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
             }),
             Expression::Align(exponent, expr) => {
                 let align = self
-                    .evaluate_value(exponent, symbol_resolution_callback)?
+                    .evaluate_value(exponent, symbol_resolution_callback, rel_from_abs)?
                     .value;
                 if align == 0 {
                     bail!("ALIGN(0) is invalid");
                 }
                 let is_dot = expr.is_none();
-                let mut evaluated = match expr.as_ref() {
-                    Some(e) => {
-                        let mut evaluated = self.evaluate_value(e, symbol_resolution_callback)?;
-                        if self.current_section().is_none()
-                            && !matches!(evaluated.value_kind, ExpressionValueKind::Location(..))
-                        {
-                            if let ExpressionValueKind::Relative(sec) = evaluated.value_kind {
-                                evaluated.value = evaluated
-                                    .value
-                                    .wrapping_add(self.section_layouts.get(sec).mem_offset);
-                            }
-                            evaluated.value_kind = ExpressionValueKind::Absolute;
-                        }
+                let mut evaluated = if let Some(e) = expr.as_ref() {
+                    let evaluated =
+                        self.evaluate_value(e, symbol_resolution_callback, rel_from_abs)?;
+                    if self.is_in_section_context() {
                         evaluated
+                    } else {
+                        *rel_from_abs = false;
+                        evaluated.make_abs(self.section_layouts)
                     }
-                    None => evaluate_location(
+                } else {
+                    *rel_from_abs = true;
+                    evaluate_location(
                         self.expr_loc,
                         self.section_layouts,
                         self.output_sections,
                         self.resolved_location_counters,
-                    )?,
+                    )?
                 };
                 evaluated.value =
                     if is_dot && let ExpressionValueKind::Relative(sec) = evaluated.value_kind {
@@ -704,14 +601,11 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 Ok(evaluated)
             }
             Expression::Unary(op, e) => {
-                let mut evaluated = self.evaluate_value(e, symbol_resolution_callback)?;
+                let mut evaluated =
+                    self.evaluate_value(e, symbol_resolution_callback, rel_from_abs)?;
                 if matches!(op, UnaryOp::LogicalNot) {
-                    if self.current_section().is_none()
-                        && let ExpressionValueKind::Relative(sec) = evaluated.value_kind
-                    {
-                        evaluated.value = evaluated
-                            .value
-                            .wrapping_add(self.section_layouts.get(sec).mem_offset);
+                    if self.current_section().is_none() {
+                        evaluated.value = evaluated.to_address(self.section_layouts);
                     }
                     evaluated.value_kind =
                         if self.current_section().is_some() && !evaluated.is_absolute() {
@@ -730,6 +624,7 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                         String::from_utf8_lossy(name)
                     )
                 })?;
+                *rel_from_abs = true;
                 if let Some(curr_sec) = self.current_section() {
                     let section_base = self.section_layouts.get(curr_sec).mem_offset;
                     Ok(EvaluatedValue {
@@ -739,7 +634,7 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 } else {
                     Ok(EvaluatedValue {
                         value: region.origin,
-                        value_kind: ExpressionValueKind::Address,
+                        value_kind: ExpressionValueKind::Absolute,
                     })
                 }
             }
@@ -756,39 +651,45 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 let value = if let Some(value) = self.symbol_db.args.segment_start_override(*name) {
                     value
                 } else {
-                    self.evaluate_value(default_expr, symbol_resolution_callback)?
+                    self.evaluate_value(default_expr, symbol_resolution_callback, rel_from_abs)?
                         .value
                 };
+                *rel_from_abs = true;
                 if let Some(curr_sec) = self.current_section() {
                     let section_base = self.section_layouts.get(curr_sec).mem_offset;
                     Ok(EvaluatedValue {
                         value: value.wrapping_sub(section_base),
                         value_kind: ExpressionValueKind::Relative(curr_sec),
                     })
+                } else if let Some(sec) = self
+                    .expr_loc
+                    .section_id()
+                    .map(|id| self.output_sections.primary_output_section(id))
+                {
+                    let section_base = self.section_layouts.get(sec).mem_offset;
+                    Ok(EvaluatedValue {
+                        value: value.wrapping_sub(section_base),
+                        value_kind: ExpressionValueKind::Relative(sec),
+                    })
                 } else {
                     Ok(EvaluatedValue {
                         value,
-                        value_kind: ExpressionValueKind::Location(
-                            self.expr_loc
-                                .section_id()
-                                .map(|id| self.output_sections.primary_output_section(id)),
-                        ),
+                        value_kind: ExpressionValueKind::FirstSection,
                     })
                 }
             }
             Expression::SizeofHeaders => Ok(EvaluatedValue::number(self.sizeof_headers)),
             Expression::Ternary(cond, if_true, if_false) => {
-                let mut cond = self.evaluate_value(cond, symbol_resolution_callback)?;
-                if self.current_section().is_none()
-                    && let ExpressionValueKind::Relative(sec) = cond.value_kind
-                {
-                    cond.value = cond
-                        .value
-                        .wrapping_add(self.section_layouts.get(sec).mem_offset);
-                }
+                let cond = self.evaluate_value(cond, symbol_resolution_callback, rel_from_abs)?;
+                let cond_value = if self.current_section().is_none() {
+                    cond.to_address(self.section_layouts)
+                } else {
+                    cond.value
+                };
                 self.evaluate_value(
-                    if cond.value != 0 { if_true } else { if_false },
+                    if cond_value != 0 { if_true } else { if_false },
                     symbol_resolution_callback,
+                    rel_from_abs,
                 )
             }
             Expression::Defined(name) => Ok(EvaluatedValue::number(
@@ -797,8 +698,11 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                     .map_or(0, |_| 1),
             )),
             Expression::Assert(assert_command) => {
-                let result =
-                    self.evaluate_value(&assert_command.expression, symbol_resolution_callback)?;
+                let result = self.evaluate_value(
+                    &assert_command.expression,
+                    symbol_resolution_callback,
+                    rel_from_abs,
+                )?;
                 if result.value == 0 {
                     let msg = String::from_utf8_lossy(assert_command.message);
                     let Some(input_ref) = self.input_ref else {
@@ -810,14 +714,9 @@ impl<'data, P: Platform> ExpressionContext<'_, 'data, P> {
                 Ok(result)
             }
             Expression::Absolute(e) => {
-                let mut evaluated = self.evaluate_value(e, symbol_resolution_callback)?;
-                if let ExpressionValueKind::Relative(sec_id) = evaluated.value_kind {
-                    evaluated.value = evaluated
-                        .value
-                        .wrapping_add(self.section_layouts.get(sec_id).mem_offset);
-                }
-                evaluated.value_kind = ExpressionValueKind::Absolute;
-                Ok(evaluated)
+                let evaluated = self.evaluate_value(e, symbol_resolution_callback, rel_from_abs)?;
+                *rel_from_abs = false;
+                Ok(evaluated.make_abs(self.section_layouts))
             }
         }
     }

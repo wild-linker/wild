@@ -22,6 +22,7 @@
 
 //#Config:pie-size-probe:pie
 //#CompArgs:-DTEST_SIZE_PROBE
+//#ExpectSym:probe_payload_size is_abs=true,address=0x4
 // BFD emits R_*_RELATIVE for probe_size = . - ADDR(.size_probe) on loongarch64 and ppc64le.
 //#ReferenceLinkers:lld
 
@@ -61,7 +62,9 @@ char* volatile stored_pointer_pre_abs = &pre_sec_abs;
 char* volatile stored_pointer_mid_abs = &mid_abs;
 #ifdef TEST_SIZE_PROBE
 extern char probe_size;
+extern char probe_payload_size;
 __attribute__((section(".size_probe"))) char* volatile stored_size = &probe_size;
+char* volatile stored_payload_size = &probe_payload_size;
 #else
 __attribute__((section(".size_probe"), used)) char size_probe_data[8] = {1};
 #endif
@@ -89,6 +92,9 @@ void _start(void) {
 #ifdef TEST_SIZE_PROBE
   if ((uintptr_t)stored_size != sizeof(stored_size)) {
     exit_syscall(9);
+  }
+  if ((uintptr_t)stored_payload_size != sizeof(stored_size) - 4) {
+    exit_syscall(10);
   }
 #endif
 #ifdef TEST_GOT

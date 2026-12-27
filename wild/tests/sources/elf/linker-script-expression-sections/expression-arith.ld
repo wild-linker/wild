@@ -64,3 +64,6 @@ out_not = ~sec_start;
 out_abs_alias = abs_offset;
 out_align_expr = ALIGN(sec_start + 1, 0x100);
 out_seg = SEGMENT_START("text", 0x10);
+out_dot_add = . + 0x10;
+out_align_dot_add = ALIGN(0x100) + 0x10;
+out_seg_add = SEGMENT_START("text", 0x10) + 0x5;

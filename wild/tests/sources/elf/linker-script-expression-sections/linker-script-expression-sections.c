@@ -149,6 +149,9 @@
 //#ExpectSym:out_abs_alias is_abs=true,address=0x20
 //#ExpectSym:out_align_expr is_abs=true,address=0x10100
 //#ExpectSym:out_seg section=".text",address=0x10
+//#ExpectSym:out_dot_add section=".text"
+//#ExpectSym:out_align_dot_add section=".text"
+//#ExpectSym:out_seg_add section=".text",address=0x15
 //#CompArgs:-fPIE
 //#LinkArgs:-no-pie
 

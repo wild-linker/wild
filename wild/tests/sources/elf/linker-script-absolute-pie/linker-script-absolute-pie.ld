@@ -31,4 +31,5 @@ SECTIONS {
     .data : { *(.data .data.*) } :data
     .size_probe : { KEEP(*(.size_probe)) } :data
     probe_size = . - ADDR(.size_probe);
+    PROVIDE(probe_payload_size = . - (ADDR(.size_probe) + 4));
 }

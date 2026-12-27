@@ -332,7 +332,8 @@ impl<'data> LayoutRulesBuilder<'data> {
         let mut last_lc_idx = self.num_location_counters;
 
         for cmd in &input.script.commands {
-            let global_loc = || current_section_id.map_or(SymbolLoc::None, SymbolLoc::SectionEnd);
+            let global_loc =
+                || current_section_id.map_or(SymbolLoc::None, SymbolLoc::AfterSections);
             if let linker_script::Command::Provide(provide) = cmd {
                 let placement = SymbolPlacement::Redirect(Redirect {
                     kind: RedirectKind::Provide,

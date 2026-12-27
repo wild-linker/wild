@@ -7246,7 +7246,7 @@ fn get_defsym_attributes<C: ElfClass>(
 
 fn redirect_symbol_section<C: ElfClass>(layout: &ElfLayout<C>, loc: &SymbolLoc) -> SymbolSection {
     let shndx = match *loc {
-        SymbolLoc::SectionEnd(os) => {
+        SymbolLoc::SectionEnd(os) | SymbolLoc::AfterSections(os) => {
             let os = layout.output_sections.primary_output_section(os);
             layout.output_sections.output_index_of_nearest_section(os)
         }
