@@ -1668,7 +1668,7 @@ const DEFAULT_SECTION_PLACEMENT_RULES: &[SectionRule<'static>] = &[
         SectionRuleOutcome::Section(crate::layout_rules::SectionOutputInfo {
             section_id: output_section_id::IDATA,
             must_keep: true,
-            sorted: true,
+            sort_kind: crate::layout_rules::SortKind::Name,
         }),
     ),
 ];
