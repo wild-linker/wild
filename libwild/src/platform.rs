@@ -1303,6 +1303,14 @@ pub(crate) trait Platform:
 
     fn default_layout_rules(args: &Self::Args) -> Vec<SectionRule<'static>>;
 
+    fn default_layout_rules_with_overrides<'data>(
+        args: &Self::Args,
+        mut overrides: Vec<SectionRule<'data>>,
+    ) -> Vec<SectionRule<'data>> {
+        overrides.extend(Self::default_layout_rules(args));
+        overrides
+    }
+
     /// Only called if a linker script that provides custom sections and layout rules is present.
     /// Gives the platform a chance to add extra built-in rules that need to be present even when a
     /// linker script is providing most of the rules.
@@ -1364,6 +1372,19 @@ pub(crate) trait Platform:
             secondary,
             location_counters,
         ))
+    }
+
+    fn build_output_order_with_inserts<'data>(
+        _custom: &CustomSectionIds,
+        _output_kind: OutputKind,
+        _output_sections: &OutputSections<'data, Self>,
+        _secondary: &OutputSectionMap<Vec<OutputSectionId>>,
+        _location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        _linker_scripts: &[&SequencedLinkerScript<'data, Self>],
+        _keep_sections: &OutputSectionMap<bool>,
+        _args: &Self::Args,
+    ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        crate::bail!("Platform does not support INSERT directives in linker scripts")
     }
 
     fn will_emit_section_symbol_for_partial_objects(

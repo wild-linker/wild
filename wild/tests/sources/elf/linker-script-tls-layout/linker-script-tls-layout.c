@@ -34,6 +34,17 @@
 //#LinkerScript:two.ld
 //#ExpectErrorWild:Multiple PT_TLS segments are not supported
 
+//#Config:insert-unmatched:default
+//#ReferenceLinkers:lld
+//#LinkerScript:insert-unmatched.ld
+//#RunEnabled:false
+//#ExpectProgramHeader:TLS file-size=4,mem-size=8
+
+//#Config:insert-split:default
+//#ReferenceLinkers:
+//#LinkerScript:insert-split.ld
+//#ExpectErrorWild:Multiple PT_TLS segments are not supported
+
 #ifdef CUSTOM
 __thread int custom __attribute__((section(".my_tls"))) = 3;
 #endif

@@ -161,6 +161,8 @@ pub(crate) struct OutputOrderBuilder<'scope, 'data, P: Platform> {
     /// `PROGRAM_SEGMENT_DEFS`.
     active_segment_kinds: Vec<Option<ProgramSegmentId>>,
     active_segment_regions: Vec<Option<&'data [u8]>>,
+    active_segment_has_nobits: Vec<bool>,
+    active_segment_has_load_section: Vec<bool>,
 
     output_sections: &'scope OutputSections<'data, P>,
     secondary: &'scope OutputSectionMap<Vec<OutputSectionId>>,
@@ -190,6 +192,8 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             output_sections,
             active_segment_kinds: vec![None; segment_defs_count],
             active_segment_regions: vec![None; segment_defs_count],
+            active_segment_has_nobits: vec![false; segment_defs_count],
+            active_segment_has_load_section: vec![false; segment_defs_count],
             secondary,
             output_kind,
             has_custom_phdrs,
@@ -237,6 +241,45 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         self.last_location_counter = self.last_location_counter.map(|l| l.max(lc_end));
     }
 
+    pub(crate) fn add_unmapped_section(&mut self, section_id: OutputSectionId) {
+        self.add_section_parts(section_id);
+    }
+
+    pub(crate) fn mark_load_segments_nobits(&mut self) {
+        for (def, (id, has_nobits)) in self.segment_defs.iter().zip(
+            self.active_segment_kinds
+                .iter()
+                .zip(&mut self.active_segment_has_nobits),
+        ) {
+            if def.is_loadable() && id.is_some() {
+                *has_nobits = true;
+            }
+        }
+    }
+
+    pub(crate) fn end_nobits_load_segments_for(&mut self, section_id: OutputSectionId) {
+        for (def, active_id, active_region, has_nobits, has_load) in multizip((
+            self.segment_defs.iter().copied(),
+            self.active_segment_kinds.iter_mut(),
+            self.active_segment_regions.iter_mut(),
+            self.active_segment_has_nobits.iter_mut(),
+            self.active_segment_has_load_section.iter_mut(),
+        )) {
+            if def.is_loadable()
+                && *has_nobits
+                && self
+                    .output_sections
+                    .should_include_in_segment(section_id, def)
+                && let Some(segment_id) = active_id.take()
+            {
+                self.events.push(OrderEvent::SegmentEnd(segment_id));
+                *active_region = None;
+                *has_nobits = false;
+                *has_load = false;
+            }
+        }
+    }
+
     pub(crate) fn add_section(&mut self, section_id: OutputSectionId) {
         let section_info = self.output_sections.output_info(section_id);
         if self.first_section.is_none()
@@ -246,8 +289,8 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             self.first_section = Some(section_id);
         }
 
-        // When RELRO segment ends, also end the RW LOAD segment so that subsequent non-RELRO
-        // sections go into a new LOAD segment.
+        // The loader protects whole pages. Writable data on either side of
+        // RELRO must not share a page with it.
         if self.should_end_current_rw_segment(section_id) {
             self.end_rw_load_segment();
         }
@@ -285,6 +328,10 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             self.events.push(OrderEvent::SegmentStart(segment_id));
         }
 
+        self.add_section_parts(section_id);
+    }
+
+    fn add_section_parts(&mut self, section_id: OutputSectionId) {
         self.events.push(OrderEvent::Section(section_id));
 
         let secondaries: &Vec<OutputSectionId> = self.secondary.get(section_id);
@@ -316,17 +363,39 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         }
     }
 
-    /// Returns true if processing the given section will cause the RELRO segment to end.
     fn should_end_current_rw_segment(&self, section_id: OutputSectionId) -> bool {
+        let tls_only = self
+            .output_sections
+            .output_info(section_id)
+            .section_attributes
+            .occupies_only_tls_address_space();
         self.active_segment_kinds
             .iter()
             .zip(self.segment_defs.iter().copied())
             .any(|(id, def)| {
-                id.is_some()
-                    && def.should_cut_rw_segment_when_ending()
-                    && !self
-                        .output_sections
-                        .should_include_in_segment(section_id, def)
+                if !def.should_cut_rw_segment_when_ending() {
+                    return false;
+                }
+                let include = self
+                    .output_sections
+                    .should_include_in_segment(section_id, def);
+                match (id.is_some(), include) {
+                    (true, false) => true,
+                    // TLS-only sections cannot start RELRO, and an RW LOAD containing only
+                    // TLS-only sections must not be split off as an empty PT_LOAD segment.
+                    (false, true) => !tls_only && self.active_rw_load_has_load_section(),
+                    _ => false,
+                }
+            })
+    }
+
+    fn active_rw_load_has_load_section(&self) -> bool {
+        self.segment_defs
+            .iter()
+            .position(|def| def.is_loadable() && def.is_writable() && !def.is_executable())
+            .is_some_and(|idx| {
+                self.active_segment_kinds[idx].is_some()
+                    && self.active_segment_has_load_section[idx]
             })
     }
 
@@ -343,6 +412,8 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
         {
             self.events.push(OrderEvent::SegmentEnd(segment_id));
             self.active_segment_regions[def_index] = None;
+            self.active_segment_has_nobits[def_index] = false;
+            self.active_segment_has_load_section[def_index] = false;
         }
     }
 
@@ -380,59 +451,82 @@ impl<'scope, 'data, P: Platform> OutputOrderBuilder<'scope, 'data, P> {
             .is_some()
         {
             // If we're setting the location, then first end all active segments.
-            for (id, region) in self
-                .active_segment_kinds
-                .iter_mut()
-                .zip(&mut self.active_segment_regions)
-            {
+            for (id, region, has_nobits, has_load) in multizip((
+                &mut self.active_segment_kinds,
+                &mut self.active_segment_regions,
+                &mut self.active_segment_has_nobits,
+                &mut self.active_segment_has_load_section,
+            )) {
                 if let Some(id) = id.take() {
                     stop.push(id);
                     *region = None;
+                    *has_nobits = false;
+                    *has_load = false;
                 }
             }
         }
 
         let section_region = section_info.region_name;
+        let is_load_section = !section_info
+            .section_attributes
+            .occupies_only_tls_address_space();
         multizip((
             self.segment_defs.iter().copied(),
             self.active_segment_kinds.iter_mut(),
             self.active_segment_regions.iter_mut(),
+            self.active_segment_has_nobits.iter_mut(),
+            self.active_segment_has_load_section.iter_mut(),
         ))
-        .for_each(|(segment_def, active_id, active_region)| {
-            let should_be_active = self
-                .output_sections
-                .should_include_in_segment(section_id, segment_def);
+        .for_each(
+            |(segment_def, active_id, active_region, has_nobits, has_load)| {
+                let should_be_active = self
+                    .output_sections
+                    .should_include_in_segment(section_id, segment_def);
 
-            match (active_id.as_ref(), should_be_active) {
-                // Remain inactive
-                (None, false) => {}
+                match (active_id.as_ref(), should_be_active) {
+                    // Remain inactive
+                    (None, false) => {}
 
-                // Remain active
-                (Some(segment_id), true) => {
-                    if *active_region != section_region {
-                        stop.push(*segment_id);
-                        let new_segment_id = self.program_segments.add_segment(segment_def);
-                        start.push(new_segment_id);
-                        *active_id = Some(new_segment_id);
+                    // Remain active
+                    (Some(segment_id), true) => {
+                        if *active_region == section_region {
+                            *has_load |= is_load_section;
+                        } else {
+                            stop.push(*segment_id);
+                            let new_segment_id = self.program_segments.add_segment(segment_def);
+                            start.push(new_segment_id);
+                            *active_id = Some(new_segment_id);
+                            *active_region = section_region;
+                            *has_nobits = false;
+                            *has_load = is_load_section;
+                        }
+                    }
+                    // Start segment
+                    (None, true) => {
+                        // TLS-only storage contributes no bytes to RELRO. It can
+                        // continue an existing RELRO range but cannot start one.
+                        if segment_def.should_cut_rw_segment_when_ending() && !is_load_section {
+                            return;
+                        }
+                        let segment_id = self.program_segments.add_segment(segment_def);
+                        start.push(segment_id);
+                        *active_id = Some(segment_id);
                         *active_region = section_region;
+                        *has_nobits = false;
+                        *has_load = is_load_section;
+                    }
+
+                    // End segment
+                    (Some(segment_id), false) => {
+                        stop.push(*segment_id);
+                        *active_id = None;
+                        *active_region = None;
+                        *has_nobits = false;
+                        *has_load = false;
                     }
                 }
-                // Start segment
-                (None, true) => {
-                    let segment_id = self.program_segments.add_segment(segment_def);
-                    start.push(segment_id);
-                    *active_id = Some(segment_id);
-                    *active_region = section_region;
-                }
-
-                // End segment
-                (Some(segment_id), false) => {
-                    stop.push(*segment_id);
-                    *active_id = None;
-                    *active_region = None;
-                }
-            }
-        });
+            },
+        );
 
         (stop, start)
     }
@@ -1046,6 +1140,7 @@ impl<'data, P: Platform> OutputSections<'data, P> {
         linker_scripts: &[&SequencedLinkerScript<'data, P>],
         location_counters: &[crate::layout_rules::LocationCounter<'data>],
         keep_sections: &OutputSectionMap<bool>,
+        args: &P::Args,
     ) -> Result<(OutputOrder<'data>, ProgramSegments<P::ProgramSegmentDef>)> {
         verbose_timing_phase!("Compute output order");
 
@@ -1134,6 +1229,20 @@ impl<'data, P: Platform> OutputSections<'data, P> {
                 &secondary,
                 linker_scripts,
                 location_counters,
+            )
+        } else if linker_scripts
+            .iter()
+            .any(|script| !script.parsed.insert_sections.is_empty())
+        {
+            P::build_output_order_with_inserts(
+                &custom,
+                output_kind,
+                self,
+                &secondary,
+                location_counters,
+                linker_scripts,
+                keep_sections,
+                args,
             )
         } else {
             Ok(P::build_output_order_and_program_segments(
@@ -1381,16 +1490,11 @@ impl<'data> OutputOrder<'data> {
                 .is_alloc()
         };
 
-        let last_alloc_idx = if self.has_custom_layout {
-            self.events.iter().rposition(|event| {
-                matches!(event, OrderEvent::Section(id) if !id.is_header::<P>() && is_alloc(*id))
-            })
-        } else {
-            None
-        };
+        let last_alloc_idx = self.events.iter().rposition(|event| {
+            matches!(event, OrderEvent::Section(id) if !id.is_header::<P>() && is_alloc(*id))
+        });
 
         let mut deferred = Vec::new();
-        let mut seen_alloc = false;
 
         for (event_idx, event) in self.events.iter().enumerate() {
             let OrderEvent::Section(id) = *event else {
@@ -1400,12 +1504,7 @@ impl<'data> OutputOrder<'data> {
             let regular = !id.is_header::<P>();
             let alloc = is_alloc(id);
 
-            if regular && alloc {
-                seen_alloc = true;
-            }
-
-            let defer =
-                regular && !alloc && last_alloc_idx.map_or(!seen_alloc, |last| event_idx < last);
+            let defer = regular && !alloc && last_alloc_idx.is_none_or(|last| event_idx < last);
             *self.file_layout_deferred.get_mut(id) = defer;
 
             if defer {

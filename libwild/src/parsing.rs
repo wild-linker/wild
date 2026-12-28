@@ -31,20 +31,23 @@ pub(crate) fn process_linker_scripts<'data, P: Platform>(
 ) -> Result<(Vec<ProcessedLinkerScript<'data, P>>, bool)> {
     timing_phase!("Process linker scripts");
 
-    let mut has_section_table = false;
-
     let processed_scripts = linker_scripts_in
         .iter()
-        .map(|script| {
-            layout_rules_builder.process_linker_script(
-                script,
-                output_sections,
-                args,
-                &mut has_section_table,
-            )
-        })
+        .map(|script| layout_rules_builder.process_linker_script(script, output_sections, args))
         .collect::<Result<Vec<ProcessedLinkerScript<P>>>>()?;
+    let has_section_table = layout_rules_builder.has_section_table;
     output_sections.has_section_table |= has_section_table;
+    let has_insert = layout_rules_builder.has_insert;
+    if has_insert && args.should_output_partial_object() {
+        crate::bail!("INSERT is not supported for relocatable links (-r)");
+    }
+    let has_regular_or_phdrs = has_section_table
+        || processed_scripts
+            .iter()
+            .any(|s| !s.program_headers.is_empty());
+    if has_insert && has_regular_or_phdrs {
+        crate::bail!("Combining INSERT with custom SECTIONS or PHDRS is not yet supported");
+    }
     Ok((processed_scripts, has_section_table))
 }
 
@@ -61,6 +64,12 @@ pub(crate) struct ParsedInputObject<'data, P: Platform> {
 }
 
 #[derive(Debug)]
+pub(crate) struct InsertSections<'data> {
+    pub(crate) directive: crate::linker_script::InsertDirective<'data>,
+    pub(crate) sections: Vec<OutputSectionId>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ProcessedLinkerScript<'data, P: Platform> {
     pub(crate) input: InputRef<'data>,
     pub(crate) symbol_defs: Vec<InternalSymDefInfo<'data, P>>,
@@ -68,6 +77,7 @@ pub(crate) struct ProcessedLinkerScript<'data, P: Platform> {
     pub(crate) program_headers: Vec<crate::linker_script::Phdr<'data>>,
     pub(crate) location_counters: Vec<LocationCounter<'data>>,
     pub(crate) ordered_sections: Vec<OutputSectionId>,
+    pub(crate) insert_sections: Vec<InsertSections<'data>>,
 }
 
 #[derive(Debug)]
