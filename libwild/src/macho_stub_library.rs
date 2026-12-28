@@ -7,8 +7,9 @@
 //!
 //! The parser accepts multi-document YAML TBD files. The first document is
 //! treated as the main library. Additional documents are treated as child
-//! libraries reexported by the main library. This covers a practical subset of
-//! the full TBD v4 format, including the shape used by most system libraries.
+//! libraries reexported by the main library or by another child library. This
+//! covers a practical subset of the full TBD v4 format, including the shape used
+//! by most system libraries.
 
 use crate::args::macho::SemanticVersion;
 use crate::ensure;
@@ -153,9 +154,9 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
         ),
     };
 
-    // Main libraries commonly reexport symbols from child libraries. This parser
-    // currently supports only a flat tree: one main library with leaf children.
-    let exported_libraries = if let Some(exported_libraries) = main_library
+    // Main libraries commonly reexport symbols from child libraries. Child libraries can reexport
+    // other child libraries.
+    let mut exported_libraries = if let Some(exported_libraries) = main_library
         .reexported_libraries
         .iter()
         .at_most_one()
@@ -171,6 +172,14 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
     } else {
         HashSet::new()
     };
+    exported_libraries.extend(
+        library_definitions
+            .iter()
+            .skip(1)
+            .flat_map(|lib| &lib.reexported_libraries)
+            .filter(|reexported| reexported.targets.contains(&ARM64_LIB_ARCH))
+            .flat_map(|reexported| reexported.libraries.iter().copied()),
+    );
 
     for lib in &library_definitions {
         ensure!(
@@ -181,7 +190,7 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
         if lib != main_library {
             ensure!(
                 exported_libraries.contains(lib.install_name),
-                "child library '{}' not listed as reexported by the main library",
+                "child library '{}' not listed as reexported by a library in the file",
                 lib.install_name
             );
         }
@@ -240,6 +249,41 @@ mod tests {
             assert_eq!(library.current_version, current, "{fields}");
             assert_eq!(library.compatibility_version, compatibility, "{fields}");
         }
+    }
+
+    #[test]
+    fn parse_library_with_nested_reexports() {
+        let stub_library = parse_defined_library(
+            r"--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-macos ]
+install-name:    '/usr/lib/libMain.dylib'
+reexported-libraries:
+  - targets:         [ arm64e-macos ]
+    libraries:       [ '/usr/lib/libA.dylib' ]
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-macos ]
+install-name:    '/usr/lib/libA.dylib'
+reexported-libraries:
+  - targets:         [ arm64e-macos ]
+    libraries:       [ '/usr/lib/libB.dylib' ]
+exports:
+  - targets:         [ arm64e-macos ]
+    symbols:         [ _a ]
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-macos ]
+install-name:    '/usr/lib/libB.dylib'
+exports:
+  - targets:         [ arm64e-macos ]
+    symbols:         [ _b ]
+",
+        )
+        .expect("definition should parse");
+
+        assert_eq!(stub_library.install_name, "/usr/lib/libMain.dylib");
+        assert_eq!(stub_library.symbols, ["_a", "_b"]);
     }
 
     #[test]
