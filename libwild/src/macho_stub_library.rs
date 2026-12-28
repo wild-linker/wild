@@ -9,7 +9,9 @@
 //! treated as the main library. Additional documents are treated as child
 //! libraries reexported by the main library or by another child library. This
 //! covers a practical subset of the full TBD v4 format, including the shape used
-//! by most system libraries.
+//! by most system libraries. Reexported libraries that aren't in the same file
+//! are only listed by install name, so that the caller can load them from their
+//! own files.
 
 use crate::args::macho::SemanticVersion;
 use crate::ensure;
@@ -39,6 +41,8 @@ struct TextBasedDefinition<'a> {
     #[serde(default)]
     parent_umbrella: Vec<ParentUmbrella<'a>>,
     #[serde(default)]
+    allowable_clients: Vec<AllowableClients<'a>>,
+    #[serde(default)]
     reexported_libraries: Vec<ReexportedLibraries<'a>>,
     #[serde(default)]
     exports: Vec<Exports<'a>>,
@@ -63,6 +67,14 @@ struct ParentUmbrella<'a> {
     targets: Vec<&'a str>,
     #[serde(borrow)]
     umbrella: &'a str,
+}
+
+/// Restricts which clients can link the library directly.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct AllowableClients<'a> {
+    #[serde(borrow)]
+    targets: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -100,6 +112,12 @@ pub(crate) struct DefinedStubLibrary<'a> {
     pub(crate) symbols: Vec<&'a str>,
     /// Weak symbols defined by the library or by any reexported child library.
     pub(crate) weak_symbols: Vec<&'a str>,
+    /// Install names of the libraries reexported by the library or by a child library, but not
+    /// defined in the same file.
+    pub(crate) reexported_libraries: Vec<&'a str>,
+    /// Whether the library is linked directly when another library reexports it and it's used.
+    /// ld64 does this for libraries in public locations that don't restrict their clients.
+    pub(crate) implicitly_linkable: bool,
 }
 
 impl DefinedStubLibrary<'_> {
@@ -152,6 +170,12 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
                 .map(|exp| exp.weak_symbols.len())
                 .sum(),
         ),
+        reexported_libraries: Vec::new(),
+        implicitly_linkable: is_public_install_name(main_library.install_name)
+            && !main_library
+                .allowable_clients
+                .iter()
+                .any(|clients| clients.targets.contains(&ARM64_LIB_ARCH)),
     };
 
     // Main libraries commonly reexport symbols from child libraries. Child libraries can reexport
@@ -205,7 +229,32 @@ pub fn parse_defined_library<'data>(input: &'data str) -> Result<DefinedStubLibr
         }
     }
 
+    let install_names: HashSet<_> = library_definitions
+        .iter()
+        .map(|lib| lib.install_name)
+        .collect();
+    defined_library.reexported_libraries = library_definitions
+        .iter()
+        .flat_map(|lib| &lib.reexported_libraries)
+        .filter(|reexported| reexported.targets.contains(&ARM64_LIB_ARCH))
+        .flat_map(|reexported| reexported.libraries.iter().copied())
+        .filter(|install_name| !install_names.contains(install_name))
+        .unique()
+        .collect();
+
     Ok(defined_library)
+}
+
+/// Returns whether the install name is in a location that ld64 considers public: /usr/lib and the
+/// top level of /System/Library/Frameworks.
+fn is_public_install_name(install_name: &str) -> bool {
+    if let Some(name) = install_name.strip_prefix("/usr/lib/") {
+        return !name.contains('/');
+    }
+    install_name
+        .strip_prefix("/System/Library/Frameworks/")
+        .and_then(|path| path.split_once(".framework/"))
+        .is_some_and(|(framework, path)| path.rsplit('/').next() == Some(framework))
 }
 
 #[cfg(test)]
@@ -294,6 +343,90 @@ exports:
                 let error = parse_defined_library(&input).unwrap_err().to_string();
                 assert!(error.contains(&format!("Invalid TBD {field}")), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn reexported_libraries_in_other_files() {
+        let stub_library = parse_defined_library(
+            r"--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64e-macos ]
+install-name:    '/usr/lib/libMain.dylib'
+reexported-libraries:
+  - targets:         [ x86_64-macos, arm64e-macos ]
+    libraries:       [ '/usr/lib/libA.dylib', '/usr/lib/libOther.dylib' ]
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64e-macos ]
+install-name:    '/usr/lib/libA.dylib'
+reexported-libraries:
+  - targets:         [ x86_64-macos, arm64e-macos ]
+    libraries:       [ '/usr/lib/libOther.dylib', '/usr/lib/libFromChild.dylib',
+                       '/usr/lib/libB.dylib' ]
+  - targets:         [ x86_64-macos ]
+    libraries:       [ '/usr/lib/libX86Only.dylib' ]
+exports:
+  - targets:         [ arm64e-macos ]
+    symbols:         [ _a ]
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64e-macos ]
+install-name:    '/usr/lib/libB.dylib'
+exports:
+  - targets:         [ arm64e-macos ]
+    symbols:         [ _b ]
+",
+        )
+        .expect("definition should parse");
+
+        assert_eq!(stub_library.symbols, ["_a", "_b"]);
+        assert_eq!(
+            stub_library.reexported_libraries,
+            ["/usr/lib/libOther.dylib", "/usr/lib/libFromChild.dylib"]
+        );
+    }
+
+    #[test]
+    fn implicitly_linkable_libraries() {
+        const RESTRICTED: &str =
+            "allowable-clients:\n  - targets: [ arm64e-macos ]\n    clients: [ Foo ]\n";
+        const RESTRICTED_X86: &str =
+            "allowable-clients:\n  - targets: [ x86_64-macos ]\n    clients: [ Foo ]\n";
+        for (install_name, fields, linkable) in [
+            ("/usr/lib/libobjc.A.dylib", "", true),
+            ("/usr/lib/libobjc.A.dylib", RESTRICTED, false),
+            ("/usr/lib/libobjc.A.dylib", RESTRICTED_X86, true),
+            ("/usr/lib/system/libsystem_c.dylib", "", false),
+            ("/usr/lib/swift/libswiftDarwin.dylib", "", false),
+            (
+                "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+                "",
+                true,
+            ),
+            ("/System/Library/Frameworks/UIKit.framework/UIKit", "", true),
+            (
+                "/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/vecLib",
+                "",
+                false,
+            ),
+            (
+                "/System/Library/Frameworks/Foo.framework/Versions/A/Resources/libBar.dylib",
+                "",
+                false,
+            ),
+            (
+                "/System/Library/PrivateFrameworks/BaseBoard.framework/Versions/A/BaseBoard",
+                "",
+                false,
+            ),
+            ("@rpath/libfoo.dylib", "", false),
+        ] {
+            let input = format!(
+                "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{install_name}'\n{fields}...\n"
+            );
+            let library = parse_defined_library(&input).unwrap();
+            assert_eq!(library.implicitly_linkable, linkable, "{input}");
         }
     }
 

@@ -2316,10 +2316,14 @@ impl platform::Platform for MachO {
     }
 
     fn new_stub_library_layout_state_ext<'data>(
-        _stub: &resolution::ResolvedStubLibrary<'data>,
+        stub: &resolution::ResolvedStubLibrary<'data>,
         args: &Self::Args,
     ) -> Self::StubLibraryLayoutStateExt {
-        DynamicLayoutStateExt::new(args)
+        let mut state = DynamicLayoutStateExt::new(args);
+        // Libraries that are only loaded because they're reexported get a load command only if
+        // they're used.
+        state.loaded &= !stub.input.file.modifiers.as_needed;
+        state
     }
 
     fn new_dynamic_layout_state_ext<'data>(

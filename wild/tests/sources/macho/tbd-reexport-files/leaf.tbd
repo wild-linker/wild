@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '/usr/lib/libleaf.A.dylib'
+reexported-libraries:
+  - targets: [ arm64-macos, arm64e-macos ]
+    libraries: [ '/usr/lib/libmid.dylib' ]
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols: [ _leaf ]
+...

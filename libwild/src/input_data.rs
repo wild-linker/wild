@@ -34,6 +34,7 @@ use bumpalo_herd::Member;
 use colosseum::sync::Arena;
 use crossbeam_queue::SegQueue;
 use hashbrown::HashMap;
+use hashbrown::HashSet;
 use itertools::Itertools as _;
 use rayon::Scope;
 use rayon::iter::IndexedParallelIterator;
@@ -521,7 +522,7 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
                 self.file_system.as_ref(),
             )?;
             inputs_by_path
-                .entry(path.absolute.clone())
+                .entry(load_key(&path.absolute, self.file_system.as_ref()))
                 .and_modify(|info| info.as_needed &= input.modifiers.as_needed)
                 .or_insert_with(|| {
                     let file_index = FileLoadIndex(initial_work.len());
@@ -575,7 +576,8 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
             if let LoadedFileState::Loaded(_, InputRecord::Object(Ok(object))) = &mut file.state
                 && object.is_dynamic()
             {
-                let as_needed = inputs_by_path[object.input.file.filename].as_needed;
+                let key = load_key(object.input.file.filename, self.file_system.as_ref());
+                let as_needed = inputs_by_path[&key].as_needed;
                 object.modifiers.as_needed = as_needed;
                 object.input.file.modifiers.as_needed = as_needed;
             }
@@ -658,6 +660,8 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
         for i in 0..files.len() {
             self.extract_file(FileLoadIndex(i), None, files, &mut loaded, plugin)?;
         }
+
+        arrange_reexported_libraries(&mut loaded.stub_libraries);
 
         Ok(loaded)
     }
@@ -805,6 +809,75 @@ impl<'data, F: FileSystem> FileLoader<'data, F> {
 
         Ok(())
     }
+}
+
+/// Returns the key under which requests to load `path` are recorded, so that each file is loaded
+/// once. TBD files are often reached through different symlinks, e.g. `Foo.framework/Foo.tbd` for
+/// `-framework Foo` and `Foo.framework/Versions/A/Foo.tbd` when another TBD file reexports Foo, so
+/// we use their real path.
+fn load_key(path: &Path, file_system: &impl FileSystem) -> PathBuf {
+    if path.extension().is_some_and(|extension| extension == "tbd")
+        && let Ok(real_path) = file_system.canonicalize(path)
+    {
+        return real_path;
+    }
+    path.to_owned()
+}
+
+/// Links the libraries that are only loaded because a TBD file reexports them like ld64 does. They
+/// come after the other libraries, sorted by install name. Only implicitly linkable ones are linked
+/// directly. The symbols of the others are added to the first linked library that reexports them,
+/// directly or through other reexported libraries.
+///
+/// `load_reexported_libraries` loads these libraries with `as_needed` set, which is how they're
+/// told apart from the libraries given on the command line.
+fn arrange_reexported_libraries(stub_libraries: &mut Vec<LoadedStubLibrary<'_>>) {
+    if !stub_libraries
+        .iter()
+        .any(|library| library.input.file.modifiers.as_needed)
+    {
+        return;
+    }
+
+    let (mut libraries, mut reexported): (Vec<_>, Vec<_>) = std::mem::take(stub_libraries)
+        .into_iter()
+        .partition(|library| !library.input.file.modifiers.as_needed);
+
+    // A library can be found through different paths, e.g. with -framework and as a reexport.
+    let mut install_names: HashSet<&str> = libraries
+        .iter()
+        .map(|library| library.defined_symbols.install_name)
+        .collect();
+    reexported.retain(|library| install_names.insert(library.defined_symbols.install_name));
+    reexported.sort_by_key(|library| library.defined_symbols.install_name);
+
+    let (linked, mut merged): (Vec<_>, Vec<_>) = reexported
+        .into_iter()
+        .partition(|library| library.defined_symbols.implicitly_linkable);
+    libraries.extend(linked);
+
+    for library in &mut libraries {
+        let mut pending = library.defined_symbols.reexported_libraries.clone();
+        while let Some(install_name) = pending.pop() {
+            let Some(index) = merged
+                .iter()
+                .position(|child| child.defined_symbols.install_name == install_name)
+            else {
+                continue;
+            };
+            let child = merged.remove(index).defined_symbols;
+            pending.extend(child.reexported_libraries);
+            library.defined_symbols.symbols.extend(child.symbols);
+            library
+                .defined_symbols
+                .weak_symbols
+                .extend(child.weak_symbols);
+        }
+    }
+
+    // Libraries that no other library reexports by their install name are linked directly.
+    libraries.extend(merged);
+    *stub_libraries = libraries;
 }
 
 fn process_linker_script<'data, I: InputFileData>(
@@ -1092,6 +1165,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                     .with_context(|| format!("Failed to process `{}`", input_path.display()))?;
                 tracing::debug!(file = ?input_file.filename, symbols = defined_library.symbols.len(),
                     weak_symbols = defined_library.weak_symbols.len(), "loaded TBD library");
+                self.load_reexported_libraries(&defined_library, input_file, scope)?;
                 Ok(LoadedFileState::StubLibrary(input_file, defined_library))
             }
             FileKind::FatMachOObject => {
@@ -1129,12 +1203,32 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
             None => ScriptPath::RelativeToScript(paths.original.clone()),
         };
 
+        let index = self.request_file(
+            paths,
+            input.modifiers,
+            script.script.input_file.filename,
+            scope,
+        );
+
+        Ok(ScriptInput { index, path })
+    }
+
+    /// Sends a request to load the file at `paths` unless it has already been requested. In either
+    /// case, return the index for the file in our files Vec.
+    fn request_file<'scope>(
+        &'scope self,
+        paths: InputPath,
+        modifiers: Modifiers,
+        referenced_by: &Path,
+        scope: &Scope<'scope>,
+    ) -> FileLoadIndex {
+        let key = load_key(&paths.absolute, self.file_system.as_ref());
         let mut inputs_by_path = self.inputs_by_path.lock().unwrap();
 
-        let index = match inputs_by_path.entry(paths.absolute.clone()) {
+        match inputs_by_path.entry(key) {
             hashbrown::hash_map::Entry::Occupied(mut e) => {
                 let info = e.get_mut();
-                info.as_needed &= input.modifiers.as_needed;
+                info.as_needed &= modifiers.as_needed;
                 info.index
             }
             hashbrown::hash_map::Entry::Vacant(e) => {
@@ -1142,7 +1236,7 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                     FileLoadIndex(self.next_file_load_index.fetch_add(1, Ordering::Relaxed));
                 e.insert(InputLoadInfo {
                     index: new_index,
-                    as_needed: input.modifiers.as_needed,
+                    as_needed: modifiers.as_needed,
                 });
 
                 drop(inputs_by_path);
@@ -1150,8 +1244,8 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                 let request = OpenFileRequest {
                     file_index: new_index,
                     paths,
-                    modifiers: input.modifiers,
-                    referenced_by: Some(script.script.input_file.filename.to_owned()),
+                    modifiers,
+                    referenced_by: Some(referenced_by.to_owned()),
                 };
 
                 scope.spawn(|scope| {
@@ -1160,9 +1254,52 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
 
                 new_index
             }
-        };
+        }
+    }
 
-        Ok(ScriptInput { index, path })
+    /// Requests the libraries that a TBD file reexports from other files. We look for each
+    /// library's TBD file at its install name under the sysroot, or under `/` without one. These
+    /// libraries are only linked if they're used, so they're loaded as needed.
+    ///
+    /// TODO: ld64 and LLD first search the `-L` and `-F` directories by the library's leaf name,
+    /// then the sysroot, and then the install name itself.
+    fn load_reexported_libraries<'scope>(
+        &'scope self,
+        library: &DefinedStubLibrary,
+        reexported_by: &InputFile<F::Input>,
+        scope: &Scope<'scope>,
+    ) -> Result {
+        let root = [Box::from(self.args.sysroot().unwrap_or(Path::new("/")))];
+        for install_name in &library.reexported_libraries {
+            let found = install_name.strip_prefix('/').and_then(|relative| {
+                let filename = format!(
+                    "{}.tbd",
+                    relative.strip_suffix(".dylib").unwrap_or(relative)
+                );
+                search_for_file(
+                    self.file_system.as_ref(),
+                    self.args.common(),
+                    &root,
+                    &filename,
+                )
+                .map(|path| (path, filename))
+            });
+            let Some((path, filename)) = found else {
+                self.args.warning(format!(
+                    "ignoring missing indirect library: library for install name \
+                     '{install_name}' not found"
+                ));
+                continue;
+            };
+            let paths = path.into_input_path(filename.into(), self.file_system.as_ref())?;
+            let modifiers = Modifiers {
+                as_needed: true,
+                ..Default::default()
+            };
+            self.request_file(paths, modifiers, &reexported_by.filename, scope);
+        }
+
+        Ok(())
     }
 
     fn process_input(

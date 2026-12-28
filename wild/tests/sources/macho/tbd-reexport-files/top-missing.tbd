@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '/usr/lib/libtop.dylib'
+reexported-libraries:
+  - targets: [ arm64-macos, arm64e-macos ]
+    libraries: [ '/usr/lib/libmid.dylib', '/usr/lib/libunused.dylib', '/usr/lib/libmissing.dylib' ]
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols: [ _top ]
+...
