@@ -6981,6 +6981,11 @@ fn compute_layout_sections<'data, P: Platform>(
     memory_regions: &mut HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
 ) -> Result<ComputedSectionLayouts> {
+    // Relaxation can cause us to be called multiple times, so discard usage from any previous pass.
+    for region in memory_regions.values_mut() {
+        region.used = 0;
+    }
+
     let args = symbol_db.args;
     let segment_alignments = compute_segment_alignments::<P>(
         sizes,
