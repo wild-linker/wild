@@ -1,0 +1,9 @@
+VALUES_1 {
+  global:
+    small;
+    get_second;
+};
+VALUES_2 {
+  global:
+    large;
+} VALUES_1;

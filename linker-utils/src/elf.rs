@@ -552,6 +552,10 @@ pub enum RelocationKind {
     /// The offset of a TLS variable within the executable's TLS storage.
     TpOff,
 
+    /// The negated offset of a TLS variable within the executable's TLS storage (i386
+    /// R_386_TLS_LE_32).
+    TpOffNeg,
+
     /// The address of a TLS descriptor structure, relative to the place of the relocation.
     TlsDesc,
 
@@ -608,6 +612,7 @@ impl RelocationKind {
                 | Self::TlsLdGot
                 | Self::TlsLdGotBase
                 | Self::TpOff
+                | Self::TpOffNeg
         )
     }
 }
@@ -620,6 +625,7 @@ pub enum DynamicRelocationKind {
     DtpOff,
     TlsDesc,
     TpOff,
+    TpOffNeg,
     Relative,
     Absolute,
     GotEntry,
@@ -654,6 +660,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_X86_64_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_X86_64_DTPOFF64,
             DynamicRelocationKind::TpOff => object::elf::R_X86_64_TPOFF64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_X86_64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_X86_64_64,
             DynamicRelocationKind::GotEntry => object::elf::R_X86_64_GLOB_DAT,
@@ -689,6 +696,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_AARCH64_TLS_DTPMOD,
             DynamicRelocationKind::DtpOff => object::elf::R_AARCH64_TLS_DTPREL,
             DynamicRelocationKind::TpOff => object::elf::R_AARCH64_TLS_TPREL,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_AARCH64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_AARCH64_ABS64,
             DynamicRelocationKind::GotEntry => object::elf::R_AARCH64_GLOB_DAT,
@@ -728,6 +736,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_RISCV_TLS_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_RISCV_TLS_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_RISCV_TLS_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_RISCV_64,
             DynamicRelocationKind::GotEntry => object::elf::R_RISCV_64,
@@ -744,6 +753,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_RISCV_TLS_DTPMOD32,
             DynamicRelocationKind::DtpOff => object::elf::R_RISCV_TLS_DTPREL32,
             DynamicRelocationKind::TpOff => object::elf::R_RISCV_TLS_TPREL32,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_RISCV_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_RISCV_32,
             DynamicRelocationKind::GotEntry => object::elf::R_RISCV_32,
@@ -777,6 +787,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_LARCH_TLS_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_LARCH_TLS_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_LARCH_TLS_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_LARCH_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_LARCH_64,
             DynamicRelocationKind::GotEntry => object::elf::R_LARCH_64,
@@ -793,6 +804,7 @@ impl DynamicRelocationKind {
             DynamicRelocationKind::DtpMod => object::elf::R_PPC64_DTPMOD64,
             DynamicRelocationKind::DtpOff => object::elf::R_PPC64_DTPREL64,
             DynamicRelocationKind::TpOff => object::elf::R_PPC64_TPREL64,
+            DynamicRelocationKind::TpOffNeg => unreachable!("TpOffNeg is only used on i386"),
             DynamicRelocationKind::Relative => object::elf::R_PPC64_RELATIVE,
             DynamicRelocationKind::Absolute => object::elf::R_PPC64_ADDR64,
             DynamicRelocationKind::GotEntry => object::elf::R_PPC64_GLOB_DAT,
@@ -822,7 +834,17 @@ impl DynamicRelocationKind {
     #[must_use]
     pub fn from_i386_r_type(r_type: object::elf::RelocationType) -> Option<Self> {
         let kind = match r_type {
+            object::elf::R_386_COPY => DynamicRelocationKind::Copy,
+            object::elf::R_386_IRELATIVE => DynamicRelocationKind::Irelative,
+            object::elf::R_386_TLS_DTPMOD32 => DynamicRelocationKind::DtpMod,
+            object::elf::R_386_TLS_DTPOFF32 => DynamicRelocationKind::DtpOff,
+            object::elf::R_386_TLS_TPOFF => DynamicRelocationKind::TpOff,
+            object::elf::R_386_TLS_TPOFF32 => DynamicRelocationKind::TpOffNeg,
             object::elf::R_386_RELATIVE => DynamicRelocationKind::Relative,
+            object::elf::R_386_GLOB_DAT => DynamicRelocationKind::GotEntry,
+            object::elf::R_386_32 => DynamicRelocationKind::Absolute,
+            object::elf::R_386_TLS_DESC => DynamicRelocationKind::TlsDesc,
+            object::elf::R_386_JMP_SLOT => DynamicRelocationKind::JumpSlot,
             _ => return None,
         };
 
@@ -832,8 +854,17 @@ impl DynamicRelocationKind {
     #[must_use]
     pub fn i386_r_type(self) -> object::elf::RelocationType {
         match self {
+            DynamicRelocationKind::Copy => object::elf::R_386_COPY,
+            DynamicRelocationKind::Irelative => object::elf::R_386_IRELATIVE,
+            DynamicRelocationKind::DtpMod => object::elf::R_386_TLS_DTPMOD32,
+            DynamicRelocationKind::DtpOff => object::elf::R_386_TLS_DTPOFF32,
+            DynamicRelocationKind::TpOff => object::elf::R_386_TLS_TPOFF,
+            DynamicRelocationKind::TpOffNeg => object::elf::R_386_TLS_TPOFF32,
             DynamicRelocationKind::Relative => object::elf::R_386_RELATIVE,
-            _ => todo!(),
+            DynamicRelocationKind::Absolute => object::elf::R_386_32,
+            DynamicRelocationKind::GotEntry => object::elf::R_386_GLOB_DAT,
+            DynamicRelocationKind::TlsDesc => object::elf::R_386_TLS_DESC,
+            DynamicRelocationKind::JumpSlot => object::elf::R_386_JMP_SLOT,
         }
     }
 }
@@ -967,29 +998,36 @@ impl RelocationInstruction {
         }
     }
 
-    /// The minimum number of bytes that must be available in the output at the relocation's offset
-    /// for `write_to_value` to succeed. Architectures whose instructions vary in length, e.g.
-    /// RISC-V with its compressed instructions, return 0, meaning that we don't check.
-    #[must_use]
-    pub fn min_write_len(self) -> usize {
-        match self {
-            Self::AArch64(..) => 4,
-            Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
-            Self::LoongArch64(LoongArch64Instruction::Call30 | LoongArch64Instruction::Call36) => 8,
-            Self::LoongArch64(..) => 4,
-            Self::RiscV(..) | Self::Ppc64(..) => 0,
-        }
-    }
-
     /// The number of bytes the relocation actually can modify in the output data.
     #[must_use]
-    pub fn write_windows_size(self) -> usize {
+    pub const fn write_windows_size(self) -> usize {
         match self {
             Self::AArch64(..) => 4,
-            Self::RiscV(..) => 4,
-            Self::LoongArch64(..) => 4,
+            Self::RiscV(RiscVInstruction::UiType) => 8,
+            Self::RiscV(
+                RiscVInstruction::CbType | RiscVInstruction::CjType | RiscVInstruction::CluiType,
+            ) => 2,
+            Self::RiscV(
+                RiscVInstruction::UType
+                | RiscVInstruction::IType
+                | RiscVInstruction::SType
+                | RiscVInstruction::BType
+                | RiscVInstruction::JType,
+            ) => 4,
+            Self::LoongArch64(LoongArch64Instruction::Call30 | LoongArch64Instruction::Call36) => 8,
+            Self::LoongArch64(
+                LoongArch64Instruction::Shift5
+                | LoongArch64Instruction::Shift10
+                | LoongArch64Instruction::Branch21
+                | LoongArch64Instruction::Branch26,
+            ) => 4,
             Self::Ppc64(Ppc64Instruction::Prefixed34) => 8,
-            Self::Ppc64(..) => 4,
+            Self::Ppc64(
+                Ppc64Instruction::D
+                | Ppc64Instruction::Ds
+                | Ppc64Instruction::Branch14
+                | Ppc64Instruction::Branch24,
+            ) => 4,
         }
     }
 }
@@ -1284,15 +1322,15 @@ impl RelocationKindInfo {
                     range,
                     instruction: insn,
                 }) => {
+                    let write_len = insn.write_windows_size();
                     anyhow::ensure!(
-                        insn.min_write_len() <= output.len(),
+                        write_len <= output.len(),
                         "Relocation outside of bounds of section"
                     );
                     let extracted_value =
                         value.extract_bit_range(u32::from(range.start)..u32::from(range.end));
                     let negative = (value as i64).is_negative();
-                    let output_len = output.len();
-                    insn.write_to_value(extracted_value, negative, &mut output[..output_len]);
+                    insn.write_to_value(extracted_value, negative, &mut output[..write_len]);
                 }
             }
         }
@@ -1441,5 +1479,143 @@ mod tests {
         assert!(r_riscv_rvc_branch_range.contains(-256));
         assert!(r_riscv_rvc_branch_range.contains(254));
         assert!(!r_riscv_rvc_branch_range.contains(255));
+    }
+
+    #[test]
+    fn test_bitmask_relocation_short_window_returns_error() {
+        let cases = [
+            (
+                "aarch64-4",
+                crate::aarch64::relocation_type_from_raw(R_AARCH64_ADR_PREL_PG_HI21).unwrap(),
+                4usize,
+            ),
+            (
+                "riscv-cb-2",
+                crate::riscv::relocation_type_from_raw(R_RISCV_RVC_BRANCH).unwrap(),
+                2usize,
+            ),
+            (
+                "riscv-cj-2",
+                crate::riscv::relocation_type_from_raw(R_RISCV_RVC_JUMP).unwrap(),
+                2usize,
+            ),
+            (
+                "riscv-clui-2",
+                crate::riscv::RelaxationKind::clui_rel_info(),
+                2usize,
+            ),
+            (
+                "riscv-4",
+                crate::riscv::relocation_type_from_raw(R_RISCV_JAL).unwrap(),
+                4usize,
+            ),
+            (
+                "riscv-ui-8",
+                crate::riscv::relocation_type_from_raw(R_RISCV_CALL_PLT).unwrap(),
+                8usize,
+            ),
+            (
+                "loongarch64-4",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_B26).unwrap(),
+                4usize,
+            ),
+            (
+                "loongarch64-call30-8",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_CALL30).unwrap(),
+                8usize,
+            ),
+            (
+                "loongarch64-call36-8",
+                crate::loongarch64::relocation_type_from_raw(R_LARCH_CALL36).unwrap(),
+                8usize,
+            ),
+            (
+                "ppc64-4",
+                crate::ppc64::relocation_type_from_raw(R_PPC64_REL24).unwrap(),
+                4usize,
+            ),
+            (
+                "ppc64-prefixed-8",
+                crate::ppc64::relocation_type_from_raw(R_PPC64_GOT_PCREL34).unwrap(),
+                8usize,
+            ),
+        ];
+
+        for (label, info, expected_len) in cases {
+            let RelocationSize::BitMasking(bit_mask) = info.size else {
+                panic!("expected bit-masking relocation for {label}");
+            };
+            assert_eq!(
+                bit_mask.instruction.write_windows_size(),
+                expected_len,
+                "unexpected write_windows_size for {label}"
+            );
+
+            for len in 0..expected_len {
+                let mut buf = vec![0u8; len];
+                let err = info.write_to_buffer(0, &mut buf).expect_err(&format!(
+                    "{label}: expected bounds error for {len}-byte buffer"
+                ));
+                assert!(
+                    err.to_string()
+                        .contains("Relocation outside of bounds of section"),
+                    "{label}: unexpected error for {len}-byte buffer: {err}"
+                );
+            }
+
+            let mut buf = vec![0u8; expected_len];
+            info.write_to_buffer(0, &mut buf)
+                .unwrap_or_else(|e| panic!("{label}: {expected_len}-byte buffer failed: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_bit_mask_window_sizes() {
+        let cases = [
+            (
+                RelocationInstruction::AArch64(AArch64Instruction::Adr),
+                BitRange { start: 0, end: 21 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::RiscV(RiscVInstruction::CbType),
+                BitRange { start: 0, end: 16 },
+                2usize,
+            ),
+            (
+                RelocationInstruction::RiscV(RiscVInstruction::JType),
+                BitRange { start: 0, end: 32 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Branch26),
+                BitRange { start: 2, end: 28 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Call30),
+                BitRange { start: 2, end: 19 },
+                8usize,
+            ),
+            (
+                RelocationInstruction::LoongArch64(LoongArch64Instruction::Call36),
+                BitRange { start: 2, end: 38 },
+                8usize,
+            ),
+            (
+                RelocationInstruction::Ppc64(Ppc64Instruction::Branch24),
+                BitRange { start: 0, end: 26 },
+                4usize,
+            ),
+            (
+                RelocationInstruction::Ppc64(Ppc64Instruction::Prefixed34),
+                BitRange { start: 0, end: 34 },
+                8usize,
+            ),
+        ];
+
+        for (insn, range, expected_len) in cases {
+            assert_eq!(insn.bit_mask(range).len(), expected_len);
+        }
     }
 }

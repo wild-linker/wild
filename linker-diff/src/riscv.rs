@@ -71,10 +71,11 @@ impl<C: Class> Arch for RiscV<C> {
     }
 
     fn relaxation_byte_range(relaxation: Relaxation<Self>) -> RelaxationByteRange {
-        let num_bytes = match relaxation.relaxation_kind {
-            RelaxationKind::CallToCJal => 2,
+        let num_bytes = match relaxation.new_r_type.0 {
+            object::elf::R_RISCV_RVC_BRANCH | object::elf::R_RISCV_RVC_JUMP => 2,
             _ => 4,
         };
+
         RelaxationByteRange {
             offset_shift: 0,
             num_bytes,
