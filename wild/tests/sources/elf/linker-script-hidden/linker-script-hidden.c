@@ -9,6 +9,9 @@
 //#ExpectSym:from_weak_object is_abs=true,address=0x47,binding=local
 //#ExpectSym:plain_object is_abs=true,address=0x48
 //#ExpectDynSym:plain_object is_abs=true,address=0x48
+//#ExpectDynSym:aligned is_abs=false,alignment=16
+//#ExpectSym:aligned_hidden is_abs=false,alignment=16,binding=local
+//#ExpectReloc:.rela.dyn at=aligned_hidden_ptr,target=""
 //#ExpectSym:section_object section=".other",binding=local
 //#NoDynSym:section_object
 //#ExpectSym:data_start section=".data",binding=local
@@ -34,6 +37,10 @@ int from_object = 1;
 int* from_object_ptr = &from_object;
 __attribute__((weak)) int from_weak_object = 2;
 int plain_object = 3;
+int aligned;
+int aligned_hidden;
+int* aligned_ptr = &aligned;
+int* aligned_hidden_ptr = &aligned_hidden;
 int section_object = 4;
 int* section_object_ptr = &section_object;
 __attribute__((section(".other"))) int other_data = 5;

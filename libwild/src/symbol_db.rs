@@ -714,43 +714,17 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
     }
 
     /// A script assignment can replace an object's value without changing its
-    /// canonical symbol ID. Apply assignments in script order before scanning relocations.
+    /// canonical symbol ID. Mark overridden object symbols as linker script
+    /// symbols before scanning relocations so they share the same deferred
+    /// relocation and GOT handling as native linker script symbols.
     pub(crate) fn apply_linker_script_overrides(&self, per_symbol_flags: &mut PerSymbolFlags) {
-        // Most scripts only introduce new symbols. Avoid building the alias
-        // set when every script definition is already canonical.
-        if self.linker_scripts().all(|script| {
-            script
-                .symbol_id_range
-                .into_iter()
-                .all(|id| self.is_canonical(id))
-        }) {
-            return;
-        }
-
-        let mut prior_absolute = HashSet::new();
         for script in self.linker_scripts() {
             for (def, id) in script.parsed.symbol_defs.iter().zip(script.symbol_id_range) {
                 let SymbolPlacement::Redirect(redirect) = &def.placement else {
                     continue;
                 };
                 let canonical = self.definition(id);
-                if def.name.is_empty() || (redirect.is_provide() && canonical != id) {
-                    continue;
-                }
-
-                let absolute = crate::expression_eval::known_absolute(
-                    &redirect.expression,
-                    &redirect.loc,
-                    self,
-                    &prior_absolute,
-                );
-                if absolute == Some(true) {
-                    prior_absolute.insert(def.name);
-                } else {
-                    prior_absolute.remove(def.name);
-                }
-
-                if canonical == id {
+                if def.name.is_empty() || canonical == id || redirect.is_provide() {
                     continue;
                 }
                 let file = self.file(self.file_id_for_symbol(canonical));
@@ -758,12 +732,10 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
                     continue;
                 }
 
-                // Both known kinds use the ordinary object relocation paths.
-                // Only an undecided assignment needs a deferred relocation.
                 let slot = &mut per_symbol_flags.flags_mut()[canonical.as_usize()];
                 let mut flags = slot.get();
-                flags.set(ValueFlags::ABSOLUTE, absolute == Some(true));
-                flags.set(ValueFlags::LINKER_SCRIPT, absolute.is_none());
+                flags.remove(ValueFlags::ABSOLUTE);
+                flags |= ValueFlags::LINKER_SCRIPT;
                 *slot = flags.raw();
             }
         }

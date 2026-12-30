@@ -942,6 +942,10 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
                 symbol_db.output_section_id(canonical_target_id)
             };
 
+            if section_id.is_none() && resolution.flags.is_linker_script_symbol() {
+                return Ok(SymbolValue::Address(resolution.raw_value));
+            }
+
             Ok(SymbolValue::new(resolution.raw_value, section_id))
         })?;
 

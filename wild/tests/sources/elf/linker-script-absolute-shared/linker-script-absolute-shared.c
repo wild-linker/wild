@@ -17,7 +17,6 @@
 //#AugmentLinkerScript:override.ld
 //#CompArgs:-DDEFINE_ABSOLUTE_VALUE
 //#ExpectDynSym:absolute_value_ptr
-//#NoSection:.rela.dyn
 
 //#Config:override-no-relax:override
 //#LinkArgs:--no-relax
@@ -26,7 +25,6 @@
 //#AugmentLinkerScript:alias.ld
 //#CompArgs:-DDEFINE_ABSOLUTE_VALUE
 //#ExpectDynSym:absolute_value_ptr
-//#NoSection:.rela.dyn
 
 #include <stdint.h>
 
@@ -38,5 +36,13 @@ int* absolute_value_ptr = &absolute_value;
 int check_value(void) {
   uintptr_t value;
   __asm__("mov absolute_value@GOTPCREL(%%rip), %0" : "=r"(value));
-  return value == 0x1234 ? 42 : 1;
+  if (value != 0x1234) {
+    return 1;
+  }
+#ifdef DEFINE_ABSOLUTE_VALUE
+  if ((uintptr_t)absolute_value_ptr != 0x1234) {
+    return 2;
+  }
+#endif
+  return 42;
 }

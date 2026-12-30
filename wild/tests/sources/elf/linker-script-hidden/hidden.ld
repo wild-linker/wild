@@ -15,6 +15,9 @@ SECTIONS {
   }
   HIDDEN(data_end = .);
   plain_object = 0x48;
+  . = ALIGN(16);
+  aligned = .;
+  HIDDEN(aligned_hidden = .);
   .other : {
     HIDDEN(section_object = .);
     *(.other)
