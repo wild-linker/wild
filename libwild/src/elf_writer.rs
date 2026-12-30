@@ -5010,7 +5010,8 @@ fn apply_relocation<
     let r_type = rel.raw_type();
     let mut addend = rel.addend_at_offset::<A>(out, offset_in_section)?;
 
-    match A::relocation_from_raw(r_type)?.kind {
+    let original_rel_info = A::relocation_from_raw(r_type)?;
+    match original_rel_info.kind {
         RelocationKind::None => return Ok(RelocationModifier::Normal),
         RelocationKind::Alignment => {
             let addend = addend as u64;
@@ -5042,6 +5043,15 @@ fn apply_relocation<
         {
             return Ok(RelocationModifier::Normal);
         }
+        RelocationKind::GotBaseRelative => {
+            // GOT + A - P doesn't depend on the symbol, which may be STN_UNDEF.
+            let value = layout
+                .got_base()
+                .wrapping_add(addend as u64)
+                .wrapping_sub(original_place);
+            original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+            return Ok(RelocationModifier::Normal);
+        }
         RelocationKind::Relative if rel.symbol().is_none() => {
             if layout.symbol_db.output_kind.is_position_independent() {
                 bail!(
@@ -5050,10 +5060,8 @@ fn apply_relocation<
                     rel.raw_type()
                 );
             }
-            let place = section_info.section_address + offset_in_section;
-            let value = (addend as u64).wrapping_sub(place);
-            A::relocation_from_raw(r_type)?
-                .write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+            let value = (addend as u64).wrapping_sub(original_place);
+            original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
             return Ok(RelocationModifier::Normal);
         }
         RelocationKind::Absolute | RelocationKind::TpOff | RelocationKind::TpOffNeg => {
@@ -5066,10 +5074,9 @@ fn apply_relocation<
                     A::rel_type_to_string(r_type)
                 );
             } else if rel.symbol().is_none() {
-                let rel_info = A::relocation_from_raw(r_type)?;
-                let bias = rel_info.bias.map_or(0, Bias::value);
+                let bias = original_rel_info.bias.map_or(0, Bias::value);
                 let value = (addend as u64).wrapping_add(bias);
-                rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+                original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
                 return Ok(RelocationModifier::Normal);
             }
         }
@@ -5083,7 +5090,7 @@ fn apply_relocation<
     } = get_resolution(rel, object_layout, layout)?;
     let reject_dynamic_direct = layout.symbol_db.output_kind.is_position_independent()
         || matches!(
-            A::relocation_from_raw(r_type)?.kind,
+            original_rel_info.kind,
             RelocationKind::TpOff | RelocationKind::TpOffNeg
         );
     if reject_dynamic_direct
@@ -5157,7 +5164,7 @@ fn apply_relocation<
         relaxation.apply(out, &mut offset_in_section, &mut addend);
         next_modifier = relaxation.next_modifier();
     } else {
-        rel_info = A::relocation_from_raw(r_type)?;
+        rel_info = original_rel_info;
     }
 
     // Compute place to which IP-relative relocations will be relative. This is different to
@@ -5667,6 +5674,7 @@ fn apply_relocation<
             .wrapping_sub(layout.got_base().bitand(mask.got)),
         RelocationKind::None | RelocationKind::TlsDescCall | RelocationKind::TlsMarker => 0,
         RelocationKind::Alignment
+        | RelocationKind::GotBaseRelative
         | RelocationKind::MachoAddition
         | RelocationKind::MachoSubtraction => unreachable!(),
     };

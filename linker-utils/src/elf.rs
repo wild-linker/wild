@@ -484,6 +484,9 @@ pub enum RelocationKind {
     /// and that is the place we make this relocation relative to.
     RelativeRiscVLow12,
 
+    /// The base address of the GOT, relative to the place of the relocation.
+    GotBaseRelative,
+
     /// The address of the symbol, relative to the base address of the GOT.
     SymRelGotBase,
 
