@@ -39,6 +39,25 @@
 //#ReferenceLinkers:bfd
 //#DiffIgnore:.dynamic.DT_SYMBOLIC
 
+//#AbstractConfig:symbolic-desc:symbolic
+//#CompArgs:-DINTERPOSE
+//#LinkArgs:-rdynamic
+//#ExpectDynSym:second
+
+//#Config:symbolic-desc-x86_64:symbolic-desc
+//#Arch:x86_64
+//#CompSoArgs:-mtls-dialect=gnu2
+
+//#Config:symbolic-desc-aarch64:symbolic-desc
+//#Arch:aarch64
+//#CompSoArgs:-mtls-dialect=desc
+//#DiffIgnore:.dynamic.DT_SYMBOLIC
+
+#ifdef INTERPOSE
+// The DSO must use its own second, including its nonzero TLS offset.
+__thread int second = 99;
+#endif
+
 int entry(void);
 
 int main(void) { return entry(); }
