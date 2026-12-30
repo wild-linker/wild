@@ -500,17 +500,7 @@ fn collect_relaxation_deltas<
                     continue;
                 }
 
-                let existing_cum = existing_deltas.map_or(0, |d| {
-                    // Cumulative bytes deleted strictly before this input offset.
-                    let idx = d
-                        .deltas()
-                        .partition_point(|e| e.input_offset < input_offset);
-                    if idx == 0 {
-                        0
-                    } else {
-                        d.deltas()[idx - 1].cumulative_deleted
-                    }
-                });
+                let existing_cum = existing_deltas.map_or(0, |d| d.deleted_before(input_offset));
                 // Saturate, since overlapping deletions are only rejected later.
                 let output_offset =
                     (input_offset - existing_cum).saturating_sub(new_cumulative_delta);

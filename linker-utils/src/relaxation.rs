@@ -101,25 +101,21 @@ impl SectionRelaxDeltas {
             .map_or(0, |i| self.deltas[i].bytes_deleted)
     }
 
-    // Converts an input section offset to the corresponding output section offset by subtracting
-    // the cumulative bytes deleted strictly before `input_offset`.
+    /// Returns the cumulative bytes deleted at offsets strictly before `input_offset`.
     #[must_use]
-    pub fn input_to_output_offset(&self, input_offset: u64) -> u64 {
-        if self.deltas.is_empty() {
-            return input_offset;
-        }
-
-        // Find the number of deltas whose input_offset is strictly before the
-        // queried input_offset.
+    pub fn deleted_before(&self, input_offset: u64) -> u64 {
         let idx = self
             .deltas
             .partition_point(|d| d.input_offset < input_offset);
+        self.deltas[..idx]
+            .last()
+            .map_or(0, |d| d.cumulative_deleted)
+    }
 
-        if idx == 0 {
-            input_offset
-        } else {
-            input_offset - self.deltas[idx - 1].cumulative_deleted
-        }
+    /// Converts the offset of a retained byte to its output offset.
+    #[must_use]
+    pub fn input_to_output_offset(&self, input_offset: u64) -> u64 {
+        input_offset - self.deleted_before(input_offset)
     }
 
     // Converts an output section offset back to the corresponding input section offset.

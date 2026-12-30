@@ -55,6 +55,7 @@ use crate::layout::Section;
 use crate::layout::SymbolCopyInfo;
 use crate::layout::SyntheticSymbolsLayout;
 use crate::layout::compute_allocations;
+use crate::layout::relaxed_symbol_address;
 use crate::linker_script::Expression;
 use crate::malfunction;
 use crate::output_section_id::OrderEvent;
@@ -1811,11 +1812,11 @@ fn object_symbol_size<C: ElfClass>(
         return Ok(st_size);
     };
 
-    // Adjust symbol size for relaxation-induced byte deletions.
+    // If the end falls inside deleted padding, the adjusted size can wrap.
+    // Use the target word size, matching GNU ld and LLD.
     let st_value: u64 = sym.st_value(e).into();
-    let start_output = deltas.input_to_output_offset(st_value);
-    let end_output = deltas.input_to_output_offset(st_value + st_size);
-    Ok(end_output - start_output)
+    let removed = deltas.deleted_before(st_value + st_size) - deltas.deleted_before(st_value);
+    Ok(elf::Word::<C>::from_u64(st_size.wrapping_sub(removed))?.into())
 }
 
 pub(crate) struct SymbolTableWriter<'layout, 'out, C: ElfClass> {
@@ -4292,12 +4293,12 @@ fn write_eh_frame_relocations<
             if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
                 // When relaxation has deleted bytes from the target section, the symbol's input
                 // offset no longer matches the output position.
-                let output_offset_in_section = opt_input_to_output(
-                    object.section_relax_deltas.get(target.section_index.0),
+                let target_address = relaxed_symbol_address(
+                    target.section_address,
                     target.offset_in_section,
+                    object.section_relax_deltas.get(target.section_index.0),
                 );
-                let frame_ptr = (target.section_address + output_offset_in_section) as i64
-                    - eh_frame_hdr_address as i64;
+                let frame_ptr = target_address as i64 - eh_frame_hdr_address as i64;
                 let frame_info_ptr =
                     (frame_info_ptr_base + output_pos as u64) as i64 - eh_frame_hdr_address as i64;
                 *hdr_out = EhFrameHdrEntry {
@@ -4757,15 +4758,13 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
             section_index.and_then(|section_index| {
                 let section_address =
                     object_layout.section_resolutions[section_index.0].address()?;
-                let output_offset = opt_input_to_output(
-                    layout.section_relax_deltas(object_layout, section_index),
+                let address = relaxed_symbol_address(
+                    section_address,
                     crate::platform::Symbol::value(sym),
+                    layout.section_relax_deltas(object_layout, section_index),
                 );
 
-                Some(Resolution::new(
-                    section_address + output_offset,
-                    ValueFlags::empty(),
-                ))
+                Some(Resolution::new(address, ValueFlags::empty()))
             })
         })
         .with_context(|| {
@@ -5865,13 +5864,14 @@ fn apply_debug_relocation<
                 // debug info references local symbols (e.g. .LFB0, .LFE0) whose value is their
                 // offset within the section, rather than section symbols where the offset is
                 // encoded in the relocation addend.
-                let output_offset = opt_input_to_output(
-                    layout.section_relax_deltas(object_layout, section_index),
+                let address = relaxed_symbol_address(
+                    section_address,
                     crate::platform::Symbol::value(sym),
+                    layout.section_relax_deltas(object_layout, section_index),
                 );
 
                 Some(Resolution {
-                    raw_value: section_address + output_offset,
+                    raw_value: address,
                     dynamic_symbol_index: None,
                     flags: ValueFlags::empty(),
                     format_specific: Default::default(),
