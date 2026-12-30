@@ -2033,6 +2033,12 @@ impl Architecture {
         }
     }
 
+    fn uses_multilib_fallback(self) -> bool {
+        self == Architecture::I386
+            && get_host_architecture() == Architecture::X86_64
+            && find_bin(&[&format!("{}-gcc", self.cross_triplet())]).is_err()
+    }
+
     /// Returns the CPU model that qemu should emulate, or `None` to use qemu's default.
     fn qemu_cpu(self) -> Option<&'static str> {
         match self {
@@ -2615,11 +2621,10 @@ int main(void) {
         if let Some(cpu) = arch.qemu_cpu() {
             command.arg("-cpu").arg(cpu);
         }
-        command
-            .arg("-L")
-            .arg(arch.get_cross_sysroot_path())
-            .arg(&binary_path)
-            .output()
+        if !arch.uses_multilib_fallback() {
+            command.arg("-L").arg(arch.get_cross_sysroot_path());
+        }
+        command.arg(&binary_path).output()
     } else {
         std::process::Command::new(&binary_path).output()
     };
@@ -4774,8 +4779,10 @@ impl LinkOutput {
             if let Some(cpu) = arch.qemu_cpu() {
                 c.arg("-cpu").arg(cpu);
             }
-            c.arg("-L");
-            c.arg(arch.get_cross_sysroot_path());
+            if !arch.uses_multilib_fallback() {
+                c.arg("-L");
+                c.arg(arch.get_cross_sysroot_path());
+            }
 
             let extra_lib_paths = arch.qemu_extra_lib_paths();
             if !extra_lib_paths.is_empty() {
@@ -5282,12 +5289,12 @@ fn get_c_compiler(
     compiler: &str,
     c_language: CLanguage,
     cross_arch: Option<Architecture>,
-) -> Result<String> {
-    match (cross_arch, compiler, c_language) {
-        (None, "gcc", CLanguage::C) => Ok("gcc".to_string()),
-        (None, "gcc", CLanguage::Cpp) => Ok("g++".to_string()),
-        (_, "clang", CLanguage::C) => Ok("clang".to_string()),
-        (_, "clang" | "clang++", CLanguage::Cpp) => Ok("clang++".to_string()),
+) -> Result<Command> {
+    let (compiler, extra_arg) = match (cross_arch, compiler, c_language) {
+        (None, "gcc", CLanguage::C) => ("gcc".to_string(), None),
+        (None, "gcc", CLanguage::Cpp) => ("g++".to_string(), None),
+        (_, "clang", CLanguage::C) => ("clang".to_string(), None),
+        (_, "clang" | "clang++", CLanguage::Cpp) => ("clang++".to_string(), None),
         (
             Some(
                 arch @ (Architecture::AArch64
@@ -5298,27 +5305,35 @@ fn get_c_compiler(
                 | Architecture::I386),
             ),
             "gcc" | "g++",
-            CLanguage::C,
-        ) => Ok(format!("{}-gcc", arch.cross_triplet())),
-        (
-            Some(
-                arch @ (Architecture::AArch64
-                | Architecture::RiscV64
-                | Architecture::LoongArch64
-                | Architecture::Ppc64
-                | Architecture::RiscV32
-                | Architecture::I386),
-            ),
-            "gcc" | "g++",
-            CLanguage::Cpp,
-        ) => Ok(format!("{}-g++", arch.cross_triplet())),
+            lang,
+        ) => {
+            let suffix = match lang {
+                CLanguage::C => "gcc",
+                CLanguage::Cpp => "g++",
+            };
+            let cross_compiler = format!("{}-{suffix}", arch.cross_triplet());
+            if arch.uses_multilib_fallback() {
+                (suffix.to_string(), Some("-m32"))
+            } else {
+                (cross_compiler, None)
+            }
+        }
         // TODO: This is ad-hoc
-        (_, "x86_64-w64-mingw32-gcc", lang) => Ok(match lang {
-            CLanguage::C => "x86_64-w64-mingw32-gcc".to_string(),
-            CLanguage::Cpp => "x86_64-w64-mingw32-g++".to_string(),
-        }),
+        (_, "x86_64-w64-mingw32-gcc", lang) => (
+            match lang {
+                CLanguage::C => "x86_64-w64-mingw32-gcc".to_string(),
+                CLanguage::Cpp => "x86_64-w64-mingw32-g++".to_string(),
+            },
+            None,
+        ),
         _ => bail!("Unsupported compiler and or architecture `{compiler}` / {cross_arch:?}"),
+    };
+
+    let mut command = Command::new(compiler);
+    if let Some(arg) = extra_arg {
+        command.arg(arg);
     }
+    Ok(command)
 }
 
 /// Builds some C source and returns the path to the object file.
@@ -5384,7 +5399,8 @@ fn build_obj_in_dir(
         return build_wat_obj(&src_path, &config, inputs);
     }
 
-    let Some((compiler, compiler_kind)) = compiler_for_file(&src_path, cross_arch, &config)? else {
+    let Some((mut command, compiler_kind)) = compiler_for_file(&src_path, cross_arch, &config)?
+    else {
         return Ok(BuiltObject {
             path: src_path,
             inputs,
@@ -5398,8 +5414,6 @@ fn build_obj_in_dir(
         CompilerKind::C => ".o",
         CompilerKind::Rust => ".d",
     };
-
-    let mut command = Command::new(&compiler);
 
     // We may be building multiple things with the same name in parallel from different test
     // processes, so we change to the build directory for the current test, so that if the compiler
@@ -5480,7 +5494,10 @@ fn build_obj_in_dir(
             if let Some(arch) = cross_arch {
                 // Debian sets sysroot to `/` and uses real paths for libraries in linker scripts.
                 // So using real sysroot path breaks linking.
-                if !is_host_debian_based() && config.platform != PlatformKind::Wasm {
+                if !is_host_debian_based()
+                    && config.platform != PlatformKind::Wasm
+                    && !arch.uses_multilib_fallback()
+                {
                     command.args([
                         "-C",
                         &format!("link-arg=--sysroot={}", arch.get_cross_sysroot_path()),
@@ -5721,7 +5738,9 @@ fn add_cross_args(
         // Debian sets sysroot to `/` and uses real paths for libraries in linker scripts.
         // So using real sysroot path breaks linking. Bootlin's riscv32 sysroot uses
         // sysroot-relative paths, so it requires `--sysroot`.
-        if !is_host_debian_based() || arch == Architecture::RiscV32 {
+        if (!is_host_debian_based() || arch == Architecture::RiscV32)
+            && !arch.uses_multilib_fallback()
+        {
             command.arg(format!("--sysroot={}", arch.get_cross_sysroot_path()));
         }
 
@@ -5795,34 +5814,30 @@ fn compiler_for_file(
     src_path: &Path,
     cross_arch: Option<Architecture>,
     config: &Config,
-) -> Result<Option<(String, CompilerKind)>> {
+) -> Result<Option<(Command, CompilerKind)>> {
     let extension = src_path
         .extension()
         .with_context(|| format!("Missing extension for `{}`", src_path.display()))?
         .to_str()
         .context("Extension isn't valid UTF-8")?;
 
-    let (compiler, compiler_kind) = match extension {
+    let (command, compiler_kind) = match extension {
         "cc" => (
             get_c_compiler(&config.compiler, CLanguage::Cpp, cross_arch)?,
             CompilerKind::C,
         ),
-        "c" => (
+        "c" | "s" | "S" => (
             get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
             CompilerKind::C,
         ),
-        "s" | "S" => (
-            get_c_compiler(&config.compiler, CLanguage::C, cross_arch)?,
-            CompilerKind::C,
-        ),
-        "rs" => ("rustc".to_string(), CompilerKind::Rust),
+        "rs" => (Command::new("rustc"), CompilerKind::Rust),
         "o" | "wat" => {
             return Ok(None);
         }
         _ => bail!("Don't know how to compile {extension} files"),
     };
 
-    Ok(Some((compiler, compiler_kind)))
+    Ok(Some((command, compiler_kind)))
 }
 
 /// Returns the value of the `--target` / `-target` flag, if present.
@@ -6244,12 +6259,11 @@ impl LinkCommand {
                     invocation_mode = LinkerInvocationMode::Cc;
 
                     if cross_arch.is_some() {
-                        let c_compiler = get_c_compiler(
+                        command = get_c_compiler(
                             linker_driver.name(),
                             linker_driver.c_language(),
                             cross_arch,
                         )?;
-                        command = Command::new(c_compiler);
                     } else {
                         command = Command::new(linker_driver.name());
                     }
@@ -11941,19 +11955,11 @@ fn verify_platform_requirements(
     }
 
     if config.requires_llvm_lto == Some(true) {
-        let (compiler, _) = compiler_for_file(src_path, cross_arch, config)?
+        let (mut command, _) = compiler_for_file(src_path, cross_arch, config)?
             .context("LLVM LTO tests require a compiler")?;
 
-        verify_command_success(Command::new(compiler).args([
-            "-flto",
-            "-c",
-            "-x",
-            "c",
-            "-",
-            "-o",
-            "/dev/null",
-        ]))
-        .context("Compiler cannot produce LLVM bitcode")?;
+        verify_command_success(command.args(["-flto", "-c", "-x", "c", "-", "-o", "/dev/null"]))
+            .context("Compiler cannot produce LLVM bitcode")?;
     }
 
     if config.requires_linker_plugin {
@@ -11961,11 +11967,9 @@ fn verify_platform_requirements(
     }
 
     if !config.requires_compiler_flags.is_empty() {
-        let Some((compiler, _)) = compiler_for_file(src_path, cross_arch, config)? else {
+        let Some((mut command, _)) = compiler_for_file(src_path, cross_arch, config)? else {
             return Ok(());
         };
-
-        let mut command = Command::new(&compiler);
 
         add_cross_args(
             &mut command,
@@ -12023,7 +12027,7 @@ fn verify_linker_plugin_requirements(
         bail!("The `plugins` feature is disabled");
     }
 
-    let (compiler, compiler_kind) = compiler_for_file(src, cross_arch, config)?
+    let (mut command, compiler_kind) = compiler_for_file(src, cross_arch, config)?
         .with_context(|| format!("Config in {} does not use a linker driver", src.display()))?;
 
     match (compiler_kind, config.linker_driver) {
@@ -12039,7 +12043,6 @@ fn verify_linker_plugin_requirements(
             // Check that rustc can use linker-plugin-lto with the installed clang. This eliminates
             // platforms where the LLVM version used by clang doesn't match the version used by
             // rustc.
-            let mut command = Command::new(&compiler);
             command.args(config.rustc_channel.as_arg());
             command.arg(verifier_path);
             command.args([
@@ -12058,10 +12061,9 @@ fn verify_linker_plugin_requirements(
             // Verify that the linker-driver can use a linker plugin with the default linker. This
             // helps us to skip for example clang on openSUSE which doesn't bundle the linker
             // plugin.
-            let linker_driver_string =
+            let mut command =
                 get_c_compiler(linker_driver.name(), linker_driver.c_language(), cross_arch)?;
 
-            let mut command = Command::new(&linker_driver_string);
             command.args([
                 "-shared",
                 "-nostdlib",
@@ -12079,13 +12081,12 @@ fn verify_linker_plugin_requirements(
 
             // Our linker plugin implementation requires at least GCC 14 (where the LAPI_V1 version
             // got added).
-            let output = Command::new(&linker_driver_string)
+            let output = command
                 .arg("--version")
                 .output()
                 .context("Can't execute compiler with --version")?;
             let compiler_version = String::from_utf8_lossy(&output.stdout);
             if compiler_version.contains("gcc") || compiler_version.contains("g++") {
-                let mut command = Command::new(&linker_driver_string);
                 let output = command
                     .arg("-dumpfullversion")
                     .output()
