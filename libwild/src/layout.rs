@@ -875,6 +875,7 @@ fn update_internal_symbols_resolutions<'data, P: Platform>(
             SymbolLoc::SectionStartRelative(_)
                 | SymbolLoc::SectionEndRelative(_)
                 | SymbolLoc::LocationCounter(..)
+                | SymbolLoc::LocationCounterRelative(..)
         ) {
             section_layouts
         } else {

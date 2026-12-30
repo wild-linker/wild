@@ -462,12 +462,10 @@ fn evaluate_location<'data, P: Platform>(
         SymbolLoc::SectionStartRelative(id)
         | SymbolLoc::SectionEndRelative(id)
         | SymbolLoc::SectionEnd(id)
-        | SymbolLoc::LocationCounter(_, Some(id)) => {
+        | SymbolLoc::LocationCounterRelative(_, id) => {
             ExpressionValueKind::Relative(output_sections.primary_output_section(*id))
         }
-        SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, None) => {
-            ExpressionValueKind::Address
-        }
+        SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, _) => ExpressionValueKind::Address,
         SymbolLoc::None => ExpressionValueKind::Number,
     };
     let value = match expr_loc {
@@ -480,14 +478,14 @@ fn evaluate_location<'data, P: Platform>(
             id_end - primary_start
         }
         SymbolLoc::FirstSection | SymbolLoc::None => 0,
-        SymbolLoc::LocationCounter(idx, section_id) => {
+        SymbolLoc::LocationCounter(idx, _) | SymbolLoc::LocationCounterRelative(idx, _) => {
             let entry = resolved_location_counters.get(*idx).with_context(|| {
                 format!(
                     "location counter index {idx} out of range (len: {})",
                     resolved_location_counters.len()
                 )
             })?;
-            if section_id.is_none() {
+            if matches!(expr_loc, SymbolLoc::LocationCounter(..)) {
                 entry.value
             } else {
                 entry.section_offset.unwrap_or(0)

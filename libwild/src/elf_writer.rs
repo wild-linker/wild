@@ -7270,9 +7270,16 @@ fn redirect_symbol_section<C: ElfClass>(layout: &ElfLayout<C>, loc: &SymbolLoc) 
             let os = layout.output_sections.primary_output_section(os);
             layout.output_sections.output_index_of_nearest_section(os)
         }
+        SymbolLoc::LocationCounter(_, Some(os)) => {
+            let os = layout.output_sections.primary_output_section(os);
+            layout
+                .output_sections
+                .output_index_of_nearest_section(os)
+                .or(Some(1))
+        }
         SymbolLoc::SectionStartRelative(os)
         | SymbolLoc::SectionEndRelative(os)
-        | SymbolLoc::LocationCounter(_, Some(os)) => internal_symbol_section_index(layout, os),
+        | SymbolLoc::LocationCounterRelative(_, os) => internal_symbol_section_index(layout, os),
         SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, None) => Some(1),
         SymbolLoc::None => None,
     };
