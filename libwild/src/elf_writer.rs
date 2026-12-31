@@ -5292,6 +5292,16 @@ fn apply_relocation<
                     .format_specific
                     .plt_address
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
+            // The addend is an offset into the callee, not into our stub. GNU ld makes a separate
+            // stub that calls that address. We don't.
+            if targets_plt_stub && rel_info.size.is_ppc64_branch() && addend != 0 {
+                bail!(
+                    "call to `{}` through the PLT with relocation {} and non-zero addend {addend} \
+                     is not supported",
+                    layout.symbol_db.symbol_name_for_display(local_symbol_id),
+                    A::rel_type_to_string(r_type)
+                );
+            }
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
                 let st_other = callee_st_other(layout, local_symbol_id);
                 let local_entry = A::local_entry_offset(st_other);
