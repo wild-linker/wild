@@ -42,10 +42,12 @@
 //#Object:toc-caller.s
 //#CompArgs:-mcpu=power10 -fPIE -DMIXED_CALLERS
 
-// A call within a shared object to a function that it exports goes through the PLT too.
+// The executable interposes `adjust`. If the shared object calls its own definition,
+// `add_one(41)` returns 41.
 //#Config:exported-callee:default
 //#Shared:exported-callee.c
 //#CompSoArgs:-mcpu=power10 -fPIC
+//#CompArgs:-mcpu=power10 -fPIE -DINTERPOSE
 
 //#Config:ifunc-callee:default
 //#Object:ifunc-callee.c
@@ -64,6 +66,10 @@
 // rather than R_PPC64_REL24.
 
 extern long add_one(long value);
+
+#ifdef INTERPOSE
+long adjust(long value) { return value; }
+#endif
 
 #if defined(MIXED_CALLERS)
 
