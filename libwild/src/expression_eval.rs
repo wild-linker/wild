@@ -1552,7 +1552,6 @@ mod tests {
                     MemoryRegion {
                         origin: 0x08000000,
                         length: 0x100000,
-                        used: 0,
                     },
                 ),
                 (
@@ -1560,7 +1559,6 @@ mod tests {
                     MemoryRegion {
                         origin: 0x20000000,
                         length: 0x40000,
-                        used: 0,
                     },
                 ),
             ]);
