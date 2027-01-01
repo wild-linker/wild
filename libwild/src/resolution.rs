@@ -1607,6 +1607,10 @@ fn allocate_start_stop_symbol_id<'data, P: Platform>(
     custom_start_stop_defs: &mut ResolvedSyntheticSymbols<'data, P>,
     output_sections: &OutputSections<P>,
 ) -> Option<SymbolId> {
+    if symbol_db.output_kind.is_partial_link() {
+        return None;
+    }
+
     let symbol_name_bytes = name.bytes();
 
     let (section_name, is_start) = if let Some(s) = symbol_name_bytes.strip_prefix(b"__start_") {
