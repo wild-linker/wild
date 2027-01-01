@@ -56,6 +56,7 @@ use std::hash::Hasher as _;
 use std::io::BufWriter;
 use std::io::Write as _;
 use std::mem::take;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -69,6 +70,52 @@ struct EligibleSection {
     output_section_id: OutputSectionId,
     alignment: Alignment,
     last_frame: Option<FrameIndex>,
+
+    // A hash of the size and the first bytes of the section, which identical sections agree on.
+    sample_hash: u64,
+}
+
+const SAMPLE_SIZE: usize = 128;
+
+/// Records which hashes were inserted more than once. A hash that was inserted once might be
+/// reported as repeated, but never the other way around.
+struct RepeatFilter {
+    // Two bits per slot.
+    slots: Vec<AtomicU8>,
+    mask: usize,
+}
+
+impl RepeatFilter {
+    const SEEN: u8 = 1;
+    const REPEATED: u8 = 2;
+
+    fn new(hashes: impl IndexedParallelIterator<Item = u64>) -> Self {
+        let num_slots = (hashes.len() * 16).next_power_of_two().max(4);
+        let filter = Self {
+            slots: (0..num_slots / 4).map(|_| AtomicU8::new(0)).collect(),
+            mask: num_slots - 1,
+        };
+        hashes.for_each(|hash| {
+            let (slots, shift) = filter.slot(hash);
+            if slots.load(Ordering::Relaxed) & (Self::REPEATED << shift) == 0
+                && slots.fetch_or(Self::SEEN << shift, Ordering::Relaxed) & (Self::SEEN << shift)
+                    != 0
+            {
+                slots.fetch_or(Self::REPEATED << shift, Ordering::Relaxed);
+            }
+        });
+        filter
+    }
+
+    fn slot(&self, hash: u64) -> (&AtomicU8, u32) {
+        let slot = hash as usize & self.mask;
+        (&self.slots[slot / 4], (slot % 4 * 2) as u32)
+    }
+
+    fn is_repeated(&self, hash: u64) -> bool {
+        let (slots, shift) = self.slot(hash);
+        slots.load(Ordering::Relaxed) & (Self::REPEATED << shift) != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,9 +414,13 @@ impl<'data, C: ElfClass> IcfContext<'_, 'data, C> {
     fn initial_classes<A: Arch<Platform = Elf<C>>>(&self) -> Result<Vec<Class>> {
         let mut hashes: Vec<(u64, u32)> = {
             verbose_timing_phase!("Hash ICF sections");
+
+            // Building the key is expensive, so skip sections that can't match any other.
+            let filter = RepeatFilter::new(self.sections.par_iter().map(|s| s.sample_hash));
             self.sections
                 .par_iter()
                 .enumerate()
+                .filter(|(_, section)| filter.is_repeated(section.sample_hash))
                 .map(|(icf_idx, section)| {
                     let mut hasher = foldhash::fast::FixedState::default().build_hasher();
                     self.visit_key::<A>(section, &mut |part, _| part.hash(&mut hasher))?;
@@ -577,6 +628,10 @@ fn gather_eligible_sections<'data, C: ElfClass>(
                     }
                     let input_section_id = obj.section_id_range.input_to_id(section_index);
                     let part_id = symbol_db.section_part_ids[input_section_id.as_usize()];
+                    let data = obj
+                        .object
+                        .raw_section_data(obj.object.section(section_index)?)?;
+                    let sample = &data[..data.len().min(SAMPLE_SIZE)];
                     let section_index = section_index.into();
                     out.push(EligibleSection {
                         file_id: obj.file_id,
@@ -585,6 +640,8 @@ fn gather_eligible_sections<'data, C: ElfClass>(
                         output_section_id: part_id.output_section_id::<Elf<C>>(),
                         alignment: part_id.alignment(output_sections),
                         last_frame: last_frames.get(&section_index).copied(),
+                        sample_hash: foldhash::fast::FixedState::default()
+                            .hash_one((data.len(), sample)),
                     });
                 }
             }
