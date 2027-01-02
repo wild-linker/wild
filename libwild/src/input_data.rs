@@ -1088,8 +1088,10 @@ impl<'data, P: Platform, F: FileSystem> TemporaryState<'data, '_, P, F> {
                 ))
             }
             FileKind::MachOStubLibrary => {
-                let defined_library = parse_defined_library(str::from_utf8(input_file.data())?)
-                    .with_context(|| format!("Failed to process `{}`", input_path.display()))?;
+                let allocator = self.allocators.get_or(|| self.herd.get());
+                let defined_library =
+                    parse_defined_library(str::from_utf8(input_file.data())?, allocator)
+                        .with_context(|| format!("Failed to process `{}`", input_path.display()))?;
                 tracing::debug!(file = ?input_file.filename, symbols = defined_library.symbols.len(),
                     weak_symbols = defined_library.weak_symbols.len(), "loaded TBD library");
                 Ok(LoadedFileState::StubLibrary(input_file, defined_library))
