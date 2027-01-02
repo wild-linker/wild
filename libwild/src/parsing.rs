@@ -127,7 +127,10 @@ pub(crate) enum SymbolLoc {
     SectionEndRelative(OutputSectionId),
     SectionEnd(OutputSectionId),
     FirstSection,
+    /// A location counter between output sections, paired with the preceding output section if any.
     LocationCounter(LocationCounterIndex, Option<OutputSectionId>),
+    /// A location counter inside an output section.
+    LocationCounterRelative(LocationCounterIndex, OutputSectionId),
     None,
 }
 
@@ -136,9 +139,9 @@ impl SymbolLoc {
         match self {
             SymbolLoc::SectionStartRelative(id)
             | SymbolLoc::SectionEndRelative(id)
-            | SymbolLoc::SectionEnd(id) => Some(*id),
-            SymbolLoc::LocationCounter(_, section_id) => *section_id,
-            SymbolLoc::FirstSection | SymbolLoc::None => None,
+            | SymbolLoc::SectionEnd(id)
+            | SymbolLoc::LocationCounterRelative(_, id) => Some(*id),
+            SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, _) | SymbolLoc::None => None,
         }
     }
 
@@ -146,7 +149,7 @@ impl SymbolLoc {
         match self {
             SymbolLoc::SectionStartRelative(id)
             | SymbolLoc::SectionEndRelative(id)
-            | SymbolLoc::LocationCounter(_, Some(id)) => Some(*id),
+            | SymbolLoc::LocationCounterRelative(_, id) => Some(*id),
             _ => None,
         }
     }

@@ -52,6 +52,7 @@ pub(crate) struct ResolvedLocationCounter {
 
 pub(crate) enum SymbolValue {
     Absolute(u64),
+    Address(u64),
     PartRelative {
         part_id: PartId,
         offset: u64,
@@ -160,6 +161,10 @@ fn evaluate_symbol_value<P: Platform>(
             } else {
                 ExpressionValueKind::Absolute
             },
+        }),
+        SymbolValue::Address(value) => Ok(EvaluatedValue {
+            value: *value,
+            value_kind: ExpressionValueKind::Address,
         }),
         SymbolValue::SectionRelative {
             section_id,
@@ -453,11 +458,16 @@ fn evaluate_location<'data, P: Platform>(
     output_sections: &OutputSections<'data, P>,
     resolved_location_counters: &[ResolvedLocationCounter],
 ) -> Result<EvaluatedValue> {
-    let value_kind = expr_loc
-        .section_id()
-        .map_or(ExpressionValueKind::Number, |id| {
-            ExpressionValueKind::Relative(output_sections.primary_output_section(id))
-        });
+    let value_kind = match expr_loc {
+        SymbolLoc::SectionStartRelative(id)
+        | SymbolLoc::SectionEndRelative(id)
+        | SymbolLoc::SectionEnd(id)
+        | SymbolLoc::LocationCounterRelative(_, id) => {
+            ExpressionValueKind::Relative(output_sections.primary_output_section(*id))
+        }
+        SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, _) => ExpressionValueKind::Address,
+        SymbolLoc::None => ExpressionValueKind::Number,
+    };
     let value = match expr_loc {
         SymbolLoc::SectionStartRelative(_) => 0,
         SymbolLoc::SectionEndRelative(id) | SymbolLoc::SectionEnd(id) => {
@@ -468,14 +478,14 @@ fn evaluate_location<'data, P: Platform>(
             id_end - primary_start
         }
         SymbolLoc::FirstSection | SymbolLoc::None => 0,
-        SymbolLoc::LocationCounter(idx, section_id) => {
+        SymbolLoc::LocationCounter(idx, _) | SymbolLoc::LocationCounterRelative(idx, _) => {
             let entry = resolved_location_counters.get(*idx).with_context(|| {
                 format!(
                     "location counter index {idx} out of range (len: {})",
                     resolved_location_counters.len()
                 )
             })?;
-            if section_id.is_none() {
+            if matches!(expr_loc, SymbolLoc::LocationCounter(..)) {
                 entry.value
             } else {
                 entry.section_offset.unwrap_or(0)
@@ -932,8 +942,13 @@ fn evaluate_early_expression_internal_symbol<'data, P: Platform>(
             visited_nodes.remove(&canonical_id);
             let symbol_value = if evaluated.is_absolute() {
                 SymbolValue::Absolute(evaluated.value)
+            } else if let Some(section_id) = evaluated.section_id() {
+                SymbolValue::SectionRelative {
+                    section_id,
+                    address: evaluated.value,
+                }
             } else {
-                SymbolValue::new(evaluated.value, evaluated.section_id())
+                SymbolValue::Address(evaluated.value)
             };
             Ok(symbol_value)
         }

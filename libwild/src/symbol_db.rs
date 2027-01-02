@@ -703,6 +703,44 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             .insert(name, symbol_id)
     }
 
+    pub(crate) fn linker_scripts(&self) -> impl Iterator<Item = &SequencedLinkerScript<'data, P>> {
+        self.groups
+            .iter()
+            .filter_map(|group| match group {
+                Group::LinkerScripts(scripts) => Some(scripts),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// A script assignment can replace an object's value without changing its
+    /// canonical symbol ID. Mark overridden object symbols as linker script
+    /// symbols before scanning relocations so they share the same deferred
+    /// relocation and GOT handling as native linker script symbols.
+    pub(crate) fn apply_linker_script_overrides(&self, per_symbol_flags: &mut PerSymbolFlags) {
+        for script in self.linker_scripts() {
+            for (def, id) in script.parsed.symbol_defs.iter().zip(script.symbol_id_range) {
+                let SymbolPlacement::Redirect(redirect) = &def.placement else {
+                    continue;
+                };
+                let canonical = self.definition(id);
+                if def.name.is_empty() || canonical == id || redirect.is_provide() {
+                    continue;
+                }
+                let file = self.file(self.file_id_for_symbol(canonical));
+                if !matches!(file, SequencedInput::Object(obj) if !obj.is_dynamic()) {
+                    continue;
+                }
+
+                let slot = &mut per_symbol_flags.flags_mut()[canonical.as_usize()];
+                let mut flags = slot.get();
+                flags.remove(ValueFlags::ABSOLUTE);
+                flags |= ValueFlags::LINKER_SCRIPT;
+                *slot = flags.raw();
+            }
+        }
+    }
+
     /// Reads the symbol visibility from the original object.
     pub(crate) fn input_symbol_visibility(&self, symbol_id: SymbolId) -> Visibility {
         let file_id = self.file_id_for_symbol(symbol_id);
@@ -720,7 +758,27 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
                 obj_symbol.visibility()
             }
             Group::StubLibraries(_) => Visibility::Default,
-            Group::LinkerScripts(_) => Visibility::Default,
+            Group::LinkerScripts(scripts) => {
+                let script = &scripts[file_id.file()];
+                let local_index = symbol_id.to_input(script.symbol_id_range);
+                if script
+                    .parsed
+                    .symbol_defs
+                    .get(local_index.0)
+                    .is_some_and(|def| {
+                        def.symbol.is_hidden()
+                            && !matches!(
+                                &def.placement,
+                                crate::parsing::SymbolPlacement::Redirect(redirect)
+                                    if redirect.is_provide()
+                            )
+                    })
+                {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Default
+                }
+            }
             Group::SyntheticSymbols(_) => Visibility::Default,
             Group::LtoInputs(lto_objects) => {
                 lto_objects[file_id.file()].symbol_visibility(symbol_id)

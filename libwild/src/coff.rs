@@ -713,6 +713,7 @@ impl Platform for Coff {
     fn allocate_internal_symbol(
         symbol_id: crate::symbol_db::SymbolId,
         def_info: &InternalSymDefInfo<Self>,
+        _flags: crate::value_flags::ValueFlags,
         sizes: &mut OutputSectionPartMap<u64>,
         symbol_db: &SymbolDb<Self>,
     ) -> Result {

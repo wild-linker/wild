@@ -123,7 +123,7 @@ bitflags! {
         /// A surviving partial-link group uses this symbol's raw name as its signature.
         const GROUP_SIGNATURE = 1 << 21;
 
-        /// The symbol is defined by a linker script.
+        /// The symbol is defined or overridden by a linker script.
         const LINKER_SCRIPT = 1 << 22;
 
         /// In a partial link, the symbol must be written with hidden visibility, because a hidden

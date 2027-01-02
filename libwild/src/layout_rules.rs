@@ -361,13 +361,20 @@ impl<'data> LayoutRulesBuilder<'data> {
                     crate::parsing::InternalSymDefInfo::new(placement, provide.name)
                         .with_hidden(provide.hidden),
                 );
-            } else if let linker_script::Command::SymbolDefinition { name, value } = cmd {
+            } else if let linker_script::Command::SymbolDefinition(
+                linker_script::SymbolAssignment {
+                    name,
+                    value,
+                    hidden,
+                },
+            ) = cmd
+            {
                 let placement = SymbolPlacement::Redirect(Redirect {
                     kind: RedirectKind::Script,
                     expression: value.to_owned(),
                     loc: loc_for_global_expr(value, current_section_id),
                 });
-                symbol_defs.push(crate::parsing::InternalSymDefInfo::new(placement, name));
+                symbol_defs.push(InternalSymDefInfo::new(placement, name).with_hidden(*hidden));
             } else if let linker_script::Command::SetLocation(loc) = cmd {
                 let placement = SymbolPlacement::Redirect(Redirect {
                     kind: RedirectKind::Script,
@@ -534,13 +541,13 @@ impl<'data> LayoutRulesBuilder<'data> {
                                     ContentsCommand::SymbolAssignment(assignment) => {
                                         let placement = SymbolPlacement::Redirect(Redirect {
                                             kind: RedirectKind::Script,
-                                            expression: assignment.expr.clone(),
+                                            expression: assignment.value.clone(),
                                             loc: last_symbol_loc.clone(),
                                         });
-                                        symbol_defs.push(InternalSymDefInfo::new(
-                                            placement,
-                                            assignment.name,
-                                        ));
+                                        symbol_defs.push(
+                                            InternalSymDefInfo::new(placement, assignment.name)
+                                                .with_hidden(assignment.hidden),
+                                        );
                                     }
                                     ContentsCommand::Provide(provide) => {
                                         let placement = SymbolPlacement::Redirect(Redirect {
@@ -559,9 +566,9 @@ impl<'data> LayoutRulesBuilder<'data> {
                                             last_symbol_loc,
                                             primary_section_id,
                                         ));
-                                        last_symbol_loc = SymbolLoc::LocationCounter(
+                                        last_symbol_loc = SymbolLoc::LocationCounterRelative(
                                             inner_lc_idx,
-                                            Some(primary_section_id),
+                                            primary_section_id,
                                         );
                                         inner_lc_idx += 1;
                                     }
@@ -600,7 +607,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                         SectionCommand::SetLocation(new_location) => {
                             location_counters
                                 .push(LocationCounter::Absolute(new_location.address.clone(), loc));
-                            loc = SymbolLoc::LocationCounter(last_lc_idx, None);
+                            loc = SymbolLoc::LocationCounter(last_lc_idx, current_section_id);
                             if current_section_id.is_none() && self.num_location_counters == 0 {
                                 output_sections.set_base_address(new_location.address.clone());
                                 section_start_lc_idx = location_counters.len();
@@ -629,10 +636,13 @@ impl<'data> LayoutRulesBuilder<'data> {
                         SectionCommand::SymbolAssignment(assignment) => {
                             let placement = SymbolPlacement::Redirect(Redirect {
                                 kind: RedirectKind::Script,
-                                expression: assignment.expr.clone(),
+                                expression: assignment.value.clone(),
                                 loc: loc.clone(),
                             });
-                            symbol_defs.push(InternalSymDefInfo::new(placement, assignment.name));
+                            symbol_defs.push(
+                                InternalSymDefInfo::new(placement, assignment.name)
+                                    .with_hidden(assignment.hidden),
+                            );
                         }
                     }
                 }

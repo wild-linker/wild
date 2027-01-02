@@ -74,12 +74,9 @@ pub(crate) enum Command<'a> {
     Entry(&'a [u8]),
     #[debug("{}", String::from_utf8_lossy(_0))]
     Version(&'a [u8]),
-    SymbolDefinition {
-        name: &'a [u8],
-        value: Expression<'a>,
-    },
+    SymbolDefinition(SymbolAssignment<'a>),
     SetLocation(Location<'a>),
-    Provide(ProvideSymbolDefinition<'a>),
+    Provide(SymbolAssignment<'a>),
     Assert(AssertCommand<'a>),
     Memory(Vec<MemoryRegion<'a>>),
     Phdrs(Vec<Phdr<'a>>),
@@ -96,7 +93,7 @@ pub(crate) enum SectionCommand<'a> {
     Section(Box<Section<'a>>),
     SetLocation(Location<'a>),
     Assert(AssertCommand<'a>),
-    Provide(ProvideSymbolDefinition<'a>),
+    Provide(SymbolAssignment<'a>),
     SymbolAssignment(SymbolAssignment<'a>),
 }
 
@@ -144,7 +141,7 @@ pub(crate) struct MemoryRegion<'a> {
 pub(crate) enum ContentsCommand<'a> {
     Matcher(Matcher<'a>),
     SymbolAssignment(SymbolAssignment<'a>),
-    Provide(ProvideSymbolDefinition<'a>),
+    Provide(SymbolAssignment<'a>),
     SetLocation(Location<'a>),
     Constructors,
     Assert(AssertCommand<'a>),
@@ -153,12 +150,6 @@ pub(crate) enum ContentsCommand<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SymbolAssignment<'a> {
-    pub(crate) name: &'a [u8],
-    pub(crate) expr: Expression<'a>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ProvideSymbolDefinition<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) value: Expression<'a>,
     pub(crate) hidden: bool,
@@ -450,8 +441,9 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
         b"SECTIONS" => Command::Sections(parse_sections(input)?),
         b"ENTRY" => Command::Entry(parse_entry(input)?),
         b"VERSION" => Command::Version(parse_version(input)?),
-        b"PROVIDE" => Command::Provide(parse_provide(input, false)?),
-        b"PROVIDE_HIDDEN" => Command::Provide(parse_provide(input, true)?),
+        b"HIDDEN" => Command::SymbolDefinition(parse_wrapped_assignment(input, true)?),
+        b"PROVIDE" => Command::Provide(parse_wrapped_assignment(input, false)?),
+        b"PROVIDE_HIDDEN" => Command::Provide(parse_wrapped_assignment(input, true)?),
         b"ASSERT" => {
             let assert = parse_assert(input)?;
             opt(';').parse_next(input)?;
@@ -471,10 +463,11 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
                 if other == b"." {
                     Command::SetLocation(Location { address: expanded })
                 } else {
-                    Command::SymbolDefinition {
+                    Command::SymbolDefinition(SymbolAssignment {
                         name: other,
                         value: expanded,
-                    }
+                        hidden: false,
+                    })
                 }
             } else {
                 Command::Arg(other)
@@ -487,10 +480,10 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
     Ok(command)
 }
 
-fn parse_provide<'input>(
+fn parse_wrapped_assignment<'input>(
     input: &mut &'input BStr,
     hidden: bool,
-) -> winnow::Result<ProvideSymbolDefinition<'input>> {
+) -> winnow::Result<SymbolAssignment<'input>> {
     '('.parse_next(input)?;
     skip_comments_and_whitespace(input)?;
     let name = parse_token(input)?;
@@ -504,7 +497,7 @@ fn parse_provide<'input>(
     opt(';').parse_next(input)?;
     skip_comments_and_whitespace(input)?;
 
-    Ok(ProvideSymbolDefinition {
+    Ok(SymbolAssignment {
         name,
         value,
         hidden,
@@ -1207,16 +1200,24 @@ fn parse_section_command<'input>(
 
     skip_comments_and_whitespace(input)?;
 
-    // Handle ASSERT command
     match name {
         b"ASSERT" => {
             return Ok(SectionCommand::Assert(parse_assert(input)?));
         }
+        b"HIDDEN" => {
+            return Ok(SectionCommand::SymbolAssignment(parse_wrapped_assignment(
+                input, true,
+            )?));
+        }
         b"PROVIDE" => {
-            return Ok(SectionCommand::Provide(parse_provide(input, false)?));
+            return Ok(SectionCommand::Provide(parse_wrapped_assignment(
+                input, false,
+            )?));
         }
         b"PROVIDE_HIDDEN" => {
-            return Ok(SectionCommand::Provide(parse_provide(input, true)?));
+            return Ok(SectionCommand::Provide(parse_wrapped_assignment(
+                input, true,
+            )?));
         }
         _ => {}
     }
@@ -1233,7 +1234,8 @@ fn parse_section_command<'input>(
         }
         return Ok(SectionCommand::SymbolAssignment(SymbolAssignment {
             name,
-            expr: expanded,
+            value: expanded,
+            hidden: false,
         }));
     }
 
@@ -1355,7 +1357,7 @@ fn parse_contents_command<'input>(
     input: &mut &'input BStr,
 ) -> winnow::Result<ContentsCommand<'input>> {
     alt((
-        parse_contents_provide,
+        parse_contents_wrapped_assignment,
         parse_contents_assert,
         parse_contents_fill,
         parse_matcher,
@@ -1381,13 +1383,17 @@ fn parse_contents_fill<'input>(
     Ok(ContentsCommand::Fill(fill))
 }
 
-fn parse_contents_provide<'input>(
+fn parse_contents_wrapped_assignment<'input>(
     input: &mut &'input BStr,
 ) -> winnow::Result<ContentsCommand<'input>> {
-    let hidden = alt(("PROVIDE_HIDDEN", "PROVIDE")).parse_next(input)? == b"PROVIDE_HIDDEN";
+    let keyword = alt(("PROVIDE_HIDDEN", "PROVIDE", "HIDDEN")).parse_next(input)?;
     skip_comments_and_whitespace(input)?;
-    let provide = parse_provide(input, hidden)?;
-    Ok(ContentsCommand::Provide(provide))
+    let assignment = parse_wrapped_assignment(input, keyword != b"PROVIDE")?;
+    if keyword == b"HIDDEN" {
+        Ok(ContentsCommand::SymbolAssignment(assignment))
+    } else {
+        Ok(ContentsCommand::Provide(assignment))
+    }
 }
 
 fn parse_assignment<'input>(input: &mut &'input BStr) -> winnow::Result<ContentsCommand<'input>> {
@@ -1404,7 +1410,8 @@ fn parse_assignment<'input>(input: &mut &'input BStr) -> winnow::Result<Contents
     } else {
         ContentsCommand::SymbolAssignment(SymbolAssignment {
             name,
-            expr: expanded,
+            value: expanded,
+            hidden: false,
         })
     };
 
@@ -1623,6 +1630,7 @@ mod tests {
             "VERSION { { global: foo; local: *; }; }",
             "foo = 42;",
             ". = 0x1000;",
+            "HIDDEN(foo = 42);",
             "PROVIDE(foo = 42);",
             "PROVIDE_HIDDEN(foo = 42);",
             "ASSERT(1, \"ok\");",
@@ -1861,7 +1869,8 @@ mod tests {
                                 commands: vec![
                                     ContentsCommand::SymbolAssignment(SymbolAssignment {
                                         name: b"start_foo",
-                                        expr: Expression::LocationCounter,
+                                        value: Expression::LocationCounter,
+                                        hidden: false,
                                     }),
                                     ContentsCommand::Matcher(Matcher {
                                         must_keep: true,
@@ -1880,7 +1889,8 @@ mod tests {
                                     }),
                                     ContentsCommand::SymbolAssignment(SymbolAssignment {
                                         name: b"end_foo",
-                                        expr: Expression::LocationCounter,
+                                        value: Expression::LocationCounter,
+                                        hidden: false,
                                     }),
                                 ],
                                 alignment: Some(Expression::Number(8)),

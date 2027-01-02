@@ -1891,7 +1891,14 @@ impl<'layout, 'out, C: ElfClass> SymbolTableWriter<'layout, 'out, C> {
     ) -> Result {
         let e = LittleEndian;
 
-        let entry = if let Some(section_index) = object.object.symbol_section(sym, sym_index)? {
+        let entry = if let Some(loc) = layout
+            .symbol_resolutions
+            .overridden_symbol_locations
+            .get(&symbol_id)
+        {
+            let section = redirect_symbol_section(layout, loc);
+            Some(self.copy_symbol_to_section(sym, name, section, value, flags)?)
+        } else if let Some(section_index) = object.object.symbol_section(sym, sym_index)? {
             self.copy_symbol_with_section(
                 sym,
                 symbol_id,
@@ -2326,7 +2333,12 @@ fn write_object<'data, C: ElfClass, A: Arch<Platform = elf::Elf<C>>>(
         let _span = tracing::trace_span!("Symbol", %symbol_id).entered();
         if let Some(res) = resolution {
             table_writer
-                .process_resolution::<A>(layout, layout.args(), res, false)
+                .process_resolution::<A>(
+                    layout,
+                    layout.args(),
+                    res,
+                    res.flags.is_linker_script_symbol(),
+                )
                 .with_context(|| {
                     format!(
                         "Failed to process `{}` with resolution {res:?}",
@@ -2653,7 +2665,8 @@ fn active_internal_symbols<'a, C: ElfClass>(
                 return None;
             }
             let resolution = *layout.local_symbol_resolution(symbol_id)?;
-            let is_local = platform::Symbol::is_hidden(&def_info.symbol);
+            let is_local = platform::Symbol::is_hidden(&def_info.symbol)
+                || resolution.flags.is_downgraded_to_local();
             Some((symbol_id, def_info, resolution, is_local))
         })
 }
@@ -7107,6 +7120,14 @@ fn get_symbol_attributes<C: ElfClass>(
                 let local_index = symbol_id.to_input(obj.symbol_id_range);
                 let sym = obj.object.symbol(local_index)?;
 
+                if let Some(loc) = layout
+                    .symbol_resolutions
+                    .overridden_symbol_locations
+                    .get(&symbol_id)
+                {
+                    break (redirect_symbol_section(layout, loc), sym.st_type());
+                }
+
                 let shndx = obj
                     .object
                     .symbol_section(sym, local_index)?
@@ -7272,9 +7293,16 @@ fn redirect_symbol_section<C: ElfClass>(layout: &ElfLayout<C>, loc: &SymbolLoc) 
             let os = layout.output_sections.primary_output_section(os);
             layout.output_sections.output_index_of_nearest_section(os)
         }
+        SymbolLoc::LocationCounter(_, Some(os)) => {
+            let os = layout.output_sections.primary_output_section(os);
+            layout
+                .output_sections
+                .output_index_of_nearest_section(os)
+                .or(Some(1))
+        }
         SymbolLoc::SectionStartRelative(os)
         | SymbolLoc::SectionEndRelative(os)
-        | SymbolLoc::LocationCounter(_, Some(os)) => internal_symbol_section_index(layout, os),
+        | SymbolLoc::LocationCounterRelative(_, os) => internal_symbol_section_index(layout, os),
         SymbolLoc::FirstSection | SymbolLoc::LocationCounter(_, None) => Some(1),
         SymbolLoc::None => None,
     };
@@ -7513,7 +7541,7 @@ fn write_internal_symbols<C: ElfClass>(
             .with_context(|| format!("Failed to write {}", layout.symbol_debug(symbol_id)))?;
 
         entry.set_binding_and_type(st_bind, st_type);
-        if is_local {
+        if is_local || resolution.flags.contains(ValueFlags::HIDDEN) {
             entry.set_other(object::elf::STV_HIDDEN.into());
         }
     }
