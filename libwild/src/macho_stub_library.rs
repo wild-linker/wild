@@ -102,7 +102,7 @@ struct Exports<'a> {
 impl Exports<'_> {
     /// The number of symbols that the Objective-C entries define.
     fn num_objc_symbols(&self) -> usize {
-        2 * self.objc_classes.len() + self.objc_eh_types.len() + self.objc_ivars.len()
+        2 * self.objc_classes.len() + 3 * self.objc_eh_types.len() + self.objc_ivars.len()
     }
 }
 // TODO: remove
@@ -227,6 +227,12 @@ pub fn parse_defined_library<'data>(
                     add_objc_symbol("_OBJC_METACLASS_$_", class);
                 }
                 for class in &export.objc_eh_types {
+                    // An exception type also exports its class and metaclass, whether or not
+                    // the class is listed under objc-classes.
+                    if !export.objc_classes.contains(class) {
+                        add_objc_symbol("_OBJC_CLASS_$_", class);
+                        add_objc_symbol("_OBJC_METACLASS_$_", class);
+                    }
                     add_objc_symbol("_OBJC_EHTYPE_$_", class);
                 }
                 for ivar in &export.objc_ivars {
@@ -382,7 +388,7 @@ exports:
   - targets:         [ x86_64-macos, arm64e-macos ]
     symbols:         [ _objc_msgSend ]
     objc-classes:    [ NSObject, Protocol ]
-    objc-eh-types:   [ NSException ]
+    objc-eh-types:   [ NSException, Protocol ]
     objc-ivars:      [ NSObject.isa ]
   - targets:         [ x86_64-macos ]
     objc-classes:    [ OnlyX86 ]
@@ -402,7 +408,10 @@ reexports:
                 "_OBJC_METACLASS_$_NSObject",
                 "_OBJC_CLASS_$_Protocol",
                 "_OBJC_METACLASS_$_Protocol",
+                "_OBJC_CLASS_$_NSException",
+                "_OBJC_METACLASS_$_NSException",
                 "_OBJC_EHTYPE_$_NSException",
+                "_OBJC_EHTYPE_$_Protocol",
                 "_OBJC_IVAR_$_NSObject.isa",
                 "_OBJC_CLASS_$_Reexported",
                 "_OBJC_METACLASS_$_Reexported",
