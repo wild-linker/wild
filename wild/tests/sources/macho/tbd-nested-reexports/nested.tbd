@@ -1,0 +1,22 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '@rpath/libnested.dylib'
+reexported-libraries:
+  - targets: [ arm64-macos, arm64e-macos ]
+    libraries: [ '@rpath/libchild.dylib' ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '@rpath/libchild.dylib'
+reexported-libraries:
+  - targets: [ arm64-macos, arm64e-macos ]
+    libraries: [ '@rpath/libgrandchild.dylib' ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '@rpath/libgrandchild.dylib'
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols: [ _grandchild ]
+...
