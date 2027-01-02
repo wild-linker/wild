@@ -55,6 +55,7 @@ use crate::layout::Section;
 use crate::layout::SymbolCopyInfo;
 use crate::layout::SyntheticSymbolsLayout;
 use crate::layout::compute_allocations;
+use crate::layout::relaxed_symbol_address;
 use crate::linker_script::Expression;
 use crate::malfunction;
 use crate::output_section_id::OrderEvent;
@@ -1299,8 +1300,12 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         args: &ElfArgs,
         got_address: u64,
     ) -> Result {
-        // TLS descriptor occupies 2 entries
-        let addend = if res.dynamic_symbol_index.is_none() {
+        // An exported symbol can still bind locally, for example with -Bsymbolic.
+        let dynamic_symbol_index = res
+            .dynamic_symbol_index
+            .filter(|_| res.flags.is_interposable())
+            .map_or(0, std::num::NonZero::get);
+        let addend = if dynamic_symbol_index == 0 {
             res.raw_value.sub(self.tls.start) as i64
         } else {
             0
@@ -1318,7 +1323,6 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             "Cannot create dynamic TLSDESC relocation (function trampoline will be missed) for a static executable"
         );
 
-        let dynamic_symbol_index = res.dynamic_symbol_index.map_or(0, std::num::NonZero::get);
         debug_assert_bail!(
             compute_allocations::<elf::Elf<C>, A>(res, self.output_kind, args)
                 .get(A::dyn_rel_general_part_id())
@@ -1811,11 +1815,11 @@ fn object_symbol_size<C: ElfClass>(
         return Ok(st_size);
     };
 
-    // Adjust symbol size for relaxation-induced byte deletions.
+    // If the end falls inside deleted padding, the adjusted size can wrap.
+    // Use the target word size, matching GNU ld and LLD.
     let st_value: u64 = sym.st_value(e).into();
-    let start_output = deltas.input_to_output_offset(st_value);
-    let end_output = deltas.input_to_output_offset(st_value + st_size);
-    Ok(end_output - start_output)
+    let removed = deltas.deleted_before(st_value + st_size) - deltas.deleted_before(st_value);
+    Ok(elf::Word::<C>::from_u64(st_size.wrapping_sub(removed))?.into())
 }
 
 pub(crate) struct SymbolTableWriter<'layout, 'out, C: ElfClass> {
@@ -4292,12 +4296,12 @@ fn write_eh_frame_relocations<
             if let Some(hdr_out) = table_writer.take_eh_frame_hdr_entry() {
                 // When relaxation has deleted bytes from the target section, the symbol's input
                 // offset no longer matches the output position.
-                let output_offset_in_section = opt_input_to_output(
-                    object.section_relax_deltas.get(target.section_index.0),
+                let target_address = relaxed_symbol_address(
+                    target.section_address,
                     target.offset_in_section,
+                    object.section_relax_deltas.get(target.section_index.0),
                 );
-                let frame_ptr = (target.section_address + output_offset_in_section) as i64
-                    - eh_frame_hdr_address as i64;
+                let frame_ptr = target_address as i64 - eh_frame_hdr_address as i64;
                 let frame_info_ptr =
                     (frame_info_ptr_base + output_pos as u64) as i64 - eh_frame_hdr_address as i64;
                 *hdr_out = EhFrameHdrEntry {
@@ -4757,15 +4761,13 @@ fn get_resolution<'data, C: ElfClass, R: Relocation>(
             section_index.and_then(|section_index| {
                 let section_address =
                     object_layout.section_resolutions[section_index.0].address()?;
-                let output_offset = opt_input_to_output(
-                    layout.section_relax_deltas(object_layout, section_index),
+                let address = relaxed_symbol_address(
+                    section_address,
                     crate::platform::Symbol::value(sym),
+                    layout.section_relax_deltas(object_layout, section_index),
                 );
 
-                Some(Resolution::new(
-                    section_address + output_offset,
-                    ValueFlags::empty(),
-                ))
+                Some(Resolution::new(address, ValueFlags::empty()))
             })
         })
         .with_context(|| {
@@ -5010,7 +5012,8 @@ fn apply_relocation<
     let r_type = rel.raw_type();
     let mut addend = rel.addend_at_offset::<A>(out, offset_in_section)?;
 
-    match A::relocation_from_raw(r_type)?.kind {
+    let original_rel_info = A::relocation_from_raw(r_type)?;
+    match original_rel_info.kind {
         RelocationKind::None => return Ok(RelocationModifier::Normal),
         RelocationKind::Alignment => {
             let addend = addend as u64;
@@ -5042,6 +5045,15 @@ fn apply_relocation<
         {
             return Ok(RelocationModifier::Normal);
         }
+        RelocationKind::GotBaseRelative => {
+            // GOT + A - P doesn't depend on the symbol, which may be STN_UNDEF.
+            let value = layout
+                .got_base()
+                .wrapping_add(addend as u64)
+                .wrapping_sub(original_place);
+            original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+            return Ok(RelocationModifier::Normal);
+        }
         RelocationKind::Relative if rel.symbol().is_none() => {
             if layout.symbol_db.output_kind.is_position_independent() {
                 bail!(
@@ -5050,10 +5062,8 @@ fn apply_relocation<
                     rel.raw_type()
                 );
             }
-            let place = section_info.section_address + offset_in_section;
-            let value = (addend as u64).wrapping_sub(place);
-            A::relocation_from_raw(r_type)?
-                .write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+            let value = (addend as u64).wrapping_sub(original_place);
+            original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
             return Ok(RelocationModifier::Normal);
         }
         RelocationKind::Absolute | RelocationKind::TpOff | RelocationKind::TpOffNeg => {
@@ -5066,10 +5076,9 @@ fn apply_relocation<
                     A::rel_type_to_string(r_type)
                 );
             } else if rel.symbol().is_none() {
-                let rel_info = A::relocation_from_raw(r_type)?;
-                let bias = rel_info.bias.map_or(0, Bias::value);
+                let bias = original_rel_info.bias.map_or(0, Bias::value);
                 let value = (addend as u64).wrapping_add(bias);
-                rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
+                original_rel_info.write_to_buffer(value, &mut out[offset_in_section as usize..])?;
                 return Ok(RelocationModifier::Normal);
             }
         }
@@ -5083,7 +5092,7 @@ fn apply_relocation<
     } = get_resolution(rel, object_layout, layout)?;
     let reject_dynamic_direct = layout.symbol_db.output_kind.is_position_independent()
         || matches!(
-            A::relocation_from_raw(r_type)?.kind,
+            original_rel_info.kind,
             RelocationKind::TpOff | RelocationKind::TpOffNeg
         );
     if reject_dynamic_direct
@@ -5157,7 +5166,7 @@ fn apply_relocation<
         relaxation.apply(out, &mut offset_in_section, &mut addend);
         next_modifier = relaxation.next_modifier();
     } else {
-        rel_info = A::relocation_from_raw(r_type)?;
+        rel_info = original_rel_info;
     }
 
     // Compute place to which IP-relative relocations will be relative. This is different to
@@ -5254,25 +5263,14 @@ fn apply_relocation<
                 )?
             };
 
-            // Our PLT stubs find the JMP_SLOT relative to r2, which a caller that doesn't maintain
-            // the TOC pointer hasn't set up. GNU ld uses a PC-relative stub for these calls.
             let is_notoc_call = A::is_notoc_call(r_type);
-            if is_notoc_call
-                && flags.needs_plt()
-                && (flags.is_interposable() || !flags.has_link_time_address())
-            {
-                bail!(
-                    "call to `{}` through the PLT from code that doesn't maintain the TOC \
-                     pointer is not supported",
-                    layout.symbol_db.symbol_name_for_display(local_symbol_id)
-                );
-            }
 
             // A function defined in this object resolves to its global entry point. An
             // interposable branch lands on the PLT stub instead, so the stub can load the
             // JMP_SLOT into r12. A hidden reference stays on the local entry point. GCC omits
             // the nop after `bl` when the call is expected to stay in this module. Those sites
-            // keep the local entry. A tail `b` does not return, so it can still use the stub.
+            // keep the local entry. A tail `b` does not return, so it can still use the stub. Nor
+            // does a caller that doesn't maintain the TOC pointer have anything to restore.
             if rel_info.size.is_ppc64_branch()
                 && flags.needs_plt()
                 && flags.is_interposable()
@@ -5280,8 +5278,9 @@ fn apply_relocation<
                 && let Some(plt) = resolution.format_specific.plt_address
             {
                 let branch_offset = offset_in_section as usize;
-                let call_can_use_plt_stub =
-                    out.get(branch_offset..branch_offset + 4)
+                let call_can_use_plt_stub = is_notoc_call
+                    || out
+                        .get(branch_offset..branch_offset + 4)
                         .is_some_and(|branch| {
                             let insn = u32::from_le_bytes(branch.try_into().unwrap());
                             // LK is the low bit. A tail branch has no TOC-restore slot.
@@ -5302,6 +5301,16 @@ fn apply_relocation<
                     .format_specific
                     .plt_address
                     .is_some_and(|plt| symbol_plus_addend == plt.get().wrapping_add(addend as u64));
+            // The addend is an offset into the callee, not into our stub. GNU ld makes a separate
+            // stub that calls that address. We don't.
+            if targets_plt_stub && rel_info.size.is_ppc64_branch() && addend != 0 {
+                bail!(
+                    "call to `{}` through the PLT with relocation {} and non-zero addend {addend} \
+                     is not supported",
+                    layout.symbol_db.symbol_name_for_display(local_symbol_id),
+                    A::rel_type_to_string(r_type)
+                );
+            }
             let local_entry = if rel_info.size.is_ppc64_branch() && !targets_plt_stub {
                 let st_other = callee_st_other(layout, local_symbol_id);
                 let local_entry = A::local_entry_offset(st_other);
@@ -5330,10 +5339,25 @@ fn apply_relocation<
             } else {
                 0
             };
-            restore_caller_toc = targets_plt_stub && rel_info.size.is_ppc64_branch();
+            let plt_entry_point = if targets_plt_stub && rel_info.size.is_ppc64_branch() {
+                // GNU ld gives a caller that may run on a CPU without prefixed instructions a
+                // longer stub that computes its own address. We don't have that one.
+                A::plt_entry_point_for_call(r_type).with_context(|| {
+                    format!(
+                        "call to `{}` through the PLT from code that doesn't maintain the TOC \
+                         pointer and can't use prefixed instructions is not supported",
+                        layout.symbol_db.symbol_name_for_display(local_symbol_id)
+                    )
+                })?
+            } else {
+                0
+            };
+            restore_caller_toc =
+                targets_plt_stub && rel_info.size.is_ppc64_branch() && !is_notoc_call;
 
             symbol_plus_addend
                 .wrapping_add(local_entry)
+                .wrapping_add(plt_entry_point)
                 .wrapping_add(bias)
                 .bitand(mask.symbol_plus_addend)
                 .wrapping_sub(place.bitand(mask.place))
@@ -5667,6 +5691,7 @@ fn apply_relocation<
             .wrapping_sub(layout.got_base().bitand(mask.got)),
         RelocationKind::None | RelocationKind::TlsDescCall | RelocationKind::TlsMarker => 0,
         RelocationKind::Alignment
+        | RelocationKind::GotBaseRelative
         | RelocationKind::MachoAddition
         | RelocationKind::MachoSubtraction => unreachable!(),
     };
@@ -5865,13 +5890,14 @@ fn apply_debug_relocation<
                 // debug info references local symbols (e.g. .LFB0, .LFE0) whose value is their
                 // offset within the section, rather than section symbols where the offset is
                 // encoded in the relocation addend.
-                let output_offset = opt_input_to_output(
-                    layout.section_relax_deltas(object_layout, section_index),
+                let address = relaxed_symbol_address(
+                    section_address,
                     crate::platform::Symbol::value(sym),
+                    layout.section_relax_deltas(object_layout, section_index),
                 );
 
                 Some(Resolution {
-                    raw_value: section_address + output_offset,
+                    raw_value: address,
                     dynamic_symbol_index: None,
                     flags: ValueFlags::empty(),
                     format_specific: Default::default(),

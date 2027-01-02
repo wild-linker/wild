@@ -90,7 +90,6 @@ use itertools::Itertools;
 use linker_utils::elf::RelocationKind;
 use linker_utils::relaxation::RelaxDeltaMap;
 use linker_utils::relaxation::SectionRelaxDeltas;
-use linker_utils::relaxation::opt_input_to_output;
 use object::SectionIndex;
 use rayon::Scope;
 use rayon::iter::IndexedParallelIterator;
@@ -464,7 +463,6 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
                     MemoryRegion {
                         origin: evaluate_const(&region.origin)?,
                         length: evaluate_const(&region.length)?,
-                        used: 0,
                     },
                 )
                 .map_err(|_| {
@@ -493,7 +491,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &program_segments,
         &output_order,
         symbol_db,
-        &mut memory_regions,
+        &memory_regions,
         sizeof_headers,
     )?;
 
@@ -510,7 +508,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             &output_order,
             symbol_db,
             per_symbol_flags,
-            &mut memory_regions,
+            &memory_regions,
             sizeof_headers,
         )?;
     }
@@ -732,7 +730,7 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
                             .address()
                             .context("ICF leader section missing address")?;
                         let offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
-                        symbols.push((symbol_id, address + opt_input_to_output(deltas, offset)));
+                        symbols.push((symbol_id, relaxed_symbol_address(address, offset, deltas)));
                     }
                 }
             }
@@ -1417,6 +1415,18 @@ pub(crate) enum ObjectSymbolValue {
     UnloadedSection(object::SectionIndex),
 }
 
+/// A symbol inside removed alignment padding moves back by the full deletion,
+/// just as in GNU ld and LLD. Its section-relative offset can therefore be
+/// negative. Apply the adjustment to the address, not to a byte index.
+pub(crate) fn relaxed_symbol_address(
+    section_address: u64,
+    input_offset: u64,
+    deltas: Option<&SectionRelaxDeltas>,
+) -> u64 {
+    let deleted = deltas.map_or(0, |d| d.deleted_before(input_offset));
+    (section_address + input_offset).wrapping_sub(deleted)
+}
+
 pub(crate) fn object_symbol_value<'data, P: Platform>(
     object: &P::File<'data>,
     symbol: &P::SymtabEntry,
@@ -1429,8 +1439,11 @@ pub(crate) fn object_symbol_value<'data, P: Platform>(
             return Ok(ObjectSymbolValue::UnloadedSection(section_index));
         };
         let offset = object.symbol_offset_in_section(symbol, section_index)?;
-        let offset = opt_input_to_output(relax_deltas.get(section_index.0), offset);
-        Ok(ObjectSymbolValue::Value(address + offset))
+        Ok(ObjectSymbolValue::Value(relaxed_symbol_address(
+            address,
+            offset,
+            relax_deltas.get(section_index.0),
+        )))
     } else if let Some(common) = symbol.as_common() {
         Ok(ObjectSymbolValue::Common(common))
     } else {
@@ -2261,7 +2274,6 @@ impl<P: Platform> WorkItem<P> {
 pub(crate) struct MemoryRegion {
     pub(crate) origin: u64,
     pub(crate) length: u64,
-    pub(crate) used: u64,
 }
 
 impl<'data, P: Platform> Layout<'data, P> {
@@ -3984,6 +3996,7 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::AbsoluteSubtractionWord6
         | RelocationKind::AbsoluteLowPart
         | RelocationKind::Relative
+        | RelocationKind::GotBaseRelative
         | RelocationKind::RelativeRiscVLow12
         | RelocationKind::RelativeLoongArchHigh
         | RelocationKind::DtpOff
@@ -6451,21 +6464,22 @@ fn compute_section_and_symbol_addresses<'data, P: Platform>(
     (section_positions, SymbolOutputInfos { addresses })
 }
 
-/// Returns the position of the section that contains the code of a symbol, if it has one, and the
-/// output offset of the symbol in that section.
+/// Returns the symbol's address, or its part-relative offset during early layout.
 fn symbol_output_position<'data, P: Platform>(
     group_states: &[GroupState<'data, P>],
     obj: &ObjectLayoutState<'data, P>,
     symbol: &P::SymtabEntry,
     section_index: object::SectionIndex,
     section_positions: &InputSectionPositions,
-) -> Result<(Option<InputSectionPosition>, u64)> {
+) -> Result<Option<InputSectionPosition>> {
     let input_offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
     let (obj, section_index) = section_after_folding(group_states, obj, section_index);
     let position = section_positions[obj.file_id.group()][obj.file_id.file()][section_index.0];
-    let output_offset =
-        opt_input_to_output(obj.section_relax_deltas.get(section_index.0), input_offset);
-    Ok((position, output_offset))
+    let deltas = obj.section_relax_deltas.get(section_index.0);
+    Ok(position.map(|section| InputSectionPosition {
+        address: relaxed_symbol_address(section.address, input_offset, deltas),
+        ..section
+    }))
 }
 
 fn canonical_symbol_output_address<'data, P: Platform>(
@@ -6478,9 +6492,9 @@ fn canonical_symbol_output_address<'data, P: Platform>(
     let sym = obj.object.symbol(local).ok()?;
     match obj.object.symbol_section(sym, local) {
         Ok(Some(section)) => {
-            let (position, output_offset) =
-                symbol_output_position(group_states, obj, sym, section, section_positions).ok()?;
-            Some(position?.address + output_offset)
+            symbol_output_position(group_states, obj, sym, section, section_positions)
+                .ok()?
+                .map(|position| position.address)
         }
         Ok(None) if sym.is_absolute() => Some(sym.value()),
         _ => None,
@@ -6655,10 +6669,9 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
         );
     };
 
-    let (section_position, output_offset) =
-        symbol_output_position(group_states, obj, symbol, section_index, section_positions)?;
-
-    let Some(section_position) = section_position else {
+    let Some(position) =
+        symbol_output_position(group_states, obj, symbol, section_index, section_positions)?
+    else {
         if matches!(
             obj.sections.get(section_index.0),
             Some(SectionSlot::Sorted(_))
@@ -6675,8 +6688,8 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
     };
 
     Ok(SymbolValue::PartRelative {
-        part_id: section_position.part_id,
-        offset: section_position.address + output_offset,
+        part_id: position.part_id,
+        offset: position.address,
     })
 }
 
@@ -6686,12 +6699,16 @@ type RescanSections = Vec<Vec<SmallVec<[usize; 16]>>>;
 
 /// Like `RescanSections` but each entry also carries the minimum margin (in bytes) among the
 /// section's unrelaxed candidates.  This is returned by `relaxation_scan_pass` and then filtered
-/// by `total_deleted` to produce a `RescanSections` for the next iteration.
+/// by `part_size_reduction` to produce a `RescanSections` for the next iteration.
 type RescanCandidates = Vec<Vec<SmallVec<[(usize, u64); 16]>>>;
 
-/// Run one pass of the relaxation scan across all groups/objects.  Returns the total number of
-/// bytes newly deleted in this pass together with the set of sections that should be rescanned on
-/// the next iteration.
+struct RelaxationScanResult {
+    bytes_deleted: u64,
+    part_size_reduction: u64,
+    rescan_candidates: RescanCandidates,
+}
+
+/// Run one pass of the relaxation scan across all groups/objects.
 fn relaxation_scan_pass<'data, A: Arch>(
     group_states: &mut [GroupState<'data, A::Platform>],
     section_part_layouts: &OutputSectionPartMap<OutputRecordLayout>,
@@ -6701,7 +6718,7 @@ fn relaxation_scan_pass<'data, A: Arch>(
     prev_rescan: Option<&RescanSections>,
     output_sections: &OutputSections<'data, A::Platform>,
     address_buf: &mut Vec<u64>,
-) -> Result<(u64, RescanCandidates)> {
+) -> Result<RelaxationScanResult> {
     verbose_timing_phase!("Relaxation scan pass");
 
     let (section_addresses, symbol_infos) = if let Some(rescan) = prev_rescan {
@@ -6726,166 +6743,176 @@ fn relaxation_scan_pass<'data, A: Arch>(
 
     // Scan each group.
     #[expect(clippy::type_complexity)]
-    let group_results: Vec<(OutputSectionPartMap<u64>, Vec<SmallVec<[(usize, u64); 16]>>)> =
-        group_states
-            .par_iter_mut()
-            .enumerate()
-            .map(|(group_idx, group)| {
-                verbose_timing_phase!("Relaxation scan for group");
-                let mut reductions = section_part_sizes.new_empty_like();
-                let mut file_rescans: Vec<SmallVec<[(usize, u64); 16]>> =
-                    Vec::with_capacity(group.files.len());
+    let group_results: Vec<(
+        OutputSectionPartMap<u64>,
+        u64,
+        Vec<SmallVec<[(usize, u64); 16]>>,
+    )> = group_states
+        .par_iter_mut()
+        .enumerate()
+        .map(|(group_idx, group)| {
+            verbose_timing_phase!("Relaxation scan for group");
+            let mut reductions = section_part_sizes.new_empty_like();
+            let mut bytes_deleted = 0;
+            let mut file_rescans: Vec<SmallVec<[(usize, u64); 16]>> =
+                Vec::with_capacity(group.files.len());
 
-                for (file_idx, file) in group.files.iter_mut().enumerate() {
-                    let FileLayoutState::Object(obj) = file else {
-                        file_rescans.push(SmallVec::new());
+            for (file_idx, file) in group.files.iter_mut().enumerate() {
+                let FileLayoutState::Object(obj) = file else {
+                    file_rescans.push(SmallVec::new());
+                    continue;
+                };
+
+                let file_section_addrs = &section_addresses[group_idx][file_idx];
+
+                let sections_to_scan: SmallVec<[usize; 16]> = match prev_rescan {
+                    Some(rescan) => rescan[group_idx][file_idx].clone(),
+                    None => obj
+                        .sections
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, slot)| {
+                            if let SectionSlot::Loaded(_) = slot
+                                && let Ok(header) = obj.object.section(SectionIndex(i))
+                                && header.is_executable()
+                            {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                };
+
+                let mut next_rescan: SmallVec<[(usize, u64); 16]> = SmallVec::new();
+
+                for sec_idx in &sections_to_scan {
+                    let sec_idx = *sec_idx;
+                    let section_index = SectionIndex(sec_idx);
+                    let Ok(relocs) = obj.object.relocations(section_index, &obj.relocations) else {
                         continue;
                     };
 
-                    let file_section_addrs = &section_addresses[group_idx][file_idx];
-
-                    let sections_to_scan: SmallVec<[usize; 16]> = match prev_rescan {
-                        Some(rescan) => rescan[group_idx][file_idx].clone(),
-                        None => obj
-                            .sections
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, slot)| {
-                                if let SectionSlot::Loaded(_) = slot
-                                    && let Ok(header) = obj.object.section(SectionIndex(i))
-                                    && header.is_executable()
-                                {
-                                    Some(i)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect(),
+                    let Some(sec_output_addr) = file_section_addrs
+                        .get(sec_idx)
+                        .copied()
+                        .flatten()
+                        .map(|section| section.address)
+                    else {
+                        continue;
                     };
 
-                    let mut next_rescan: SmallVec<[(usize, u64); 16]> = SmallVec::new();
+                    let existing_deltas = obj.section_relax_deltas.get(sec_idx);
 
-                    for sec_idx in &sections_to_scan {
-                        let sec_idx = *sec_idx;
-                        let section_index = SectionIndex(sec_idx);
-                        let Ok(relocs) = obj.object.relocations(section_index, &obj.relocations)
-                        else {
-                            continue;
+                    // Symbol resolver: look up the canonical definition's output
+                    // address via the precomputed table.
+                    let mut resolve_symbol =
+                        |sym_idx: object::SymbolIndex| -> Option<RelaxSymbolInfo> {
+                            let local_id = obj.symbol_id_range.input_to_id(sym_idx);
+                            let def_id = symbol_db.definition(local_id);
+                            symbol_infos.resolve(def_id, per_symbol_flags)
                         };
 
-                        let Some(sec_output_addr) = file_section_addrs
-                            .get(sec_idx)
-                            .copied()
-                            .flatten()
-                            .map(|section| section.address)
-                        else {
-                            continue;
-                        };
+                    let Ok(section_header) = obj.object.section(section_index) else {
+                        continue;
+                    };
+                    let Ok(section_bytes) = obj.object.raw_section_data(section_header) else {
+                        continue;
+                    };
 
-                        let existing_deltas = obj.section_relax_deltas.get(sec_idx);
+                    let (raw_deltas, min_margin) = A::collect_relaxation_deltas(
+                        obj.object,
+                        sec_output_addr,
+                        section_bytes,
+                        relocs,
+                        existing_deltas,
+                        &mut resolve_symbol,
+                        symbol_db.args.emit_relocs(),
+                    );
 
-                        // Symbol resolver: look up the canonical definition's output
-                        // address via the precomputed table.
-                        let mut resolve_symbol =
-                            |sym_idx: object::SymbolIndex| -> Option<RelaxSymbolInfo> {
-                                let local_id = obj.symbol_id_range.input_to_id(sym_idx);
-                                let def_id = symbol_db.definition(local_id);
-                                symbol_infos.resolve(def_id, per_symbol_flags)
-                            };
-
-                        let Ok(section_header) = obj.object.section(section_index) else {
-                            continue;
-                        };
-                        let Ok(section_bytes) = obj.object.raw_section_data(section_header) else {
-                            continue;
-                        };
-
-                        let (raw_deltas, min_margin) = A::collect_relaxation_deltas(
-                            obj.object,
-                            sec_output_addr,
-                            section_bytes,
-                            relocs,
-                            existing_deltas,
-                            &mut resolve_symbol,
-                            symbol_db.args.emit_relocs(),
-                        );
-
-                        if let Some(margin) = min_margin {
-                            next_rescan.push((sec_idx, margin));
-                        }
-
-                        if raw_deltas.is_empty() {
-                            continue;
-                        }
-
-                        let new_total_deleted: u64 =
-                            raw_deltas.iter().map(|(_, b)| u64::from(*b)).sum();
-
-                        if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
-                            existing.merge_additional(raw_deltas);
-                        } else {
-                            obj.section_relax_deltas
-                                .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
-                        }
-
-                        // Check before shrinking the section, whose size could otherwise underflow.
-                        if let Some(bad) = obj
-                            .section_relax_deltas
-                            .get(sec_idx)
-                            .and_then(|d| d.find_invalid(section_bytes.len() as u64))
-                        {
-                            bail!(
-                                "Invalid relaxation relocations in section `{}` of {}: deleting \
-                                 {} bytes at offset {:#x} would overlap another deletion or pass \
-                                 the end of the section",
-                                obj.object.section_display_name(section_index),
-                                obj.input,
-                                bad.bytes_deleted,
-                                bad.input_offset,
-                            );
-                        }
-
-                        if let SectionSlot::Loaded(sec) = &mut obj.sections[sec_idx] {
-                            let part_id = symbol_db.section_part_ids
-                                [obj.section_id_range.start().as_usize() + sec_idx];
-                            let old_capacity = sec.capacity(part_id, output_sections);
-                            sec.size -= new_total_deleted;
-                            let new_capacity = sec.capacity(part_id, output_sections);
-                            debug_assert!(old_capacity >= new_capacity);
-                            let capacity_reduction = old_capacity - new_capacity;
-                            if capacity_reduction > 0 {
-                                group
-                                    .common
-                                    .mem_sizes
-                                    .decrement(part_id, capacity_reduction);
-                                *reductions.get_mut(part_id) += capacity_reduction;
-                            }
-                        }
+                    if let Some(margin) = min_margin {
+                        next_rescan.push((sec_idx, margin));
                     }
 
-                    file_rescans.push(next_rescan);
+                    if raw_deltas.is_empty() {
+                        continue;
+                    }
+
+                    let new_total_deleted: u64 =
+                        raw_deltas.iter().map(|(_, b)| u64::from(*b)).sum();
+                    bytes_deleted += new_total_deleted;
+
+                    if let Some(existing) = obj.section_relax_deltas.get_mut(sec_idx) {
+                        existing.merge_additional(raw_deltas);
+                    } else {
+                        obj.section_relax_deltas
+                            .insert_sorted(sec_idx, SectionRelaxDeltas::new(raw_deltas));
+                    }
+
+                    // Check before shrinking the section, whose size could otherwise underflow.
+                    if let Some(bad) = obj
+                        .section_relax_deltas
+                        .get(sec_idx)
+                        .and_then(|d| d.find_invalid(section_bytes.len() as u64))
+                    {
+                        bail!(
+                            "Invalid relaxation relocations in section `{}` of {}: deleting \
+                                 {} bytes at offset {:#x} would overlap another deletion or pass \
+                                 the end of the section",
+                            obj.object.section_display_name(section_index),
+                            obj.input,
+                            bad.bytes_deleted,
+                            bad.input_offset,
+                        );
+                    }
+
+                    if let SectionSlot::Loaded(sec) = &mut obj.sections[sec_idx] {
+                        let part_id = symbol_db.section_part_ids
+                            [obj.section_id_range.start().as_usize() + sec_idx];
+                        let old_capacity = sec.capacity(part_id, output_sections);
+                        sec.size -= new_total_deleted;
+                        let new_capacity = sec.capacity(part_id, output_sections);
+                        debug_assert!(old_capacity >= new_capacity);
+                        let capacity_reduction = old_capacity - new_capacity;
+                        if capacity_reduction > 0 {
+                            group
+                                .common
+                                .mem_sizes
+                                .decrement(part_id, capacity_reduction);
+                            *reductions.get_mut(part_id) += capacity_reduction;
+                        }
+                    }
                 }
 
-                Ok((reductions, file_rescans))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                file_rescans.push(next_rescan);
+            }
 
-    let mut total_deleted = 0u64;
-    let mut next_rescan_candidates: RescanCandidates = Vec::with_capacity(group_results.len());
-    for (reduction, file_rescans) in group_results {
+            Ok((reductions, bytes_deleted, file_rescans))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut bytes_deleted = 0u64;
+    let mut part_size_reduction = 0u64;
+    let mut rescan_candidates: RescanCandidates = Vec::with_capacity(group_results.len());
+    for (reduction, group_bytes_deleted, file_rescans) in group_results {
+        bytes_deleted += group_bytes_deleted;
         for (part_id, &amount) in reduction.iter() {
             if amount > 0 {
                 section_part_sizes.decrement(part_id, amount);
-                total_deleted += amount;
+                part_size_reduction += amount;
             }
         }
-        next_rescan_candidates.push(file_rescans);
+        rescan_candidates.push(file_rescans);
     }
 
     // Give the allocation back so the next relaxation pass can reuse it.
     *address_buf = symbol_infos.addresses;
 
-    Ok((total_deleted, next_rescan_candidates))
+    Ok(RelaxationScanResult {
+        bytes_deleted,
+        part_size_reduction,
+        rescan_candidates,
+    })
 }
 
 fn perform_iterative_relaxation<'data, A: Arch>(
@@ -6897,7 +6924,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     output_order: &OutputOrder<'data>,
     symbol_db: &SymbolDb<'data, A::Platform>,
     per_symbol_flags: &PerSymbolFlags,
-    memory_regions: &mut HashMap<&[u8], MemoryRegion>,
+    memory_regions: &HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
 ) -> Result {
     verbose_timing_phase!("Iterative relaxation");
@@ -6914,7 +6941,11 @@ fn perform_iterative_relaxation<'data, A: Arch>(
             break;
         }
 
-        let (deleted, next_candidates) = relaxation_scan_pass::<A>(
+        let RelaxationScanResult {
+            bytes_deleted,
+            part_size_reduction: deleted,
+            rescan_candidates: next_candidates,
+        } = relaxation_scan_pass::<A>(
             group_states,
             &computed.part_layouts,
             symbol_db,
@@ -6925,7 +6956,9 @@ fn perform_iterative_relaxation<'data, A: Arch>(
             &mut address_buf,
         )?;
 
-        if deleted == 0 {
+        // Deleted bytes move the symbols after them even if no part shrinks, and linker script
+        // expressions evaluated during layout can use those symbols.
+        if bytes_deleted == 0 {
             break;
         }
 
@@ -6978,7 +7011,7 @@ fn compute_layout_sections<'data, P: Platform>(
     program_segments: &ProgramSegments<P::ProgramSegmentDef>,
     output_order: &OutputOrder<'data>,
     symbol_db: &SymbolDb<'data, P>,
-    memory_regions: &mut HashMap<&[u8], MemoryRegion>,
+    memory_regions: &HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
 ) -> Result<ComputedSectionLayouts> {
     let args = symbol_db.args;
@@ -7126,6 +7159,8 @@ fn compute_layout_sections<'data, P: Platform>(
     // set until we reach the first section that will actually be part of that segment.
     let mut current_load_segment_unaligned_file_offset: Option<usize> = None;
     let mut current_region: Option<&'data [u8]> = None;
+    // How many bytes of each memory region the sections laid out so far take up.
+    let mut used_by_region: HashMap<&'data [u8], u64> = HashMap::new();
 
     for event in output_order {
         match event {
@@ -7273,6 +7308,10 @@ fn compute_layout_sections<'data, P: Platform>(
                         })
                     })
                     .transpose()?;
+                let region_used = section_info
+                    .region_name
+                    .and_then(|region_name| used_by_region.get(region_name).copied())
+                    .unwrap_or(0);
                 if let Some(offset) = section_offset {
                     let is_top_level = section_info
                         .location_info
@@ -7280,7 +7319,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         .is_some_and(|info| info.is_top_level);
                     if let Some(region) = region {
                         let min_addr = if is_top_level {
-                            region.origin + region.used
+                            region.origin + region_used
                         } else {
                             mem_offset
                         };
@@ -7322,7 +7361,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     mem_offset = offset;
                 } else if let Some(region) = region {
-                    mem_offset = region.origin + region.used;
+                    mem_offset = region.origin + region_used;
                 }
                 if is_alloc
                     && !section_id.is_header::<P>()
@@ -7501,7 +7540,7 @@ fn compute_layout_sections<'data, P: Platform>(
                 }
 
                 if let Some(region_name) = section_info.region_name
-                    && let Some(region) = memory_regions.get_mut(region_name)
+                    && let Some(region) = region
                 {
                     let max_offset = region.origin + region.length;
                     if mem_offset > max_offset {
@@ -7511,7 +7550,7 @@ fn compute_layout_sections<'data, P: Platform>(
                             mem_offset - max_offset
                         )
                     }
-                    region.used = mem_offset - region.origin;
+                    used_by_region.insert(region_name, mem_offset - region.origin);
                 }
 
                 if custom_layout_without_phdrs && !section_id.is_header::<P>() && is_alloc {
@@ -8026,7 +8065,7 @@ fn test_no_disallowed_overlaps() {
         &program_segments,
         &output_order,
         &symbol_db,
-        &mut HashMap::new(),
+        &HashMap::new(),
         0,
     )
     .unwrap();
