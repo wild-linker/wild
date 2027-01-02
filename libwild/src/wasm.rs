@@ -3800,6 +3800,8 @@ fn resolve_got_mem_def(
                 | WasmLinkerSymbol::GlobalBase
                 | WasmLinkerSymbol::HeapBase
                 | WasmLinkerSymbol::HeapEnd
+                | WasmLinkerSymbol::StackLow
+                | WasmLinkerSymbol::StackHigh
                 | WasmLinkerSymbol::WasmFirstPageEnd
                 | WasmLinkerSymbol::DsoHandle
         )
@@ -5257,6 +5259,18 @@ fn requested_linker_export_symbols(args: &WasmArgs) -> Vec<WasmLinkerSymbol> {
             symbols.push(sym);
         }
     }
+    if args.export_all {
+        // `ensure_dynamic_exports` exports the globals that can be mutable.
+        for sym in <WasmLinkerSymbol as strum::IntoEnumIterator>::iter() {
+            let maybe_mutable = matches!(
+                sym,
+                WasmLinkerSymbol::StackPointer | WasmLinkerSymbol::TlsBase
+            );
+            if !maybe_mutable && !symbols.contains(&sym) {
+                symbols.push(sym);
+            }
+        }
+    }
     symbols
 }
 
@@ -5581,7 +5595,7 @@ fn wasm_name_inputs<'data>(
     }
 }
 
-/// A symbol exported by `--export-dynamic`.
+/// A symbol exported by `--export-dynamic` or `--export-all`.
 struct DynamicExport<'data> {
     name: &'data str,
     object_index: usize,
@@ -5597,29 +5611,34 @@ struct DynamicExports<'data> {
     data: Vec<DynamicExport<'data>>,
     /// Like wasm-ld, the mutable `__stack_pointer` is only exported with `mutable-globals`.
     stack_pointer: bool,
+    /// `--export-all` only. `__tls_base` is mutable when memory is shared.
+    tls_base: bool,
 }
 
-/// Collect symbols to export for `--export-dynamic`, in input order.
+/// Collect symbols to export for `--export-dynamic` and `--export-all`, in input order.
 fn collect_dynamic_exports<'data>(
     layout_inputs: &[WasmObjectLayoutInput<'data>],
     target_features: &[WasmInputTargetFeature<'data>],
     symbol_db: &SymbolDb<'data, Wasm>,
 ) -> Result<DynamicExports<'data>> {
     let mut exports = DynamicExports::default();
-    if !symbol_db.args.export_dynamic {
+    let args = symbol_db.args;
+    if !args.should_export_all_dynamic_symbols() {
         return Ok(exports);
     }
-    let mut used_features = if symbol_db.args.features.is_none() {
+    let mut used_features = if args.features.is_none() {
         collect_target_feature_sets(target_features)?.0
     } else {
         HashSet::new()
     };
     apply_explicit_features(
         &mut used_features,
-        &symbol_db.args.extra_features,
-        symbol_db.args.features.as_deref(),
+        &args.extra_features,
+        args.features.as_deref(),
     );
-    exports.stack_pointer = used_features.contains("mutable-globals");
+    let mutable_globals = used_features.contains("mutable-globals");
+    exports.stack_pointer = mutable_globals;
+    exports.tls_base = args.export_all && (mutable_globals || !args.shared_memory);
     for (object_index, input) in layout_inputs.iter().enumerate() {
         for (symbol_offset, sym) in input.symbols.iter().enumerate() {
             let symbol_id = input.symbol_id_range.offset_to_id(symbol_offset);
@@ -5707,8 +5726,8 @@ fn exported_data_global_index(
         .or_else(|| find(dynamic_data, indices.dynamic_data_global_base))
 }
 
-/// Export symbols requested via `--export-dynamic`. Runs after the entry and `--export`, which win
-/// name clashes.
+/// Export symbols requested via `--export-dynamic` and `--export-all`. Runs after the entry and
+/// `--export`, which win name clashes.
 fn ensure_dynamic_exports<'data>(
     layout: &mut WasmLayout<'data>,
     indices: &LinkerDefinedIndices,
@@ -5717,6 +5736,9 @@ fn ensure_dynamic_exports<'data>(
     let exports = &mut layout.exports;
     if dynamic_exports.stack_pointer {
         try_export_linker_defined(exports, WasmLinkerSymbol::StackPointer, indices);
+    }
+    if dynamic_exports.tls_base {
+        try_export_linker_defined(exports, WasmLinkerSymbol::TlsBase, indices);
     }
     for export in &dynamic_exports.direct {
         let sym = &layout.per_object_symbols[export.object_index][export.symbol_offset];
@@ -6170,11 +6192,11 @@ where
             symbol_db.args.growable_table,
             symbol_db.args.import_table,
         )?;
-        // Only `--export-table` exports a table, whatever the inputs export.
+        // Only `--export-table` and `--export-all` export a table, whatever the inputs export.
         layout
             .exports
             .retain(|export| !matches!(export.kind, ExternalKind::Table));
-        if symbol_db.args.export_table {
+        if symbol_db.args.export_table || (symbol_db.args.export_all && !layout.tables.is_empty()) {
             ensure!(
                 layout.tables.len() == 1,
                 "expected one indirect function table for --export-table"
@@ -6564,6 +6586,10 @@ pub(crate) enum WasmLinkerSymbol {
     HeapBase,
     #[strum(serialize = "__heap_end")]
     HeapEnd,
+    #[strum(serialize = "__stack_low")]
+    StackLow,
+    #[strum(serialize = "__stack_high")]
+    StackHigh,
     #[strum(serialize = "__wasm_first_page_end")]
     WasmFirstPageEnd,
     #[strum(serialize = "__dso_handle")]
@@ -6610,6 +6636,8 @@ impl WasmLinkerSymbol {
             Self::DataEnd
             | Self::GlobalBase
             | Self::HeapBase
+            | Self::StackLow
+            | Self::StackHigh
             | Self::WasmFirstPageEnd
             | Self::DsoHandle => true,
             Self::HeapEnd => has_memory,
@@ -6630,6 +6658,8 @@ impl WasmLinkerSymbol {
             | Self::GlobalBase
             | Self::HeapBase
             | Self::HeapEnd
+            | Self::StackLow
+            | Self::StackHigh
             | Self::WasmFirstPageEnd
             | Self::DsoHandle => false,
         }
@@ -6647,6 +6677,15 @@ impl WasmLinkerSymbol {
             )?),
             Self::WasmFirstPageEnd => Some(u32::try_from(wasm_page_size())?),
             Self::HeapEnd => memory.heap_end,
+            Self::StackLow | Self::StackHigh => {
+                let high =
+                    stack_pointer_init(memory.data_end, memory.stack_size, memory.stack_first)?;
+                Some(if self == Self::StackLow {
+                    high - memory.stack_size
+                } else {
+                    high
+                })
+            }
             Self::MemoryBase
             | Self::TableBase
             | Self::StackPointer
@@ -7354,7 +7393,7 @@ fn enqueue_wasm_gc_unit<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
 }
 
 /// Roots: export section, EXPORTED / NO_STRIP linking flags, InitFuncs, `--export`,
-/// `--export-dynamic`.
+/// `--export-dynamic`, `--export-all`.
 /// Entry arrives via `LoadGlobalSymbol` from the prelude path.
 fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
     object: &layout::ObjectLayoutState<'data, Wasm>,
@@ -7411,7 +7450,7 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
         }
     }
 
-    if resources.symbol_db.args.export_dynamic {
+    if resources.symbol_db.args.should_export_all_dynamic_symbols() {
         for (sym_index, sym) in file.symbols.iter().enumerate() {
             let symbol_id = object.symbol_id_range.offset_to_id(sym_index);
             if !is_dynamic_export_candidate(sym, symbol_id, resources.symbol_db) {
@@ -7428,9 +7467,10 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
     Ok(())
 }
 
-/// True if `--export-dynamic` exports `sym`: a defined, non-local, non-hidden canonical definition,
-/// as in wasm-ld's `Symbol::isExported`. `EXPORTED` symbols already come from the input export
-/// section, under their `export_name`.
+/// True if `--export-dynamic` or `--export-all` exports `sym`: a defined, non-local canonical
+/// definition that is not hidden unless `--export-all` is given, as in wasm-ld's
+/// `Symbol::isExported`. `EXPORTED` symbols already come from the input export section, under
+/// their `export_name`.
 fn is_dynamic_export_candidate(
     sym: &WasmSymbol,
     symbol_id: SymbolId,
@@ -7444,7 +7484,7 @@ fn is_dynamic_export_candidate(
             | wasm::SYM_TYPE_EVENT
     ) && !sym.is_undefined()
         && !sym.is_local()
-        && !sym.is_hidden()
+        && (symbol_db.args.export_all || !sym.is_hidden())
         && !sym.flags.contains(wasm::SYM_EXPORTED)
         && symbol_db.is_canonical(symbol_id)
 }
@@ -7836,6 +7876,8 @@ mod tests {
             hb,
             stack_high_after_data(data_end, DEFAULT_STACK_SIZE).unwrap()
         );
+        assert_eq!(addr(WasmLinkerSymbol::StackLow), Some(data_end));
+        assert_eq!(addr(WasmLinkerSymbol::StackHigh), Some(hb));
 
         let page_end = addr(WasmLinkerSymbol::WasmFirstPageEnd).unwrap();
         assert_eq!(u64::from(page_end), page);
@@ -7871,6 +7913,8 @@ mod tests {
         let hb = addr(WasmLinkerSymbol::HeapBase).unwrap();
         assert_eq!(hb, heap_base_after_data(data_end).unwrap());
         assert!(hb - data_end < 16);
+        assert_eq!(addr(WasmLinkerSymbol::StackLow), Some(0));
+        assert_eq!(addr(WasmLinkerSymbol::StackHigh), Some(stack_size));
         assert_eq!(addr(WasmLinkerSymbol::GlobalBase), Some(data_start));
         assert_eq!(addr(WasmLinkerSymbol::DsoHandle), Some(data_start));
         // Without stack-first, heap would be roughly data_end + stack_size.

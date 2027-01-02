@@ -1,7 +1,7 @@
 // `--export` of linker-defined symbols.
 
 //#Config:linker-globals
-//#LinkArgs: --export=__wasm_call_ctors --export=__stack_pointer --export=__memory_base --export=__table_base --export=__heap_base --export=__data_end --export=__global_base --export=__dso_handle --export=__heap_end --export=__wasm_first_page_end
+//#LinkArgs: --export=__wasm_call_ctors --export=__stack_pointer --export=__memory_base --export=__table_base --export=__heap_base --export=__data_end --export=__global_base --export=__dso_handle --export=__heap_end --export=__wasm_first_page_end --export=__stack_low --export=__stack_high
 //#ExpectSym: __wasm_call_ctors
 //#ExpectSym: __stack_pointer
 //#ExpectSym: __memory_base address=0
@@ -12,6 +12,8 @@
 //#ExpectSym: __dso_handle
 //#ExpectSym: __heap_end
 //#ExpectSym: __wasm_first_page_end
+//#ExpectSym: __stack_low
+//#ExpectSym: __stack_high
 //#ExpectSym: _start
 
 //#Config:export-if-defined

@@ -76,6 +76,7 @@ pub struct WasmArgs {
     pub(crate) import_memory: Option<(String, String)>,
     // Export all defined, non-hidden symbols (`--export-dynamic`).
     pub(crate) export_dynamic: bool,
+    pub(crate) export_all: bool,
     pub(crate) gc_sections: bool,
     pub(crate) merge_data_segments: bool,
     pub(crate) import_undefined: bool,
@@ -201,6 +202,7 @@ impl Default for WasmArgs {
             export_table: false,
             import_table: false,
             export_dynamic: false,
+            export_all: false,
             gc_sections: true,
             merge_data_segments: true,
             import_undefined: false,
@@ -267,7 +269,7 @@ impl platform::Args for WasmArgs {
     }
 
     fn should_export_all_dynamic_symbols(&self) -> bool {
-        self.export_dynamic
+        self.export_dynamic || self.export_all
     }
 
     fn should_export_dynamic(&self, _lib_name: &[u8]) -> bool {
@@ -471,6 +473,15 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .help("Do not put symbols in the dynamic symbol table (default)")
         .execute(|args, _modifier_stack| {
             args.export_dynamic = false;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("export-all")
+        .help("Export all symbols (normally combined with --no-gc-sections)")
+        .execute(|args, _modifier_stack| {
+            args.export_all = true;
             Ok(())
         });
 

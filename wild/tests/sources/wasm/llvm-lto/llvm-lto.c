@@ -40,6 +40,12 @@
 //#ExpectSym:answer
 //#ExpectSym:retained
 
+//#Config:export-all:full
+//#Object:retained.c
+//#LinkArgs:--export-all
+//#ExpectSym:answer
+//#ExpectSym:retained
+
 //#Config:bad-opt:full
 //#ReferenceLinkers:
 //#LinkArgs:--lto-O=9
