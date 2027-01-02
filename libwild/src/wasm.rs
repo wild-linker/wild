@@ -36,6 +36,8 @@ use crate::wasm_writer::OutputExport;
 use crate::wasm_writer::OutputGlobal;
 use crate::wasm_writer::OutputImport;
 use crate::wasm_writer::OutputImportEntity;
+use emit_relocs::EmittedRelocs;
+use emit_relocs::SegmentPlacement;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
 use indexmap::IndexMap;
@@ -70,6 +72,8 @@ use wasmparser::TagType;
 use wasmparser::TypeRef;
 use wasmparser::TypeSectionReader;
 use wasmparser::ValType;
+
+mod emit_relocs;
 
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct Wasm;
@@ -166,6 +170,8 @@ define_wasm_sections! {
     (WasmData, WASM_DATA, b"data"),
     (WasmCustom, WASM_CUSTOM, b"WASM_CUSTOM"),
     (WasmDebug, WASM_DEBUG, b"WASM_DEBUG"),
+    (WasmLinking, WASM_LINKING, b"linking"),
+    (WasmReloc, WASM_RELOC, b"WASM_RELOC"),
     (WasmName, WASM_NAME, b"name"),
     (WasmProducers, WASM_PRODUCERS, b"producers"),
     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
@@ -401,6 +407,7 @@ pub(crate) struct OutputDataSegment<'data> {
     pub(crate) output_memory_offset: u32,
     pub(crate) size: u32,
     pub(crate) encoded_output_size: u32,
+    pub(crate) alignment: Alignment,
     pub(crate) passive: bool,
     pub(crate) tls_template: bool,
     pub(crate) shared_init: bool,
@@ -411,6 +418,7 @@ pub(crate) struct OutputDataSegment<'data> {
 impl<'data> OutputDataSegment<'data> {
     fn new(
         name: Option<&'data str>,
+        alignment: Alignment,
         output_memory_offset: u32,
         size: u32,
         passive: bool,
@@ -427,6 +435,7 @@ impl<'data> OutputDataSegment<'data> {
                 0,
                 passive,
             )?,
+            alignment,
             passive,
             tls_template: false,
             shared_init: false,
@@ -1135,6 +1144,9 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) code_section_size: u64,
     pub(crate) data_section_size: u64,
     pub(crate) debug_sections_size: u64,
+    pub(crate) emitted_relocs: Option<EmittedRelocs<'data>>,
+    pub(crate) linking_section_size: u64,
+    pub(crate) reloc_sections_size: u64,
     pub(crate) encoded_metadata: EncodedMetadata,
     pub(crate) name_inputs: WasmNameInputs<'data>,
     pub(crate) target_feature_inputs: Vec<WasmInputTargetFeature<'data>>,
@@ -1148,6 +1160,9 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) code_references_data_segment: bool,
     /// Linker-synthesized `{export}.command_export` wrappers and their name-section names.
     pub(crate) command_export_wrapper_names: Vec<(u32, String)>,
+    /// Output indices of the functions that those wrappers are exported instead of.
+    command_export_targets: HashSet<u32>,
+    entry_function: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1299,6 +1314,12 @@ impl<'data> WasmLayout<'data> {
         }
         if self.debug_sections_size > 0 {
             sizes.increment(part_id::WASM_DEBUG, self.debug_sections_size);
+        }
+        if self.linking_section_size > 0 {
+            sizes.increment(part_id::WASM_LINKING, self.linking_section_size);
+        }
+        if self.reloc_sections_size > 0 {
+            sizes.increment(part_id::WASM_RELOC, self.reloc_sections_size);
         }
     }
 }
@@ -1558,12 +1579,7 @@ impl<'data> DataSegmentLayoutResult<'data> {
         output_segment: Option<u32>,
         memory_cursor: &mut u32,
     ) -> Result<(u32, u32)> {
-        let max_align = group
-            .iter()
-            .map(|segment| segment.alignment)
-            .max()
-            .unwrap_or(crate::alignment::MIN);
-        let start = align_data_offset(max_align, *memory_cursor)?;
+        let start = align_data_offset(group_alignment(group), *memory_cursor)?;
         let mut size = 0u32;
         for segment in group {
             size = align_data_offset(segment.alignment, size)?;
@@ -1598,7 +1614,14 @@ impl<'data> DataSegmentLayoutResult<'data> {
             let chunks = chunk_start..self.chunk_count()?;
             self.output_segments.push(OutputDataSegment {
                 shared_init: shared_memory,
-                ..OutputDataSegment::new(name, start, size, shared_memory, chunks)?
+                ..OutputDataSegment::new(
+                    name,
+                    group_alignment(group),
+                    start,
+                    size,
+                    shared_memory,
+                    chunks,
+                )?
             });
         }
         Ok(())
@@ -1622,13 +1645,33 @@ impl<'data> DataSegmentLayoutResult<'data> {
                 len: size,
             });
         } else if !omit_bss {
+            let output_segment = self.next_segment_index()?;
+            for segment in group {
+                self.per_object_output_segment_indices[segment.object_index as usize]
+                    [segment.original_index as usize] = Some(output_segment);
+            }
             self.output_segments.push(OutputDataSegment {
                 zero_filled_bss: true,
-                ..OutputDataSegment::new(Some(name), start, size, false, 0..0)?
+                ..OutputDataSegment::new(
+                    Some(name),
+                    group_alignment(group),
+                    start,
+                    size,
+                    false,
+                    0..0,
+                )?
             });
         }
         Ok(())
     }
+}
+
+fn group_alignment(group: &[ClassifiedInputSegment<'_>]) -> Alignment {
+    group
+        .iter()
+        .map(|segment| segment.alignment)
+        .max()
+        .unwrap_or(crate::alignment::MIN)
 }
 
 fn align_data_offset(alignment: Alignment, offset: u32) -> Result<u32> {
@@ -1717,7 +1760,8 @@ struct DataLayoutConfig {
     merge_data_segments: bool,
     shared_memory: bool,
     shared_memory_tls: bool,
-    import_memory: bool,
+    /// Whether zero-initialised data has segments in the output.
+    emit_bss: bool,
 }
 
 fn layout_data_segments<'data>(
@@ -1731,7 +1775,7 @@ fn layout_data_segments<'data>(
         merge_data_segments,
         shared_memory,
         shared_memory_tls,
-        import_memory,
+        emit_bss,
     } = config;
     let classified: Vec<Vec<ClassifiedInputSegment<'data>>> = {
         verbose_timing_phase!("Classify Wasm data segments");
@@ -1792,7 +1836,7 @@ fn layout_data_segments<'data>(
         }
     }
 
-    let omit_bss = shared_memory || !import_memory;
+    let omit_bss = shared_memory || !emit_bss;
 
     out.place_active_group(Some(".rodata"), &rodata, shared_memory, memory_cursor)?;
     out.place_active_group(Some(".data"), &data, shared_memory, memory_cursor)?;
@@ -1829,7 +1873,14 @@ fn layout_data_segments<'data>(
                 let chunks = chunk_start..out.chunk_count()?;
                 out.output_segments.push(OutputDataSegment {
                     tls_template: true,
-                    ..OutputDataSegment::new(Some(".tdata"), 0, tls_cursor, true, chunks)?
+                    ..OutputDataSegment::new(
+                        Some(".tdata"),
+                        group_alignment(&tdata),
+                        0,
+                        tls_cursor,
+                        true,
+                        chunks,
+                    )?
                 });
             }
 
@@ -1877,7 +1928,8 @@ fn layout_data_segments<'data>(
             out.output_chunks.push(segment.chunk(0));
         }
         let chunks = chunk_start..out.chunk_count()?;
-        let output = OutputDataSegment::new(name, 0, segment.size()?, true, chunks)?;
+        let output =
+            OutputDataSegment::new(name, segment.alignment, 0, segment.size()?, true, chunks)?;
         out.output_segments.push(output);
     }
 
@@ -4597,6 +4649,7 @@ fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<
         layout
             .command_export_wrapper_names
             .push((wrapper_index, format!("{}.command_export", export.name)));
+        layout.command_export_targets.insert(export.index);
         export.index = wrapper_index;
     }
     Ok(())
@@ -5758,6 +5811,9 @@ where
     if symbol_db.args.import_table && symbol_db.args.export_table {
         bail!("--import-table and --export-table may not be used together");
     }
+    if symbol_db.args.emit_relocs && symbol_db.args.shared_memory {
+        bail!("--emit-relocs doesn't support --shared-memory yet");
+    }
 
     let mut layout_inputs = {
         timing_phase!("Collect Wasm object layout inputs");
@@ -5989,7 +6045,8 @@ where
                     merge_data_segments: symbol_db.args.merge_data_segments,
                     shared_memory,
                     shared_memory_tls: layout.shared_memory_tls,
-                    import_memory: import_memory.is_some(),
+                    // The output's data symbols say which data segment they are in.
+                    emit_bss: import_memory.is_some() || symbol_db.args.emit_relocs,
                 },
             )?;
             layout.output_data_segments = data_layout.output_segments;
@@ -6126,6 +6183,7 @@ where
             &tls_got_fixups,
         )?;
         if let Some(entry) = entry {
+            layout.entry_function = Some(entry.index);
             push_export(&mut layout.exports, entry.name, entry.kind, entry.index);
         }
         if layout.shared_memory_tls {
@@ -6239,6 +6297,21 @@ where
     let encoded_metadata =
         crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
     layout.encoded_metadata = encoded_metadata;
+    if symbol_db.args.emit_relocs {
+        let emitted_relocs = EmittedRelocs::new(
+            &layout,
+            &layout_inputs,
+            symbol_db,
+            &file_id_to_index,
+            SegmentPlacement {
+                places: per_object_segment_places,
+                output_segments: per_object_output_segment_indices,
+            },
+        )?;
+        layout.linking_section_size = emitted_relocs.linking_section_size()?;
+        layout.reloc_sections_size = emitted_relocs.reloc_sections_size();
+        layout.emitted_relocs = Some(emitted_relocs);
+    }
     Ok(layout)
 }
 
@@ -6513,7 +6586,7 @@ fn collect_tls_got_fixups(
     Ok(fixups)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum SegmentPlace {
     Absent,
     Active(u32),

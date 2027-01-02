@@ -89,6 +89,7 @@ pub struct WasmArgs {
     pub(crate) allow_multiple_definition: bool,
     pub(crate) strip_debug: bool,
     pub(crate) strip_all: bool,
+    pub(crate) emit_relocs: bool,
     /// Section names passed to `--keep-section`.
     pub(crate) keep_sections: Vec<String>,
     pub(crate) soname: Option<String>,
@@ -211,6 +212,7 @@ impl Default for WasmArgs {
             allow_multiple_definition: false,
             strip_debug: false,
             strip_all: false,
+            emit_relocs: false,
             keep_sections: Vec::new(),
             soname: None,
             lto_options: Vec::new(),
@@ -838,6 +840,15 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .help("Strip debug info")
         .execute(|args, _modifier_stack| {
             args.strip_debug = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("emit-relocs")
+        .help("Generate relocations in final output")
+        .execute(|args, _modifier_stack| {
+            args.emit_relocs = true;
             Ok(())
         });
 
