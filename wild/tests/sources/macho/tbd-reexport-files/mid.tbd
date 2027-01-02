@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '/usr/lib/libmid.dylib'
+reexported-libraries:
+  - targets: [ arm64-macos, arm64e-macos ]
+    libraries: [ '/usr/lib/libleaf.A.dylib', '/usr/lib/libtop.dylib', '/usr/lib/private/libhidden.dylib',
+                 '/usr/lib/librestricted.dylib' ]
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols: [ _mid ]
+...

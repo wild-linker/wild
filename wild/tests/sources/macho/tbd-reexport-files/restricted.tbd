@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '/usr/lib/librestricted.dylib'
+allowable-clients:
+  - targets: [ arm64-macos, arm64e-macos ]
+    clients: [ mid ]
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols: [ _restricted ]
+...
