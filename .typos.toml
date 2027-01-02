@@ -5,6 +5,7 @@ ot = "ot"
 FRE = "FRE"
 aranges = "aranges"
 fpr = "fpr"
+calll = "calll"
 
 [files]
 extend-exclude = ["external_test_suites", "wild/tests/bins"]

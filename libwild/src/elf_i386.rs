@@ -10,8 +10,9 @@ use linker_utils::elf::DynamicRelocationKind;
 use linker_utils::elf::RelocationKind;
 use linker_utils::elf::RelocationKindInfo;
 use linker_utils::elf::i386_rel_type_to_string;
+use linker_utils::elf::shf;
+use linker_utils::i386::RelaxationKind;
 use linker_utils::relaxation::RelocationModifier;
-use linker_utils::x86_64::RelaxationKind;
 
 pub(crate) struct ElfI386;
 
@@ -33,10 +34,6 @@ impl crate::platform::Arch for ElfI386 {
 
     fn arch_identifier() -> <Self::Platform as Platform>::ArchIdentifier {
         object::elf::EM_386
-    }
-
-    fn ifunc_address_uses_plt(output_kind: OutputKind) -> bool {
-        output_kind.is_executable()
     }
 
     #[inline(always)]
@@ -111,12 +108,12 @@ impl crate::platform::Arch for ElfI386 {
     }
 
     fn new_relaxation(
-        _relocation_kind: <Self::Platform as Platform>::RelocationInfo,
-        _section_bytes: &[u8],
-        _offset_in_section: u64,
-        _flags: ValueFlags,
-        _output_kind: OutputKind,
-        _section_flags: <Self::Platform as Platform>::SectionFlags,
+        relocation_kind: <Self::Platform as Platform>::RelocationInfo,
+        section_bytes: &[u8],
+        offset_in_section: u64,
+        flags: ValueFlags,
+        output_kind: OutputKind,
+        section_flags: <Self::Platform as Platform>::SectionFlags,
         _relax_deltas: Option<&linker_utils::relaxation::SectionRelaxDeltas>,
         _sym_addr: u64,
         _section_address: u64,
@@ -125,7 +122,212 @@ impl crate::platform::Arch for ElfI386 {
             PreviousRelocationInfo<<Self::Platform as Platform>::RelocationInfo>,
         >,
     ) -> Option<Self::Relaxation> {
-        None
+        let interposable = flags.is_interposable();
+        let rel_info = |r_type| linker_utils::i386::relocation_from_raw(r_type).unwrap();
+
+        // IFuncs cannot be referenced directly; they always need to go via the PLT/GOT.
+        if flags.is_ifunc() {
+            return match relocation_kind {
+                object::elf::R_386_PC32 => Some(Relaxation {
+                    kind: RelaxationKind::NoOp,
+                    rel_info: rel_info(object::elf::R_386_PLT32),
+                    mandatory: true,
+                }),
+                _ => None,
+            };
+        }
+
+        if !section_flags.contains(shf::EXECINSTR) {
+            return None;
+        }
+
+        let offset = offset_in_section as usize;
+
+        match relocation_kind {
+            object::elf::R_386_GOT32X
+                if !interposable && offset >= 2 && section_bytes.get(offset - 2) == Some(&0x8b) =>
+            {
+                let modrm = *section_bytes.get(offset - 1)?;
+                let is_abs_got = (modrm & 0xc7) == 0x5;
+                if is_abs_got && output_kind.has_fixed_load_address() {
+                    Some(Relaxation {
+                        kind: RelaxationKind::MovGotToAbsolute,
+                        rel_info: rel_info(object::elf::R_386_32),
+                        mandatory: false,
+                    })
+                } else if (modrm & 0xc0) == 0x80 {
+                    if output_kind.has_fixed_load_address() {
+                        Some(Relaxation {
+                            kind: RelaxationKind::MovGotToAbsolute,
+                            rel_info: rel_info(object::elf::R_386_32),
+                            mandatory: false,
+                        })
+                    } else if !flags.is_undefined_weak() && !flags.is_absolute() {
+                        Some(Relaxation {
+                            kind: RelaxationKind::MovGotToLea,
+                            rel_info: rel_info(object::elf::R_386_GOTOFF),
+                            mandatory: false,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            object::elf::R_386_GOT32X
+                if !interposable
+                    && offset >= 2
+                    && output_kind.has_fixed_load_address()
+                    && matches!(section_bytes.get(offset - 2), Some(0x03 | 0x3b)) =>
+            {
+                let modrm = *section_bytes.get(offset - 1)?;
+                if (modrm & 0xc7) == 0x5 || (modrm & 0xc0) == 0x80 {
+                    let kind = match section_bytes[offset - 2] {
+                        0x03 => RelaxationKind::AddGotToAbsolute,
+                        0x3b => RelaxationKind::CmpGotToAbsolute,
+                        _ => unreachable!(),
+                    };
+                    Some(Relaxation {
+                        kind,
+                        rel_info: rel_info(object::elf::R_386_32),
+                        mandatory: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            object::elf::R_386_GOT32X
+                if !interposable && offset >= 2 && section_bytes.get(offset - 2) == Some(&0xff) =>
+            {
+                let (kind, r_type) = match section_bytes.get(offset - 1)? {
+                    0x15 | 0x90..=0x97 => {
+                        (RelaxationKind::CallGotToRelative, object::elf::R_386_PC32)
+                    }
+                    0x25 | 0xa0..=0xa7 => {
+                        (RelaxationKind::JmpGotToRelative, object::elf::R_386_PC32)
+                    }
+                    0xb0..=0xb7 if output_kind.has_fixed_load_address() => {
+                        (RelaxationKind::PushGotToAbsolute, object::elf::R_386_32)
+                    }
+                    _ => return None,
+                };
+                Some(Relaxation {
+                    kind,
+                    rel_info: rel_info(r_type),
+                    mandatory: false,
+                })
+            }
+            object::elf::R_386_PLT32 if !interposable => Some(Relaxation {
+                kind: RelaxationKind::NoOp,
+                rel_info: rel_info(object::elf::R_386_PC32),
+                mandatory: output_kind.is_static_executable(),
+            }),
+            object::elf::R_386_TLS_IE if !interposable && output_kind.is_executable() => {
+                let kind = if offset >= 1 && section_bytes.get(offset - 1) == Some(&0xa1) {
+                    RelaxationKind::TlsIeToLeMovEax
+                } else if offset >= 2 {
+                    match section_bytes.get(offset - 2)? {
+                        0x8b => RelaxationKind::TlsIeToLeMovReg,
+                        0x03 => RelaxationKind::TlsIeToLeAddReg,
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                Some(Relaxation {
+                    kind,
+                    rel_info: rel_info(object::elf::R_386_TLS_LE),
+                    mandatory: output_kind.is_static_executable(),
+                })
+            }
+            object::elf::R_386_TLS_GOTIE
+                if !interposable && output_kind.is_executable() && offset >= 2 =>
+            {
+                let kind = match section_bytes.get(offset - 2)? {
+                    0x8b => RelaxationKind::TlsIeToLeMovReg,
+                    0x03 => RelaxationKind::TlsGotIeToLeAddToLea,
+                    _ => return None,
+                };
+                Some(Relaxation {
+                    kind,
+                    rel_info: rel_info(object::elf::R_386_TLS_LE),
+                    mandatory: output_kind.is_static_executable(),
+                })
+            }
+            object::elf::R_386_TLS_GD if output_kind.is_executable() && offset >= 2 => {
+                let start = if section_bytes.get(offset - 2) == Some(&0x04) {
+                    offset.checked_sub(3)?
+                } else {
+                    offset - 2
+                };
+                if section_bytes.len() < start + 12 {
+                    return None;
+                }
+                if interposable {
+                    Some(Relaxation {
+                        kind: RelaxationKind::TlsGdToIe,
+                        rel_info: rel_info(object::elf::R_386_TLS_GOTIE),
+                        mandatory: false,
+                    })
+                } else {
+                    Some(Relaxation {
+                        kind: RelaxationKind::TlsGdToLe,
+                        rel_info: rel_info(object::elf::R_386_TLS_LE_32),
+                        mandatory: output_kind.is_static_executable(),
+                    })
+                }
+            }
+            object::elf::R_386_TLS_LDM
+                if output_kind.is_executable()
+                    && offset >= 2
+                    && section_bytes.len() >= offset + 10 =>
+            {
+                let kind = if section_bytes.get(offset + 4) == Some(&0xe8) {
+                    RelaxationKind::TlsLdToLePlt
+                } else {
+                    RelaxationKind::TlsLdToLeGot
+                };
+                Some(Relaxation {
+                    kind,
+                    rel_info: rel_info(object::elf::R_386_NONE),
+                    mandatory: output_kind.is_static_executable(),
+                })
+            }
+            object::elf::R_386_TLS_GOTDESC
+                if output_kind.is_executable()
+                    && matches!(
+                        section_bytes.get(offset.checked_sub(2)?..offset),
+                        Some(&[0x8d, modrm]) if (modrm & 0xc0) == 0x80
+                    ) =>
+            {
+                if interposable {
+                    Some(Relaxation {
+                        kind: RelaxationKind::TlsGotDescToIe,
+                        rel_info: rel_info(object::elf::R_386_TLS_GOTIE),
+                        mandatory: false,
+                    })
+                } else {
+                    Some(Relaxation {
+                        kind: RelaxationKind::TlsGotDescToLe,
+                        rel_info: rel_info(object::elf::R_386_TLS_LE),
+                        mandatory: output_kind.is_static_executable(),
+                    })
+                }
+            }
+            object::elf::R_386_TLS_DESC_CALL
+                if !interposable
+                    && output_kind.is_executable()
+                    && section_bytes.len() >= offset + 2 =>
+            {
+                Some(Relaxation {
+                    kind: RelaxationKind::TlsDescCallToNop,
+                    rel_info: rel_info(object::elf::R_386_NONE),
+                    mandatory: output_kind.is_static_executable(),
+                })
+            }
+            _ => None,
+        }
     }
 
     fn get_source_info<'data>(

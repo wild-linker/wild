@@ -3522,8 +3522,9 @@ impl PltIndex<'_> {
             );
         }
 
-        let plt_entry = if self.entry_length == 0 {
-            // Sometimes linkers don't set the entry size on PLT sections. In that case, we try both
+        let plt_entry = if self.entry_length == 0 || self.entry_length == 4 {
+            // Sometimes linkers don't set the entry size on PLT sections (or set it to 4 on i386,
+            // as GNU ld does even though PLT entries are 16 bytes). In that case, we try both
             // size 8 and if that fails, try size 16.
             self.decode_plt_entry_with_size::<A>(offset, 8)
                 .or_else(|| self.decode_plt_entry_with_size::<A>(offset, 16))
@@ -4159,7 +4160,9 @@ impl<'data> GotIndex<'data> {
                 None
             };
 
-            let rel_addend = if rel.has_implicit_addend() {
+            let rel_addend = if r_type.dynamic_relocation_ignores_addend() {
+                0
+            } else if rel.has_implicit_addend() {
                 read_bytes(bin.file, got_address, entry_size)
                     .and_then(|bytes| match entry_size {
                         4 => Some(i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))),

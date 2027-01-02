@@ -24,8 +24,8 @@ impl Arch for I386 {
 
     type RawInstruction = iced_x86::Instruction;
 
-    const MAX_RELAX_MODIFY_BEFORE: u64 = 0;
-    const MAX_RELAX_MODIFY_AFTER: u64 = 0;
+    const MAX_RELAX_MODIFY_BEFORE: u64 = 3;
+    const MAX_RELAX_MODIFY_AFTER: u64 = 12;
 
     fn next_relocation_modifier(
         relaxation_kind: Self::RelaxationKind,
@@ -33,27 +33,112 @@ impl Arch for I386 {
         relaxation_kind.next_modifier()
     }
 
-    fn relaxation_byte_range(_relaxation: Relaxation<Self>) -> RelaxationByteRange {
-        RelaxationByteRange {
-            offset_shift: 0,
-            num_bytes: 0,
+    fn relaxation_byte_range(relaxation: Relaxation<Self>) -> RelaxationByteRange {
+        match relaxation.relaxation_kind {
+            RelaxationKind::NoOp => match relaxation.new_r_type.0 {
+                object::elf::R_386_TLS_DESC_CALL => RelaxationByteRange::new(0, 2),
+                _ => RelaxationByteRange::new(0, 0),
+            },
+            RelaxationKind::TlsIeToLeMovEax => RelaxationByteRange::new(1, 5),
+            RelaxationKind::TlsIeToLeMovReg
+            | RelaxationKind::MovGotToAbsolute
+            | RelaxationKind::MovGotToLea
+            | RelaxationKind::CallGotToRelative
+            | RelaxationKind::JmpGotToRelative
+            | RelaxationKind::AddGotToAbsolute
+            | RelaxationKind::CmpGotToAbsolute
+            | RelaxationKind::PushGotToAbsolute
+            | RelaxationKind::TlsIeToLeAddReg
+            | RelaxationKind::TlsGotIeToLeAddToLea
+            | RelaxationKind::TlsGotDescToLe
+            | RelaxationKind::TlsGotDescToIe => RelaxationByteRange::new(2, 6),
+            RelaxationKind::TlsGdToLe | RelaxationKind::TlsGdToIe => {
+                RelaxationByteRange::new(3, 12)
+            }
+            RelaxationKind::TlsLdToLePlt => RelaxationByteRange::new(2, 11),
+            RelaxationKind::TlsLdToLeGot => RelaxationByteRange::new(2, 12),
+            RelaxationKind::TlsDescCallToNop => RelaxationByteRange::new(0, 2),
         }
     }
 
     fn possible_relaxations_do(
         r_type: Self::RType,
-        _section_kind: object::SectionKind,
+        section_kind: object::SectionKind,
         mut cb: impl FnMut(Relaxation<Self>),
     ) {
-        let mut relax = |relaxation_kind, new_r_type| {
-            cb(Relaxation {
-                relaxation_kind,
-                new_r_type: RType(new_r_type),
-                alt_r_type: None,
-            });
+        let mut no_op_relaxation = Relaxation {
+            relaxation_kind: RelaxationKind::NoOp,
+            new_r_type: r_type,
+            alt_r_type: None,
         };
 
-        relax(RelaxationKind::NoOp, r_type.0);
+        let mut relax = |relaxation_kind, new_r_type| {
+            let new_r_type = RType(new_r_type);
+            if relaxation_kind == RelaxationKind::NoOp {
+                assert!(
+                    no_op_relaxation.alt_r_type.is_none(),
+                    "Only one secondary r_type is currently supported"
+                );
+                no_op_relaxation.alt_r_type = Some(new_r_type);
+            } else {
+                cb(Relaxation {
+                    relaxation_kind,
+                    new_r_type,
+                    alt_r_type: None,
+                });
+            }
+        };
+
+        if section_kind == object::SectionKind::Text {
+            match r_type.0 {
+                object::elf::R_386_GOT32X => {
+                    relax(RelaxationKind::MovGotToAbsolute, object::elf::R_386_32);
+                    relax(RelaxationKind::MovGotToLea, object::elf::R_386_GOTOFF);
+                    relax(RelaxationKind::CallGotToRelative, object::elf::R_386_PC32);
+                    relax(RelaxationKind::JmpGotToRelative, object::elf::R_386_PC32);
+                    relax(RelaxationKind::AddGotToAbsolute, object::elf::R_386_32);
+                    relax(RelaxationKind::CmpGotToAbsolute, object::elf::R_386_32);
+                    relax(RelaxationKind::PushGotToAbsolute, object::elf::R_386_32);
+                }
+                object::elf::R_386_PLT32 => {
+                    relax(RelaxationKind::NoOp, object::elf::R_386_PC32);
+                }
+                object::elf::R_386_PC32 => {
+                    relax(RelaxationKind::NoOp, object::elf::R_386_PLT32);
+                }
+                object::elf::R_386_TLS_IE => {
+                    relax(RelaxationKind::TlsIeToLeMovEax, object::elf::R_386_TLS_LE);
+                    relax(RelaxationKind::TlsIeToLeMovReg, object::elf::R_386_TLS_LE);
+                    relax(RelaxationKind::TlsIeToLeAddReg, object::elf::R_386_TLS_LE);
+                }
+                object::elf::R_386_TLS_GOTIE => {
+                    relax(RelaxationKind::TlsIeToLeMovReg, object::elf::R_386_TLS_LE);
+                    relax(RelaxationKind::TlsIeToLeAddReg, object::elf::R_386_TLS_LE);
+                    relax(
+                        RelaxationKind::TlsGotIeToLeAddToLea,
+                        object::elf::R_386_TLS_LE,
+                    );
+                }
+                object::elf::R_386_TLS_GD => {
+                    relax(RelaxationKind::TlsGdToLe, object::elf::R_386_TLS_LE_32);
+                    relax(RelaxationKind::TlsGdToIe, object::elf::R_386_TLS_GOTIE);
+                }
+                object::elf::R_386_TLS_LDM => {
+                    relax(RelaxationKind::TlsLdToLePlt, object::elf::R_386_NONE);
+                    relax(RelaxationKind::TlsLdToLeGot, object::elf::R_386_NONE);
+                }
+                object::elf::R_386_TLS_GOTDESC => {
+                    relax(RelaxationKind::TlsGotDescToLe, object::elf::R_386_TLS_LE);
+                    relax(RelaxationKind::TlsGotDescToIe, object::elf::R_386_TLS_GOTIE);
+                }
+                object::elf::R_386_TLS_DESC_CALL => {
+                    relax(RelaxationKind::TlsDescCallToNop, object::elf::R_386_NONE);
+                }
+                _ => {}
+            }
+        }
+
+        cb(no_op_relaxation);
     }
 
     fn apply_relaxation(
