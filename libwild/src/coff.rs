@@ -109,6 +109,8 @@ const _: () = assert!(
     SIZE_OF_NT_HEADERS64 == size_of::<object::pe::ImageNtHeaders64>() + SIZE_OF_DIRECTORY_ENTRIES
 );
 
+const IMPORT_DESCRIPTOR_SIZE: u64 = size_of::<object::pe::ImageImportDescriptor>() as u64;
+
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct Coff;
 
@@ -545,6 +547,7 @@ impl Platform for Coff {
         let section_part_ids = &symbol_db.section_part_ids;
         let mut finalise_sizes_ext = FinaliseSizesExt::default();
         let mut sections_out = Vec::new();
+
         for group in groups.iter_mut() {
             for file in &mut group.files {
                 if let FileLayoutState::Object(obj) = file {
@@ -557,8 +560,15 @@ impl Platform for Coff {
                                 .object
                                 .section_name(section_index.into())
                                 .unwrap_or_default();
-                            let sort_priority = IdataSubsection::from_section_name(section_name)
-                                .map_or_default(|s| s.subsection_index());
+                            let subsection = IdataSubsection::from_section_name(section_name);
+
+                            if subsection == Some(IdataSubsection::ImportDirectoryTable) {
+                                let section_id = part_id.output_section_id::<Self>();
+                                finalise_sizes_ext.null_descriptor_part_id =
+                                    Some(section_id.regular_part_id::<Self>(alignment::MIN));
+                            }
+
+                            let sort_priority = subsection.map_or_default(|s| s.subsection_index());
                             let file_name = obj.input.file.filename.file_name();
                             let archive_member_name = obj
                                 .input
@@ -579,8 +589,10 @@ impl Platform for Coff {
                 }
             }
         }
+
         sections_out.sort_by_key(|a| a.0);
         finalise_sizes_ext.idata_sections = sections_out.into_iter().map(|(_, s)| s).collect();
+
         Ok(finalise_sizes_ext)
     }
 
@@ -590,6 +602,7 @@ impl Platform for Coff {
     ) -> Self::LayoutExt<'data> {
         LayoutExt {
             idata_sections: finalise_sizes_ext.idata_sections,
+            null_descriptor_part_id: finalise_sizes_ext.null_descriptor_part_id,
         }
     }
 
@@ -634,6 +647,9 @@ impl Platform for Coff {
             let offset = memory_offsets.get_mut(sec.part_id);
             *offset = sec.alignment.align_up(*offset);
             *offset += sec.size;
+        }
+        if let Some(part_id) = common_state.null_descriptor_part_id {
+            memory_offsets.increment(part_id, IMPORT_DESCRIPTOR_SIZE);
         }
         Ok(())
     }
@@ -930,6 +946,9 @@ impl Platform for Coff {
     ) -> Result {
         for sec in &format_specific.idata_sections {
             extra_sizes.increment(sec.part_id, sec.size);
+        }
+        if let Some(part_id) = format_specific.null_descriptor_part_id {
+            extra_sizes.increment(part_id, IMPORT_DESCRIPTOR_SIZE);
         }
         Ok(())
     }
@@ -1390,11 +1409,13 @@ pub(crate) struct InputIdataSection {
 #[derive(Default)]
 pub(crate) struct FinaliseSizesExt {
     idata_sections: Vec<InputIdataSection>,
+    null_descriptor_part_id: Option<PartId>,
 }
 
 #[derive(Default)]
 pub(crate) struct LayoutExt {
     pub(crate) idata_sections: Vec<InputIdataSection>,
+    pub(crate) null_descriptor_part_id: Option<PartId>,
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -1587,6 +1608,7 @@ impl Resolution<Coff> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum IdataSubsection {
     ImportDirectoryTable = 2,
+    NullImportDescriptor = 3,
     ImportLookupTable = 4,
     ImportAddressTable = 5,
     HintNameTable = 6,
@@ -1598,6 +1620,7 @@ impl IdataSubsection {
         let suffix = name.strip_prefix(b".idata$")?;
         match suffix {
             b"2" => Some(Self::ImportDirectoryTable),
+            b"3" => Some(Self::NullImportDescriptor),
             b"4" => Some(Self::ImportLookupTable),
             b"5" => Some(Self::ImportAddressTable),
             b"6" => Some(Self::HintNameTable),
