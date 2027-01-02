@@ -90,7 +90,8 @@ struct Exports<'a> {
     #[serde(default)]
     #[serde(borrow)]
     objc_classes: Vec<&'a str>,
-    /// Objective-C classes that define an exception type symbol.
+    /// Objective-C classes that define an exception type symbol, as well as a class and a
+    /// metaclass symbol.
     #[serde(default)]
     #[serde(borrow)]
     objc_eh_types: Vec<&'a str>,
@@ -236,8 +237,8 @@ pub fn parse_defined_library<'data>(
                     add_objc_symbol("_OBJC_METACLASS_$_", class);
                 }
                 for class in &export.objc_eh_types {
-                    // An exception type also exports its class and metaclass, whether or not
-                    // the class is listed under objc-classes.
+                    // An exception type also exports its class and metaclass. If objc-classes
+                    // lists the class too, these are already added.
                     if !export.objc_classes.contains(class) {
                         add_objc_symbol("_OBJC_CLASS_$_", class);
                         add_objc_symbol("_OBJC_METACLASS_$_", class);
@@ -433,8 +434,8 @@ install-name:    '/usr/lib/libobjc.A.dylib'
 exports:
   - targets:         [ x86_64-macos, arm64e-macos ]
     symbols:         [ _objc_msgSend ]
-    objc-classes:    [ NSObject, Protocol ]
-    objc-eh-types:   [ NSException, Protocol ]
+    objc-classes:    [ NSObject, Protocol, MyException ]
+    objc-eh-types:   [ NSException, MyException ]
     objc-ivars:      [ NSObject.isa ]
   - targets:         [ x86_64-macos ]
     objc-classes:    [ OnlyX86 ]
@@ -454,10 +455,12 @@ reexports:
                 "_OBJC_METACLASS_$_NSObject",
                 "_OBJC_CLASS_$_Protocol",
                 "_OBJC_METACLASS_$_Protocol",
+                "_OBJC_CLASS_$_MyException",
+                "_OBJC_METACLASS_$_MyException",
                 "_OBJC_CLASS_$_NSException",
                 "_OBJC_METACLASS_$_NSException",
                 "_OBJC_EHTYPE_$_NSException",
-                "_OBJC_EHTYPE_$_Protocol",
+                "_OBJC_EHTYPE_$_MyException",
                 "_OBJC_IVAR_$_NSObject.isa",
                 "_OBJC_CLASS_$_Reexported",
                 "_OBJC_METACLASS_$_Reexported",
