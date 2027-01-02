@@ -39,10 +39,12 @@
 //#ReferenceLinkers:bfd
 //#DiffIgnore:.dynamic.DT_SYMBOLIC
 
+// GNU ld keeps symbolic TLSDESC relocations under -Bsymbolic instead of binding them locally.
 //#AbstractConfig:symbolic-desc:symbolic
 //#CompArgs:-DINTERPOSE
 //#LinkArgs:-rdynamic
 //#ExpectDynSym:second
+//#ReferenceLinkers:lld
 
 //#Config:symbolic-desc-x86_64:symbolic-desc
 //#Arch:x86_64
@@ -51,7 +53,6 @@
 //#Config:symbolic-desc-aarch64:symbolic-desc
 //#Arch:aarch64
 //#CompSoArgs:-mtls-dialect=desc
-//#DiffIgnore:.dynamic.DT_SYMBOLIC
 
 #ifdef INTERPOSE
 // The DSO must use its own second, including its nonzero TLS offset.
