@@ -6372,10 +6372,7 @@ impl LinkCommand {
                                 command.arg("--no-entry");
                                 // wat2wasm relocatable objects can disagree on target features.
                                 command.arg("--no-check-features");
-                                if !linker.is_wild() {
-                                    // TODO(wasm)
-                                    command.arg("--export-all");
-                                }
+                                command.arg("--export-all");
                             }
                         }
                     }
@@ -10662,15 +10659,6 @@ fn create_diff_config(config: &Config, files: Vec<PathBuf>) -> Result<linker_dif
     diff_config
         .ignore
         .extend(config.test_config.diff_ignore.iter().cloned());
-    if config.platform == PlatformKind::Wasm
-        && config
-            .test_src_dir
-            .join(format!("{}.wat", config.test_name))
-            .exists()
-    {
-        // `.wat` tests pass `--export-all` to `wasm-ld` but not Wild.
-        diff_config.ignore.push("wasm.export.missing.*".to_owned());
-    }
     diff_config
         .equiv
         .extend(config.section_equiv.iter().cloned());

@@ -628,7 +628,9 @@ fn prepare_wasm_symbols_for_lto(
             };
 
             for (symbol_id, symbol) in object.symbols_iter() {
-                if symbol.is_definition() && symbol.visibility != object::elf::STV_HIDDEN.0 {
+                if symbol.is_definition()
+                    && (symbol_db.args.export_all || symbol.visibility != object::elf::STV_HIDDEN.0)
+                {
                     per_symbol_flags.set_flag(symbol_id, ValueFlags::HAS_NON_IR_REF);
                 }
             }

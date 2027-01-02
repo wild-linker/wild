@@ -400,16 +400,19 @@ impl Config {
                 // wasm-ld defines `__tls_base` whenever memory is shared, Wild only when something
                 // uses it.
                 "wasm.name.global.missing.__tls_base",
+                // Under `--export-all`, wasm-ld exports `__tls_base` even when nothing live uses
+                // it, and since LLVM 23 also `__rodata_start` and `__rodata_end`, which Wild
+                // doesn't define.
+                "wasm.export.missing.__tls_base",
+                "wasm.export.missing.__rodata_start",
+                "wasm.export.missing.__rodata_end",
                 // PIC objects read `__memory_base` and `__table_base` through globals. Wild names
                 // them after the symbol, wasm-ld `GOT.data.internal.{symbol}`.
                 "wasm.name.global.missing.GOT.data.internal.__memory_base",
                 "wasm.name.global.missing.GOT.data.internal.__table_base",
                 // Wild only creates `__wasm_call_ctors` when something references it. wasm-ld also
-                // keeps it under `--no-gc-sections` and `--export-all`.
+                // keeps it under `--no-gc-sections`.
                 "wasm.name.function.missing.__wasm_call_ctors",
-                // TODO
-                "wasm.name.global.missing.__memory_base",
-                "wasm.name.global.missing.__table_base",
             ]
             .into_iter()
             .map(ToOwned::to_owned),
