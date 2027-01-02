@@ -1299,8 +1299,12 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
         args: &ElfArgs,
         got_address: u64,
     ) -> Result {
-        // TLS descriptor occupies 2 entries
-        let addend = if res.dynamic_symbol_index.is_none() {
+        // An exported symbol can still bind locally, for example with -Bsymbolic.
+        let dynamic_symbol_index = res
+            .dynamic_symbol_index
+            .filter(|_| res.flags.is_interposable())
+            .map_or(0, std::num::NonZero::get);
+        let addend = if dynamic_symbol_index == 0 {
             res.raw_value.sub(self.tls.start) as i64
         } else {
             0
@@ -1318,7 +1322,6 @@ impl<'layout, 'out, C: ElfClass> TableWriter<'layout, 'out, C> {
             "Cannot create dynamic TLSDESC relocation (function trampoline will be missed) for a static executable"
         );
 
-        let dynamic_symbol_index = res.dynamic_symbol_index.map_or(0, std::num::NonZero::get);
         debug_assert_bail!(
             compute_allocations::<elf::Elf<C>, A>(res, self.output_kind, args)
                 .get(A::dyn_rel_general_part_id())
