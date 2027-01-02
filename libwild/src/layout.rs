@@ -3982,6 +3982,7 @@ pub(crate) fn resolution_flags(rel_kind: RelocationKind) -> ValueFlags {
         | RelocationKind::AbsoluteSubtractionWord6
         | RelocationKind::AbsoluteLowPart
         | RelocationKind::Relative
+        | RelocationKind::GotBaseRelative
         | RelocationKind::RelativeRiscVLow12
         | RelocationKind::RelativeLoongArchHigh
         | RelocationKind::DtpOff

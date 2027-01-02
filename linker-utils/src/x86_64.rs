@@ -322,13 +322,8 @@ pub const fn relocation_from_raw(
         object::elf::R_X86_64_PLT32 => (RelocationKind::PltRelative, RELOC_4_BYTE_SIGNED),
         object::elf::R_X86_64_PLTOFF64 => (RelocationKind::PltRelGotBase, RELOC_8_BYTE_SIGNED),
         object::elf::R_X86_64_GOTPCREL => (RelocationKind::GotRelative, RELOC_4_BYTE_SIGNED),
-
-        // For now, we rely on GOTPC64 and GOTPC32 always referencing the symbol
-        // _GLOBAL_OFFSET_TABLE_, which means that we can just treat these as normal relative
-        // relocations and avoid any special processing when writing.
-        object::elf::R_X86_64_GOTPC64 => (RelocationKind::Relative, RELOC_8_BYTE_SIGNED),
-        object::elf::R_X86_64_GOTPC32 => (RelocationKind::Relative, RELOC_4_BYTE_SIGNED),
-
+        object::elf::R_X86_64_GOTPC64 => (RelocationKind::GotBaseRelative, RELOC_8_BYTE_SIGNED),
+        object::elf::R_X86_64_GOTPC32 => (RelocationKind::GotBaseRelative, RELOC_4_BYTE_SIGNED),
         object::elf::R_X86_64_32 => (RelocationKind::Absolute, RELOC_4_BYTE_UNSIGNED),
         object::elf::R_X86_64_32S => (RelocationKind::Absolute, RELOC_4_BYTE_SIGNED),
         object::elf::R_X86_64_SIZE32 => (RelocationKind::SymbolSize, RELOC_4_BYTE_UNSIGNED),

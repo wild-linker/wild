@@ -863,6 +863,19 @@ fn get_original_referent<'data, R: RType>(
     rel: &object::Relocation,
     input_file: &crate::section_map::InputFile<'data>,
 ) -> Result<Referent<'data, R>> {
+    if get_r_type::<R>(rel)
+        .opt_relocation_info()
+        .is_some_and(|info| info.kind == RelocationKind::GotBaseRelative)
+    {
+        return Ok(Referent::Named(
+            SymbolName {
+                bytes: b"_GLOBAL_OFFSET_TABLE_",
+                version: None,
+            },
+            rel.addend(),
+        ));
+    }
+
     if let RelocationTarget::Symbol(symbol_index) = rel.target() {
         let symbol = input_file.file.symbol_by_index(symbol_index)?;
 
@@ -2823,6 +2836,7 @@ impl<'data> RelaxationTester<'data> {
     ) -> Result<u64> {
         let mut relative_to = match relocation_info.kind {
             RelocationKind::Relative
+            | RelocationKind::GotBaseRelative
             | RelocationKind::RelativeRiscVLow12
             | RelocationKind::RelativeLoongArchHigh
             | RelocationKind::PltRelative
@@ -3083,6 +3097,7 @@ fn value_kind_for_relocation<A: Arch>(
             }
         }
         RelocationKind::Relative
+        | RelocationKind::GotBaseRelative
         | RelocationKind::RelativeRiscVLow12
         | RelocationKind::RelativeLoongArchHigh
         | RelocationKind::SymRelGotBase => {
@@ -4273,6 +4288,7 @@ impl<'data> GotIndex<'data> {
                 | RelocationKind::AbsoluteSubtraction
                 | RelocationKind::AbsoluteSubtractionWord6
                 | RelocationKind::Relative
+                | RelocationKind::GotBaseRelative
                 | RelocationKind::RelativeRiscVLow12
                 | RelocationKind::RelativeLoongArchHigh
                 | RelocationKind::SymRelGotBase

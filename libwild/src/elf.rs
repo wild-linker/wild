@@ -8906,6 +8906,12 @@ pub(crate) fn relocation_requirements<
     let flags_to_add = &mut classified.flags_to_add;
     let rel_kind = classified.rel_kind;
 
+    // Keep the named symbol live, but the GOT base is local even when the operand is
+    // interposable. No dynamic or copy relocation is needed.
+    if rel_kind == RelocationKind::GotBaseRelative {
+        return Ok(());
+    }
+
     let require_address_sized_relocation = {
         #[inline(always)]
         || -> Result {
