@@ -90,7 +90,6 @@ use itertools::Itertools;
 use linker_utils::elf::RelocationKind;
 use linker_utils::relaxation::RelaxDeltaMap;
 use linker_utils::relaxation::SectionRelaxDeltas;
-use linker_utils::relaxation::opt_input_to_output;
 use object::SectionIndex;
 use rayon::Scope;
 use rayon::iter::IndexedParallelIterator;
@@ -731,7 +730,7 @@ fn resolve_icf_folded_layouts<'data, P: Platform>(
                             .address()
                             .context("ICF leader section missing address")?;
                         let offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
-                        symbols.push((symbol_id, address + opt_input_to_output(deltas, offset)));
+                        symbols.push((symbol_id, relaxed_symbol_address(address, offset, deltas)));
                     }
                 }
             }
@@ -1416,6 +1415,18 @@ pub(crate) enum ObjectSymbolValue {
     UnloadedSection(object::SectionIndex),
 }
 
+/// A symbol inside removed alignment padding moves back by the full deletion,
+/// just as in GNU ld and LLD. Its section-relative offset can therefore be
+/// negative. Apply the adjustment to the address, not to a byte index.
+pub(crate) fn relaxed_symbol_address(
+    section_address: u64,
+    input_offset: u64,
+    deltas: Option<&SectionRelaxDeltas>,
+) -> u64 {
+    let deleted = deltas.map_or(0, |d| d.deleted_before(input_offset));
+    (section_address + input_offset).wrapping_sub(deleted)
+}
+
 pub(crate) fn object_symbol_value<'data, P: Platform>(
     object: &P::File<'data>,
     symbol: &P::SymtabEntry,
@@ -1428,8 +1439,11 @@ pub(crate) fn object_symbol_value<'data, P: Platform>(
             return Ok(ObjectSymbolValue::UnloadedSection(section_index));
         };
         let offset = object.symbol_offset_in_section(symbol, section_index)?;
-        let offset = opt_input_to_output(relax_deltas.get(section_index.0), offset);
-        Ok(ObjectSymbolValue::Value(address + offset))
+        Ok(ObjectSymbolValue::Value(relaxed_symbol_address(
+            address,
+            offset,
+            relax_deltas.get(section_index.0),
+        )))
     } else if let Some(common) = symbol.as_common() {
         Ok(ObjectSymbolValue::Common(common))
     } else {
@@ -6450,21 +6464,22 @@ fn compute_section_and_symbol_addresses<'data, P: Platform>(
     (section_positions, SymbolOutputInfos { addresses })
 }
 
-/// Returns the position of the section that contains the code of a symbol, if it has one, and the
-/// output offset of the symbol in that section.
+/// Returns the symbol's address, or its part-relative offset during early layout.
 fn symbol_output_position<'data, P: Platform>(
     group_states: &[GroupState<'data, P>],
     obj: &ObjectLayoutState<'data, P>,
     symbol: &P::SymtabEntry,
     section_index: object::SectionIndex,
     section_positions: &InputSectionPositions,
-) -> Result<(Option<InputSectionPosition>, u64)> {
+) -> Result<Option<InputSectionPosition>> {
     let input_offset = obj.object.symbol_offset_in_section(symbol, section_index)?;
     let (obj, section_index) = section_after_folding(group_states, obj, section_index);
     let position = section_positions[obj.file_id.group()][obj.file_id.file()][section_index.0];
-    let output_offset =
-        opt_input_to_output(obj.section_relax_deltas.get(section_index.0), input_offset);
-    Ok((position, output_offset))
+    let deltas = obj.section_relax_deltas.get(section_index.0);
+    Ok(position.map(|section| InputSectionPosition {
+        address: relaxed_symbol_address(section.address, input_offset, deltas),
+        ..section
+    }))
 }
 
 fn canonical_symbol_output_address<'data, P: Platform>(
@@ -6477,9 +6492,9 @@ fn canonical_symbol_output_address<'data, P: Platform>(
     let sym = obj.object.symbol(local).ok()?;
     match obj.object.symbol_section(sym, local) {
         Ok(Some(section)) => {
-            let (position, output_offset) =
-                symbol_output_position(group_states, obj, sym, section, section_positions).ok()?;
-            Some(position?.address + output_offset)
+            symbol_output_position(group_states, obj, sym, section, section_positions)
+                .ok()?
+                .map(|position| position.address)
         }
         Ok(None) if sym.is_absolute() => Some(sym.value()),
         _ => None,
@@ -6654,10 +6669,9 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
         );
     };
 
-    let (section_position, output_offset) =
-        symbol_output_position(group_states, obj, symbol, section_index, section_positions)?;
-
-    let Some(section_position) = section_position else {
+    let Some(position) =
+        symbol_output_position(group_states, obj, symbol, section_index, section_positions)?
+    else {
         if matches!(
             obj.sections.get(section_index.0),
             Some(SectionSlot::Sorted(_))
@@ -6674,8 +6688,8 @@ pub(crate) fn resolve_early_object_symbol<'data, P: Platform>(
     };
 
     Ok(SymbolValue::PartRelative {
-        part_id: section_position.part_id,
-        offset: section_position.address + output_offset,
+        part_id: position.part_id,
+        offset: position.address,
     })
 }
 

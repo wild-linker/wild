@@ -180,7 +180,8 @@ fn evaluate_symbol_value<P: Platform>(
                     String::from_utf8_lossy(name)
                 );
             };
-            let address = part_address + offset;
+            // A symbol in removed padding can precede the start of the part.
+            let address = part_address.wrapping_add(*offset);
             let symbol_section =
                 output_sections.primary_output_section(part_id.output_section_id::<P>());
             evaluate_section_address(symbol_section, address, section_layouts, name)
