@@ -464,7 +464,6 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
                     MemoryRegion {
                         origin: evaluate_const(&region.origin)?,
                         length: evaluate_const(&region.length)?,
-                        used: 0,
                     },
                 )
                 .map_err(|_| {
@@ -493,7 +492,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
         &program_segments,
         &output_order,
         symbol_db,
-        &mut memory_regions,
+        &memory_regions,
         sizeof_headers,
     )?;
 
@@ -510,7 +509,7 @@ fn compute_address_layout<'data, P: Platform, A: Arch<Platform = P>>(
             &output_order,
             symbol_db,
             per_symbol_flags,
-            &mut memory_regions,
+            &memory_regions,
             sizeof_headers,
         )?;
     }
@@ -2261,7 +2260,6 @@ impl<P: Platform> WorkItem<P> {
 pub(crate) struct MemoryRegion {
     pub(crate) origin: u64,
     pub(crate) length: u64,
-    pub(crate) used: u64,
 }
 
 impl<'data, P: Platform> Layout<'data, P> {
@@ -6897,7 +6895,7 @@ fn perform_iterative_relaxation<'data, A: Arch>(
     output_order: &OutputOrder<'data>,
     symbol_db: &SymbolDb<'data, A::Platform>,
     per_symbol_flags: &PerSymbolFlags,
-    memory_regions: &mut HashMap<&[u8], MemoryRegion>,
+    memory_regions: &HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
 ) -> Result {
     verbose_timing_phase!("Iterative relaxation");
@@ -6978,14 +6976,9 @@ fn compute_layout_sections<'data, P: Platform>(
     program_segments: &ProgramSegments<P::ProgramSegmentDef>,
     output_order: &OutputOrder<'data>,
     symbol_db: &SymbolDb<'data, P>,
-    memory_regions: &mut HashMap<&[u8], MemoryRegion>,
+    memory_regions: &HashMap<&[u8], MemoryRegion>,
     sizeof_headers: u64,
 ) -> Result<ComputedSectionLayouts> {
-    // Relaxation can cause us to be called multiple times, so discard usage from any previous pass.
-    for region in memory_regions.values_mut() {
-        region.used = 0;
-    }
-
     let args = symbol_db.args;
     let segment_alignments = compute_segment_alignments::<P>(
         sizes,
@@ -7131,6 +7124,8 @@ fn compute_layout_sections<'data, P: Platform>(
     // set until we reach the first section that will actually be part of that segment.
     let mut current_load_segment_unaligned_file_offset: Option<usize> = None;
     let mut current_region: Option<&'data [u8]> = None;
+    // How many bytes of each memory region the sections laid out so far take up.
+    let mut used_by_region: HashMap<&'data [u8], u64> = HashMap::new();
 
     for event in output_order {
         match event {
@@ -7278,6 +7273,10 @@ fn compute_layout_sections<'data, P: Platform>(
                         })
                     })
                     .transpose()?;
+                let region_used = section_info
+                    .region_name
+                    .and_then(|region_name| used_by_region.get(region_name).copied())
+                    .unwrap_or(0);
                 if let Some(offset) = section_offset {
                     let is_top_level = section_info
                         .location_info
@@ -7285,7 +7284,7 @@ fn compute_layout_sections<'data, P: Platform>(
                         .is_some_and(|info| info.is_top_level);
                     if let Some(region) = region {
                         let min_addr = if is_top_level {
-                            region.origin + region.used
+                            region.origin + region_used
                         } else {
                             mem_offset
                         };
@@ -7327,7 +7326,7 @@ fn compute_layout_sections<'data, P: Platform>(
                     }
                     mem_offset = offset;
                 } else if let Some(region) = region {
-                    mem_offset = region.origin + region.used;
+                    mem_offset = region.origin + region_used;
                 }
                 if is_alloc
                     && !section_id.is_header::<P>()
@@ -7506,7 +7505,7 @@ fn compute_layout_sections<'data, P: Platform>(
                 }
 
                 if let Some(region_name) = section_info.region_name
-                    && let Some(region) = memory_regions.get_mut(region_name)
+                    && let Some(region) = region
                 {
                     let max_offset = region.origin + region.length;
                     if mem_offset > max_offset {
@@ -7516,7 +7515,7 @@ fn compute_layout_sections<'data, P: Platform>(
                             mem_offset - max_offset
                         )
                     }
-                    region.used = mem_offset - region.origin;
+                    used_by_region.insert(region_name, mem_offset - region.origin);
                 }
 
                 if custom_layout_without_phdrs && !section_id.is_header::<P>() && is_alloc {
@@ -8031,7 +8030,7 @@ fn test_no_disallowed_overlaps() {
         &program_segments,
         &output_order,
         &symbol_db,
-        &mut HashMap::new(),
+        &HashMap::new(),
         0,
     )
     .unwrap();
