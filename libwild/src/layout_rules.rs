@@ -23,6 +23,7 @@ use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionLocationInfo;
 use crate::output_section_id::SectionName;
+use crate::parsing::InsertSections;
 use crate::parsing::InternalSymDefInfo;
 use crate::parsing::ProcessedLinkerScript;
 use crate::parsing::Redirect;
@@ -65,6 +66,8 @@ impl<'data> LayoutRules<'data> {
 #[derive(Default)]
 pub(crate) struct LayoutRulesBuilder<'data> {
     rules: Vec<SectionRule<'data>>,
+    pub(crate) has_section_table: bool,
+    pub(crate) has_insert: bool,
     num_location_counters: usize,
 }
 
@@ -338,13 +341,13 @@ impl<'data> LayoutRulesBuilder<'data> {
         input: &InputLinkerScript<'data>,
         output_sections: &mut OutputSections<'data, P>,
         args: &P::Args,
-        has_section_table: &mut bool,
     ) -> Result<ProcessedLinkerScript<'data, P>> {
         let mut symbol_defs = Vec::new();
         let mut memory_regions = Vec::new();
         let mut program_headers = Vec::new();
         let mut location_counters = Vec::new();
         let mut ordered_sections = Vec::new();
+        let mut insert_sections = Vec::new();
 
         let mut current_section_id = None;
         let mut loc = SymbolLoc::FirstSection;
@@ -376,9 +379,16 @@ impl<'data> LayoutRulesBuilder<'data> {
                 });
                 symbol_defs.push(crate::parsing::InternalSymDefInfo::new(placement, b""));
             } else if let linker_script::Command::Sections(sections) = cmd {
-                *has_section_table = true;
+                self.has_section_table |= sections.insert.is_none();
+                self.has_insert |= sections.insert.is_some();
+                let mut block_sections = Vec::new();
                 let mut section_start_lc_idx = last_lc_idx;
                 for sec_cmd in &sections.commands {
+                    if sections.insert.is_some() && !matches!(sec_cmd, SectionCommand::Section(_)) {
+                        crate::bail!(
+                            "Only output section definitions are supported in INSERT blocks"
+                        );
+                    }
                     match sec_cmd {
                         SectionCommand::Section(sec) => {
                             if sec.output_section_name == b"/DISCARD/" {
@@ -457,7 +467,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                 sec.attributes.as_ref(),
                                 true,
                             );
-                            ordered_sections.push(primary_section_id);
+                            block_sections.push(primary_section_id);
                             current_section_id = Some(primary_section_id);
                             loc = SymbolLoc::SectionEnd(primary_section_id);
 
@@ -554,6 +564,11 @@ impl<'data> LayoutRulesBuilder<'data> {
                                         );
                                     }
                                     ContentsCommand::SetLocation(location) => {
+                                        if sections.insert.is_some() {
+                                            crate::bail!(
+                                                "Changing the location counter in INSERT sections is not yet supported"
+                                            );
+                                        }
                                         location_counters.push(LocationCounter::Relative(
                                             location.address.clone(),
                                             last_symbol_loc,
@@ -636,6 +651,17 @@ impl<'data> LayoutRulesBuilder<'data> {
                         }
                     }
                 }
+                // /DISCARD/ still requires a target, even though it has no output ID.
+                if let Some(directive) = sections.insert {
+                    if !sections.commands.is_empty() {
+                        insert_sections.push(InsertSections {
+                            directive,
+                            sections: block_sections,
+                        });
+                    }
+                } else {
+                    ordered_sections.extend(block_sections);
+                }
             } else if let linker_script::Command::Assert(assert_cmd) = cmd {
                 let placement = SymbolPlacement::Redirect(Redirect {
                     kind: RedirectKind::Script,
@@ -685,17 +711,23 @@ impl<'data> LayoutRulesBuilder<'data> {
             program_headers,
             location_counters,
             ordered_sections,
+            insert_sections,
         })
     }
 
     pub(crate) fn build<P: Platform>(mut self, args: &P::Args) -> LayoutRules<'data> {
-        let has_linker_script = !self.rules.is_empty();
-        let section_rules = if has_linker_script {
+        let has_linker_script = self.has_section_table && !self.rules.is_empty();
+        if has_linker_script {
             P::linker_script_rules_pre_build(&mut self);
-            SectionRules::from_rules(&self.rules)
+        } else if self.rules.is_empty() {
+            self.rules = P::default_layout_rules(args);
         } else {
-            SectionRules::from_rules(&P::default_layout_rules(args))
-        };
+            // Explicit INSERT matchers take precedence over default rules, except
+            // linker-replaced sections (.note.gnu.build-id, .gdb_index).
+            let insert_rules = std::mem::take(&mut self.rules);
+            self.rules = P::default_layout_rules_with_overrides(args, insert_rules);
+        }
+        let section_rules = SectionRules::from_rules(&self.rules);
 
         LayoutRules {
             section_rules,
@@ -1066,4 +1098,73 @@ fn test_glob_section_character_class() {
     assert!(escape_rule.matches(b"foo*bar", None));
     assert!(!escape_rule.matches(b"fooxbar", None));
     assert!(!escape_rule.matches(b"foobar", None));
+}
+
+#[test]
+fn test_insert_validation_errors() {
+    use crate::elf::Elf64;
+
+    fn run(script_text: &str, relocatable: bool) -> Result<usize> {
+        let mut args = crate::args::elf::ElfArgs::new().unwrap();
+        args.should_output_partial_object = relocatable;
+        let bytes = script_text.as_bytes();
+        let script =
+            crate::linker_script::LinkerScript::parse(bytes, std::path::Path::new("test.ld"))?;
+        let input = crate::input_data::InputLinkerScript {
+            script,
+            input_file: crate::input_data::InputFileRef::for_testing(),
+            script_bytes: bytes,
+        };
+        let mut output_sections = OutputSections::<Elf64>::for_testing();
+        let mut layout_rules_builder = LayoutRulesBuilder::default();
+        let (processed, _) = crate::parsing::process_linker_scripts::<Elf64>(
+            &[input],
+            &mut output_sections,
+            &mut layout_rules_builder,
+            &args,
+        )?;
+        Ok(processed[0].insert_sections.len())
+    }
+
+    let cases = [
+        (
+            "SECTIONS { .a : { *(.a) } } INSERT AFTER .data;",
+            true,
+            "relocatable links (-r)",
+        ),
+        (
+            "PHDRS { text PT_LOAD; } SECTIONS { .a : { *(.a) } } INSERT AFTER .data;",
+            false,
+            "Combining INSERT with custom SECTIONS or PHDRS",
+        ),
+        (
+            "SECTIONS { .text : { *(.text) } } SECTIONS { .a : { *(.a) } } INSERT AFTER .data;",
+            false,
+            "Combining INSERT with custom SECTIONS or PHDRS",
+        ),
+        (
+            "SECTIONS { foo = 1; } INSERT AFTER .data;",
+            false,
+            "Only output section definitions are supported in INSERT blocks",
+        ),
+        (
+            "SECTIONS { .a : { . += 16; *(.a) } } INSERT AFTER .data;",
+            false,
+            "Changing the location counter in INSERT sections",
+        ),
+    ];
+
+    for (script, relocatable, expected) in cases {
+        let err = run(script, relocatable).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains(expected),
+            "expected {expected:?} in error: {msg}"
+        );
+    }
+
+    assert_eq!(
+        run("SECTIONS { } INSERT AFTER .missing;", false).unwrap(),
+        0
+    );
 }

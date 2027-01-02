@@ -28,7 +28,7 @@ end lists the features required to link the Linux kernel.
 | `STARTUP(filename)` | ❌ | |
 | `TARGET(bfdname)` | ❌ | |
 | `NOCROSSREFS(sections...)` | ❌ | |
-| `INSERT [AFTER\|BEFORE] section` | ❌ | |
+| `INSERT [AFTER\|BEFORE] section` | 🧪 | ELF final links using the default layout; mixed `SECTIONS`, `PHDRS`, and `-r` are not yet supported |
 | Top-level symbol assignment (`sym = expr`) | ✅ | |
 | Compound assignment operators (`+=`, `-=`, etc.) | ✅ | |
 | `PHDRS` command for explicit program header definition | 🧪 | The `AT` attribute is not yet supported |

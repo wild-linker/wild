@@ -2999,6 +2999,7 @@ fn compute_total_section_part_sizes<'data, P: Platform>(
         linker_scripts,
         location_counters,
         &keep_sections,
+        resources.symbol_db.args,
     )?;
 
     let partial_link = prelude.apply_late_size_adjustments(
@@ -7217,6 +7218,10 @@ fn compute_layout_sections<'data, P: Platform>(
             }
             OrderEvent::SegmentStart(segment_id) => {
                 if program_segments.is_load_segment(segment_id) {
+                    if let Some((mem, lma)) = tls_memsave.take() {
+                        mem_offset = mem;
+                        lma_offset = lma;
+                    }
                     let segment_alignment = segment_alignments
                         .get(&segment_id)
                         .copied()
@@ -7250,6 +7255,13 @@ fn compute_layout_sections<'data, P: Platform>(
                 }
             }
             OrderEvent::SegmentEnd(segment_id) => {
+                // Restore the load address before aligning a LOAD that follows .tbss.
+                if program_segments.is_tls_segment(segment_id)
+                    && let Some((mem, lma)) = tls_memsave.take()
+                {
+                    mem_offset = mem;
+                    lma_offset = lma;
+                }
                 if program_segments.is_load_segment(segment_id) {
                     current_load_segment_alignment = None;
                     current_load_segment_delta = None;
@@ -7447,9 +7459,13 @@ fn compute_layout_sections<'data, P: Platform>(
                         part_id.alignment(output_sections).min(max_alignment)
                     };
                     let mem_size = if Some(section_id) == P::RELRO_PADDING_SECTION_ID {
-                        let page_alignment = args.loadable_segment_alignment();
-                        let aligned_offset = page_alignment.align_up(mem_offset);
-                        aligned_offset - mem_offset
+                        if output_sections.will_emit_section(section_id) {
+                            let page_alignment = args.loadable_segment_alignment();
+                            let aligned_offset = page_alignment.align_up(mem_offset);
+                            aligned_offset - mem_offset
+                        } else {
+                            0
+                        }
                     } else {
                         part_size
                     };
@@ -8012,6 +8028,10 @@ fn test_no_disallowed_overlaps() {
 
     let output_kind =
         crate::output_kind::OutputKind::StaticExecutable(crate::args::RelocationModel::Fixed);
+    let mut args = crate::args::elf::ElfArgs::default();
+    if args.architecture() == crate::arch::Architecture::Unsupported {
+        args.set_architecture(crate::arch::Architecture::X86_64);
+    }
     let mut output_sections = OutputSections::<Elf64>::with_base_address(0x1000, output_kind);
     let (output_order, program_segments) = output_sections
         .output_order(
@@ -8019,12 +8039,9 @@ fn test_no_disallowed_overlaps() {
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),
+            &args,
         )
         .unwrap();
-    let mut args = crate::args::elf::ElfArgs::default();
-    if args.architecture() == crate::arch::Architecture::Unsupported {
-        args.set_architecture(crate::arch::Architecture::X86_64);
-    }
 
     let sections_to_output: hashbrown::HashSet<OutputSectionId> = output_order
         .into_iter()

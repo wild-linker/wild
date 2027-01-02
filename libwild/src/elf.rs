@@ -1073,6 +1073,9 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         if layout.segment_layouts.tls_layout.is_some() {
             validate_tls_layout(layout)?;
         }
+        if !layout.output_order.has_custom_phdrs() {
+            validate_relro_layout(layout)?;
+        }
         check_segment_permissions(layout)
     }
 
@@ -2860,6 +2863,13 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
     }
 
     fn default_layout_rules(args: &Self::Args) -> Vec<SectionRule<'static>> {
+        Self::default_layout_rules_with_overrides(args, Vec::new())
+    }
+
+    fn default_layout_rules_with_overrides<'data>(
+        args: &Self::Args,
+        overrides: Vec<SectionRule<'data>>,
+    ) -> Vec<SectionRule<'data>> {
         let sframe_outcome = if args.discard_sframe {
             SectionRuleOutcome::Discard
         } else {
@@ -2870,12 +2880,14 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
 
         let mut rules = Vec::with_capacity(
             LINKER_REPLACED_SECTION_RULES.len()
+                + overrides.len()
                 + DEFAULT_SECTION_PLACEMENT_RULES.len()
                 + LINKER_MANAGED_SECTION_RULES.len()
                 + 1,
         );
 
         rules.extend(LINKER_REPLACED_SECTION_RULES.iter().cloned());
+        rules.extend(overrides);
 
         // Like GNU ld's default linker script, keep the C runtime's .ctors/.dtors marker words
         // (the -1 and 0 that start and end the lists) out of .init_array/.fini_array, where they'd
@@ -3065,71 +3077,144 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
             false,
             location_counters,
         );
-
-        builder.add_section(crate::output_section_id::FILE_HEADER);
-        builder.add_section(output_section_id::PROGRAM_HEADERS);
-        builder.add_section(output_section_id::NOTE_GNU_PROPERTY);
-        builder.add_section(output_section_id::NOTE_GNU_BUILD_ID);
-        builder.add_section(output_section_id::INTERP);
-        builder.add_section(output_section_id::NOTE_ABI_TAG);
-        builder.add_section(output_section_id::HASH);
-        builder.add_section(output_section_id::GNU_HASH);
-        builder.add_section(output_section_id::DYNSYM);
-        builder.add_section(output_section_id::DYNSTR);
-        builder.add_section(output_section_id::GNU_VERSION);
-        builder.add_section(output_section_id::GNU_VERSION_D);
-        builder.add_section(output_section_id::GNU_VERSION_R);
-        builder.add_section(output_section_id::RELA_DYN_RELATIVE);
-        builder.add_section(output_section_id::REL_DYN_RELATIVE);
-        builder.add_section(output_section_id::RELR_DYN);
-        builder.add_section(output_section_id::RELA_PLT);
-        builder.add_section(output_section_id::REL_PLT);
-        builder.add_section(output_section_id::RODATA);
-        builder.add_section(output_section_id::EH_FRAME_HDR);
-        builder.add_section(output_section_id::EH_FRAME);
-        builder.add_section(output_section_id::SFRAME);
-        builder.add_section(output_section_id::GCC_EXCEPT_TABLE);
-        builder.add_sections(&custom.ro);
-
-        builder.add_section(output_section_id::PLT_GOT);
-        builder.add_section(output_section_id::INIT);
-        builder.add_section(output_section_id::FINI);
-        builder.add_sections(&custom.exec);
-        // We want ThunkConfig::primary_function_part_id to be more or less last, since we only
-        // support generating thunks before the primary_function_part, not after.
-        builder.add_section(output_section_id::TEXT);
-
-        builder.add_section(output_section_id::TDATA);
-        builder.add_sections(&custom.tdata);
-        builder.add_section(output_section_id::TBSS);
-        builder.add_sections(&custom.tbss);
-        builder.add_section(output_section_id::INIT_ARRAY);
-        builder.add_section(output_section_id::FINI_ARRAY);
-        builder.add_section(output_section_id::PREINIT_ARRAY);
-        builder.add_section(output_section_id::DATA_REL_RO);
-        builder.add_section(output_section_id::DYNAMIC);
-        builder.add_section(output_section_id::GOT);
-        builder.add_section(output_section_id::TOC);
-        builder.add_section(output_section_id::RELRO_PADDING);
-        builder.add_section(output_section_id::DATA);
-        builder.add_sections(&custom.data);
-        builder.add_section(output_section_id::SDATA);
-        builder.add_section(output_section_id::SBSS);
-        builder.add_section(output_section_id::BSS);
-        builder.add_sections(&custom.bss);
-
-        builder.add_sections(&custom.nonalloc);
-        builder.add_section(output_section_id::GDB_INDEX);
-        builder.add_section(output_section_id::COMMENT);
-        builder.add_section(output_section_id::RISCV_ATTRIBUTES);
-        builder.add_section(output_section_id::SHSTRTAB);
-        builder.add_section(output_section_id::SYMTAB_LOCAL);
-        builder.add_section(output_section_id::SYMTAB_SHNDX_LOCAL);
-        builder.add_section(output_section_id::STRTAB);
-        builder.add_section(output_section_id::PARTIAL_LINKING_SINGLETONS);
-        builder.add_section(output_section_id::SECTION_HEADERS);
-
+        for id in default_output_order(custom) {
+            builder.add_section(id);
+        }
         builder.build()
+    }
+
+    fn build_output_order_with_inserts<'data>(
+        custom: &CustomSectionIds,
+        output_kind: OutputKind,
+        output_sections: &OutputSections<'data, Self>,
+        secondary: &OutputSectionMap<Vec<OutputSectionId>>,
+        location_counters: &[crate::layout_rules::LocationCounter<'data>],
+        linker_scripts: &[&SequencedLinkerScript<'data, Self>],
+        keep_sections: &OutputSectionMap<bool>,
+        args: &Self::Args,
+    ) -> Result<(OutputOrder<'data>, ProgramSegments<Self::ProgramSegmentDef>)> {
+        let mut order: Vec<_> = default_output_order(custom).collect();
+        let mut moved = Vec::new();
+        let mut inserted_sections = HashSet::default();
+        let arch = args.architecture();
+        for ins in linker_scripts
+            .iter()
+            .flat_map(|s| &s.parsed.insert_sections)
+        {
+            // As in LLD, look up the first match in the current order. An
+            // earlier INSERT may have moved another section with the same name.
+            for &section in &ins.sections {
+                let name = output_sections.name(section);
+                if let Some(pos) = order
+                    .iter()
+                    .position(|&id| output_sections.name(id) == name)
+                {
+                    let id = order.remove(pos);
+                    inserted_sections.insert(id);
+                    moved.push(id);
+                }
+            }
+            let target = SectionName(ins.directive.section);
+            let pos = order
+                .iter()
+                .position(|&id| {
+                    output_sections.name(id) == Some(target)
+                        && (is_synthetic_insert_target(id, arch)
+                            || *keep_sections.get(id)
+                            || output_sections
+                                .output_info(id)
+                                .location_info
+                                .as_ref()
+                                .is_some_and(|l| l.from_script))
+                })
+                .with_context(|| format!("INSERT target section `{target}` not found"))?;
+            let index =
+                pos + usize::from(ins.directive.position == linker_script::InsertPosition::After);
+            order.splice(index..index, moved.drain(..));
+        }
+
+        // Keep synthetic RELRO_PADDING attached to the end of the last kept
+        // real RELRO section so `INSERT AFTER .got` does not orphan it into a
+        // second PT_GNU_RELRO segment.
+        let relro_def = ProgramSegmentDef {
+            segment_type: pt::GNU_RELRO,
+            segment_flags: pf::READABLE,
+        };
+        let is_real_relro = |id: OutputSectionId| {
+            id != output_section_id::RELRO_PADDING
+                && *keep_sections.get(id)
+                && !output_sections
+                    .output_info(id)
+                    .section_attributes
+                    .occupies_only_tls_address_space()
+                && output_sections.should_include_in_segment(id, relro_def)
+        };
+        if args.relro
+            && order.iter().copied().any(is_real_relro)
+            && let Some(pad_pos) = order
+                .iter()
+                .position(|&id| id == output_section_id::RELRO_PADDING)
+        {
+            let pad = order.remove(pad_pos);
+            let mut insert_pos = order
+                .iter()
+                .copied()
+                .rposition(is_real_relro)
+                .expect("checked above")
+                + 1;
+            // Move past trailing TLS-only sections in RELRO (e.g. .tbss) so
+            // RELRO_PADDING is placed after them instead of splitting PT_TLS.
+            for (idx, &id) in order.iter().enumerate().skip(insert_pos) {
+                let attrs = output_sections.output_info(id).section_attributes;
+                if !*keep_sections.get(id) || !attrs.is_alloc() {
+                    continue;
+                }
+                if attrs.occupies_only_tls_address_space() {
+                    insert_pos = idx + 1;
+                } else {
+                    break;
+                }
+            }
+            order.insert(insert_pos, pad);
+        }
+
+        let segment_defs: Vec<_> = Self::program_segment_defs()
+            .iter()
+            .copied()
+            .filter(|def| args.relro || def.segment_type != pt::GNU_RELRO)
+            .collect();
+        let mut builder = OutputOrderBuilder::<Self>::new(
+            segment_defs,
+            output_kind,
+            output_sections,
+            secondary,
+            false,
+            location_counters,
+        );
+        for id in order {
+            let attrs = output_sections.output_info(id).section_attributes;
+            let kept = *keep_sections.get(id);
+            let is_custom_or_moved = id.is_custom::<Self>() || inserted_sections.contains(&id);
+            let unmapped_nonalloc = is_custom_or_moved
+                && !attrs.is_alloc()
+                && id != output_section_id::RISCV_ATTRIBUTES;
+
+            if (!id.is_header::<Self>() && !kept) || unmapped_nonalloc {
+                builder.add_unmapped_section(id);
+                continue;
+            }
+
+            let is_load_section =
+                kept && attrs.is_alloc() && !attrs.occupies_only_tls_address_space();
+            if is_load_section && !attrs.is_no_bits() {
+                builder.end_nobits_load_segments_for(id);
+            }
+            builder.add_section(id);
+            if is_load_section && attrs.is_no_bits() {
+                builder.mark_load_segments_nobits();
+            }
+        }
+        Ok(builder.build())
     }
 
     fn build_output_order_with_phdrs_table<'data>(
@@ -3887,24 +3972,172 @@ impl<C: ElfClass> platform::Platform for Elf<C> {
         output_sections: &mut OutputSections<'data, Self>,
         must_keep_sections: &OutputSectionMap<bool>,
     ) {
-        let mut current_flags = shf::ALLOC;
+        let mut effective_flags = OutputSectionMap::from_values(
+            output_sections
+                .section_infos
+                .iter()
+                .map(|(_, info)| info.section_attributes.flags)
+                .collect(),
+        );
 
-        for script in linker_scripts {
-            for &section_id in &script.parsed.ordered_sections {
-                let info = output_sections.section_infos.get_mut(section_id);
-                if !section_id.is_custom::<Self>() || info.section_attributes.has_input_sections {
-                    current_flags = info.section_attributes.flags;
-                } else if *must_keep_sections.get(section_id) {
-                    let avoid_propagation = info.section_attributes.overrides.avoid_propagation;
-                    let allowed_flags = (shf::ALLOC | shf::WRITE).without(avoid_propagation);
-                    info.section_attributes.flags = current_flags & allowed_flags;
-                    if info.section_attributes.ty == sht::NULL {
-                        info.section_attributes.ty = sht::PROGBITS;
+        let propagate = |output_sections: &mut OutputSections<'data, Self>,
+                         effective_flags: &mut OutputSectionMap<SectionFlags>,
+                         ids: &[OutputSectionId],
+                         mut flags: SectionFlags,
+                         changed: &mut bool| {
+            for &id in ids {
+                let attrs = &mut output_sections.section_infos.get_mut(id).section_attributes;
+                if !id.is_custom::<Self>() || attrs.has_input_sections {
+                    flags = attrs.flags;
+                } else {
+                    let new_flags = flags
+                        & (shf::ALLOC | shf::WRITE).without(attrs.overrides.avoid_propagation);
+                    if *effective_flags.get(id) != new_flags {
+                        *effective_flags.get_mut(id) = new_flags;
+                        *changed = true;
+                    }
+                    if *must_keep_sections.get(id) {
+                        attrs.flags = new_flags;
+                        if attrs.ty == sht::NULL {
+                            attrs.ty = sht::PROGBITS;
+                        }
                     }
                 }
             }
+            flags
+        };
+
+        let mut flags = shf::ALLOC;
+        let mut ignored = false;
+        for script in linker_scripts {
+            flags = propagate(
+                output_sections,
+                &mut effective_flags,
+                &script.parsed.ordered_sections,
+                flags,
+                &mut ignored,
+            );
+        }
+
+        // Propagate empty INSERT section flags to a fixpoint so forward-chained
+        // empty targets (even unkept ones) inherit their resolved anchor's flags.
+        let total_inserts: usize = linker_scripts
+            .iter()
+            .map(|s| s.parsed.insert_sections.len())
+            .sum();
+        for _ in 0..=total_inserts {
+            let mut changed = false;
+            for insert in linker_scripts
+                .iter()
+                .flat_map(|s| &s.parsed.insert_sections)
+            {
+                let target = SectionName(insert.directive.section);
+                if let Some(target_id) = output_sections.section_id_by_name(target) {
+                    let target_flags = *effective_flags.get(target_id);
+                    propagate(
+                        output_sections,
+                        &mut effective_flags,
+                        &insert.sections,
+                        target_flags,
+                        &mut changed,
+                    );
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
+}
+
+// Some synthetic sections are valid anchors before they acquire any content.
+fn is_synthetic_insert_target(id: OutputSectionId, arch: Architecture) -> bool {
+    match id {
+        output_section_id::BSS | output_section_id::GOT | output_section_id::EH_FRAME => true,
+        output_section_id::REL_PLT | output_section_id::REL_DYN_RELATIVE => {
+            arch == Architecture::I386
+        }
+        output_section_id::RELA_PLT | output_section_id::RELA_DYN_RELATIVE => {
+            arch != Architecture::I386
+        }
+        _ => false,
+    }
+}
+
+fn default_output_order(custom: &CustomSectionIds) -> impl Iterator<Item = OutputSectionId> + '_ {
+    [
+        &[
+            crate::output_section_id::FILE_HEADER,
+            output_section_id::PROGRAM_HEADERS,
+            output_section_id::NOTE_GNU_PROPERTY,
+            output_section_id::NOTE_GNU_BUILD_ID,
+            output_section_id::INTERP,
+            output_section_id::NOTE_ABI_TAG,
+            output_section_id::HASH,
+            output_section_id::GNU_HASH,
+            output_section_id::DYNSYM,
+            output_section_id::DYNSTR,
+            output_section_id::GNU_VERSION,
+            output_section_id::GNU_VERSION_D,
+            output_section_id::GNU_VERSION_R,
+            output_section_id::RELA_DYN_RELATIVE,
+            output_section_id::REL_DYN_RELATIVE,
+            output_section_id::RELR_DYN,
+            output_section_id::RELA_PLT,
+            output_section_id::REL_PLT,
+            output_section_id::RODATA,
+            output_section_id::EH_FRAME_HDR,
+            output_section_id::EH_FRAME,
+            output_section_id::SFRAME,
+            output_section_id::GCC_EXCEPT_TABLE,
+        ][..],
+        &custom.ro,
+        &[
+            output_section_id::PLT_GOT,
+            output_section_id::INIT,
+            output_section_id::FINI,
+        ][..],
+        &custom.exec,
+        // We want ThunkConfig::primary_function_part_id to be more or less last, since we only
+        // support generating thunks before the primary_function_part, not after.
+        &[output_section_id::TEXT, output_section_id::TDATA],
+        &custom.tdata,
+        &[output_section_id::TBSS],
+        &custom.tbss,
+        &[
+            output_section_id::INIT_ARRAY,
+            output_section_id::FINI_ARRAY,
+            output_section_id::PREINIT_ARRAY,
+            output_section_id::DATA_REL_RO,
+            output_section_id::DYNAMIC,
+            output_section_id::GOT,
+            output_section_id::TOC,
+            output_section_id::RELRO_PADDING,
+            output_section_id::DATA,
+        ][..],
+        &custom.data,
+        &[
+            output_section_id::SDATA,
+            output_section_id::SBSS,
+            output_section_id::BSS,
+        ],
+        &custom.bss,
+        &custom.nonalloc,
+        &[
+            output_section_id::GDB_INDEX,
+            output_section_id::COMMENT,
+            output_section_id::RISCV_ATTRIBUTES,
+            output_section_id::SHSTRTAB,
+            output_section_id::SYMTAB_LOCAL,
+            output_section_id::SYMTAB_SHNDX_LOCAL,
+            output_section_id::STRTAB,
+            output_section_id::PARTIAL_LINKING_SINGLETONS,
+            output_section_id::SECTION_HEADERS,
+        ][..],
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
 }
 
 fn validate_tls_layout<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {
@@ -3918,6 +4151,21 @@ fn validate_tls_layout<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {
         .count();
     if tls_segments > 1 {
         bail!("Multiple PT_TLS segments are not supported");
+    }
+    Ok(())
+}
+
+fn validate_relro_layout<C: ElfClass>(layout: &layout::Layout<Elf<C>>) -> Result {
+    let relro_segments = layout
+        .segment_layouts
+        .segments
+        .iter()
+        .filter(|segment| {
+            layout.program_segments.segment_def(segment.id).segment_type == pt::GNU_RELRO
+        })
+        .count();
+    if relro_segments > 1 {
+        bail!("Multiple PT_GNU_RELRO segments are not supported");
     }
     Ok(())
 }

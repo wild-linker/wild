@@ -337,6 +337,7 @@ fn test_merge_parts() {
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),
+            &crate::args::elf::ElfArgs::default(),
         )
         .unwrap();
 
@@ -452,6 +453,7 @@ fn test_output_order_map_consistent() {
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),
+            &crate::args::elf::ElfArgs::default(),
         )
         .unwrap();
     let mut part_map = output_sections.new_part_map::<u32>();
@@ -520,6 +522,7 @@ fn test_output_order_map() {
             &[],
             &[],
             &output_sections.new_section_map_with(|| true),
+            &crate::args::elf::ElfArgs::default(),
         )
         .unwrap();
     let mut part_map = output_sections.new_part_map::<u32>();
