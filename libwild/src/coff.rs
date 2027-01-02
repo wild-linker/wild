@@ -547,7 +547,7 @@ impl Platform for Coff {
         let section_part_ids = &symbol_db.section_part_ids;
         let mut finalise_sizes_ext = FinaliseSizesExt::default();
         let mut sections_out = Vec::new();
-        let mut has_import_directory = false;
+
         for group in groups.iter_mut() {
             for file in &mut group.files {
                 if let FileLayoutState::Object(obj) = file {
@@ -561,8 +561,13 @@ impl Platform for Coff {
                                 .section_name(section_index.into())
                                 .unwrap_or_default();
                             let subsection = IdataSubsection::from_section_name(section_name);
-                            has_import_directory |=
-                                subsection == Some(IdataSubsection::ImportDirectoryTable);
+
+                            if subsection == Some(IdataSubsection::ImportDirectoryTable) {
+                                let section_id = part_id.output_section_id::<Self>();
+                                finalise_sizes_ext.null_descriptor_part_id =
+                                    Some(section_id.regular_part_id::<Self>(alignment::MIN));
+                            }
+
                             let sort_priority = subsection.map_or_default(|s| s.subsection_index());
                             let file_name = obj.input.file.filename.file_name();
                             let archive_member_name = obj
@@ -584,20 +589,9 @@ impl Platform for Coff {
                 }
             }
         }
+
         sections_out.sort_by_key(|a| a.0);
         finalise_sizes_ext.idata_sections = sections_out.into_iter().map(|(_, s)| s).collect();
-
-        // If emitting import directory table, we need to null-terminate it.
-        if has_import_directory {
-            let section_id = find_special_secondary(
-                output_sections,
-                output_section_id::IDATA,
-                IdataSubsection::ImportDirectoryTable.subsection_index(),
-            )
-            .unwrap();
-            finalise_sizes_ext.null_descriptor_part_id =
-                Some(section_id.regular_part_id::<Self>(alignment::MIN));
-        }
 
         Ok(finalise_sizes_ext)
     }
