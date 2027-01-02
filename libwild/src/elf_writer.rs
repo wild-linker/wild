@@ -7098,9 +7098,10 @@ fn get_symbol_attributes<C: ElfClass>(
                             section_index,
                             &layout.symbol_db.section_part_ids,
                         )?;
-                        layout
+                        let section_id = layout
                             .output_sections
-                            .output_index_of_section(output_section_id)
+                            .primary_output_section(output_section_id);
+                        layout.output_sections.output_index_of_section(section_id)
                     })
                     .map_or(object::elf::SHN_ABS.into(), SymbolSection::Index);
 
@@ -7245,7 +7246,7 @@ fn get_defsym_attributes<C: ElfClass>(
 
 fn redirect_symbol_section<C: ElfClass>(layout: &ElfLayout<C>, loc: &SymbolLoc) -> SymbolSection {
     let shndx = match *loc {
-        SymbolLoc::SectionEnd(os) => {
+        SymbolLoc::SectionEnd(os) | SymbolLoc::AfterSections(os) => {
             let os = layout.output_sections.primary_output_section(os);
             layout.output_sections.output_index_of_nearest_section(os)
         }

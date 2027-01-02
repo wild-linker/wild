@@ -126,6 +126,7 @@ pub(crate) enum SymbolLoc {
     SectionStartRelative(OutputSectionId),
     SectionEndRelative(OutputSectionId),
     SectionEnd(OutputSectionId),
+    AfterSections(OutputSectionId),
     FirstSection,
     LocationCounter(LocationCounterIndex, Option<OutputSectionId>),
     None,
@@ -136,7 +137,8 @@ impl SymbolLoc {
         match self {
             SymbolLoc::SectionStartRelative(id)
             | SymbolLoc::SectionEndRelative(id)
-            | SymbolLoc::SectionEnd(id) => Some(*id),
+            | SymbolLoc::SectionEnd(id)
+            | SymbolLoc::AfterSections(id) => Some(*id),
             SymbolLoc::LocationCounter(_, section_id) => *section_id,
             SymbolLoc::FirstSection | SymbolLoc::None => None,
         }
@@ -149,6 +151,10 @@ impl SymbolLoc {
             | SymbolLoc::LocationCounter(_, Some(id)) => Some(*id),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_first_section(&self) -> bool {
+        matches!(self, SymbolLoc::FirstSection)
     }
 }
 
@@ -425,12 +431,14 @@ impl Redirect<'_> {
         &mut self,
         evaluated: &crate::expression_eval::EvaluatedValue,
     ) {
-        if evaluated.is_absolute() && self.loc.relative_section_id().is_some() {
+        if evaluated.is_absolute() {
             self.loc = SymbolLoc::None;
         } else if let Some(sec_id) = evaluated.section_id()
-            && self.loc.relative_section_id() != Some(sec_id)
+            && self.loc.section_id() != Some(sec_id)
         {
             self.loc = SymbolLoc::SectionEnd(sec_id);
+        } else if evaluated.is_first_section() {
+            self.loc = SymbolLoc::FirstSection;
         }
     }
 }
